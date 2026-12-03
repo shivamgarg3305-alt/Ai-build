@@ -611,7 +611,11 @@ test('F2.7: the owner sees the security status without any secret value, and an 
   const card = page.locator('.panel').filter({ hasText: 'Emergency switches' });
   await expect(card.getByText('AUDIT_KEYS')).toBeVisible();
   await expect(card.getByText('Set (a1)')).toBeVisible();
-  await expect(card.getByText('Not built yet: always off.')).toHaveCount(2);
+  // Recording is not built: always off, no control. Integrations (F8, local mock providers only) is available, OFF by
+  // default, and only the owner can switch it on.
+  await expect(card.getByText('Not built yet: always off.')).toHaveCount(1);
+  await expect(card.getByRole('button', { name: /Recording/ })).toHaveCount(0);
+  await expect(card.getByRole('button', { name: 'Switch on: Integrations (local mock providers only)' })).toBeVisible();
   const html = await page.content();
   for (const fragment of ['e2e-synthetic-audit-key', 'e2e-synthetic-device-key', 'e2e-synthetic-throttle-key', 'e2e-synthetic-session-secret', 'e2e-synthetic-bootstrap']) expect(html).not.toContain(fragment);
 

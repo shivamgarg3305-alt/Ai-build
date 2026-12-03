@@ -270,3 +270,11 @@ img, svg, video { max-width: 100%; }
 }
 /* F7: disclosure toggles are full-size tap targets too. */
 summary { cursor: pointer; display: list-item; min-height: 2.75rem; padding-block: 0.6rem; }
+
+/* F8: notification preferences */
+.prefs { display: grid; gap: 0.75rem; margin-top: 1.25rem; }
+.prefs-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; }
+.prefs label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; font-weight: 600; }
+.prefs input,
+.prefs select { min-height: 2.75rem; padding: 0.4rem 0.6rem; font: inherit; font-size: 1rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); min-width: 0; max-width: 100%; }
+.prefs select:disabled { border-style: dashed; cursor: not-allowed; }

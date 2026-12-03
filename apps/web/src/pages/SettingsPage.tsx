@@ -1,4 +1,6 @@
 import { AiStatusCard } from '../components/AiStatusCard';
+import { ConnectionsCard } from '../components/ConnectionsCard';
+import { NotificationsCard } from '../components/NotificationsCard';
 import { HealthCard } from '../components/HealthCard';
 import { PendingActionsCard, PermissionsCard } from '../components/PermissionsCard';
 import { RecoveryCodesCard } from '../components/RecoveryCodesCard';
@@ -14,7 +16,9 @@ export function SettingsPage() {
       <header className="page-head">
         <h1 id="page-title">Settings</h1>
       </header>
-      <h2 className="section-title">Assistant AI</h2>
+      <h2 className="section-title">Notifications</h2>
+      <NotificationsCard />
+      <h2 className="section-title section-gap">Assistant AI</h2>
       <AiStatusCard />
       <h2 className="section-title section-gap">System status</h2>
       <HealthCard />
@@ -22,6 +26,8 @@ export function SettingsPage() {
       <SecurityCard />
       <h2 className="section-title section-gap">What EVIE may do</h2>
       <PermissionsCard />
+      <h2 className="section-title section-gap">Connections</h2>
+      <ConnectionsCard />
       <h2 className="section-title section-gap">Waiting for your approval</h2>
       <PendingActionsCard />
       <h2 className="section-title section-gap">Devices</h2>

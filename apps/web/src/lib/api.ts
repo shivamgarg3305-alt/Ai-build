@@ -36,6 +36,19 @@ import {
   type MemoryInfo,
   securityStatusSchema,
   type SecurityStatus,
+  importResultSchema,
+  importedRecordsResponseSchema,
+  integrationResponseSchema,
+  integrationsResponseSchema,
+  notificationPreferencesResponseSchema,
+  notificationsResponseSchema,
+  type ImportResult,
+  type ImportedRecord,
+  type IntegrationCapability,
+  type IntegrationInfo,
+  type IntegrationsResponse,
+  type NotificationInfo,
+  type NotificationPreferences,
   type ActionInfo,
   type Permission,
   respondResponseSchema,
@@ -421,3 +434,34 @@ export const setLifeLinkStatus = (id: string, status: 'active' | 'outdated' | 'd
 export const deleteLifeLink = (id: string): Promise<void> => apiRequest<void>(`/life/links/${lifeId(id)}`, { method: 'DELETE' });
 /** Sensitive: may fail with reauth_required (403). */
 export const exportLife = async (): Promise<string> => JSON.stringify(await apiRequest('/life/export', { schema: lifeExportSchema }), null, 2);
+
+// ---- integrations (F8: local mock providers only) ----------------------------------------------------------------
+const provider = (id: string) => encodeURIComponent(id);
+export const fetchIntegrations = (signal?: AbortSignal): Promise<IntegrationsResponse> => apiRequest('/integrations', { schema: integrationsResponseSchema, signal });
+const integrationCall = async (id: string, action: string, body?: unknown): Promise<IntegrationInfo> =>
+  (await apiRequest(`/integrations/${provider(id)}/${action}`, { method: 'POST', body, schema: integrationResponseSchema })).integration;
+export const connectIntegration = (id: string) => integrationCall(id, 'connect');
+export const reconnectIntegration = (id: string) => integrationCall(id, 'reconnect');
+export const disconnectIntegration = (id: string) => integrationCall(id, 'disconnect');
+export const checkIntegration = (id: string) => integrationCall(id, 'check');
+export const simulateIntegration = (id: string, condition: 'expire' | 'invalidate') => integrationCall(id, 'simulate', { condition });
+export const setIntegrationGrant = (id: string, scope: string, capability: IntegrationCapability, state: 'enabled' | 'disabled'): Promise<void> =>
+  apiRequest<void>(`/integrations/${provider(id)}/permissions`, { method: 'PUT', body: { scope, capability, state } });
+export const importIntegration = (id: string, scope: string): Promise<ImportResult> =>
+  apiRequest(`/integrations/${provider(id)}/import`, { method: 'POST', body: { scope }, schema: importResultSchema });
+export const fetchImportedRecords = async (signal?: AbortSignal): Promise<ImportedRecord[]> =>
+  (await apiRequest('/integrations/records', { schema: importedRecordsResponseSchema, signal })).records;
+export const setImportedRecordExcluded = (id: string, excluded: boolean): Promise<void> =>
+  apiRequest<void>(`/integrations/records/${encodeURIComponent(id)}/exclusion`, { method: 'PUT', body: { excluded } });
+export const deleteImportedRecord = (id: string): Promise<void> => apiRequest<void>(`/integrations/records/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const proposeImportedRecord = (id: string, category: MemoryCategory): Promise<void> =>
+  apiRequest<void>(`/integrations/records/${encodeURIComponent(id)}/propose-memory`, { method: 'POST', body: { category } });
+
+// ---- notifications (F8: in-app only) -----------------------------------------------------------------------------
+export const fetchNotifications = (view: 'inbox' | 'history', signal?: AbortSignal): Promise<{ notifications: NotificationInfo[]; unread: number }> =>
+  apiRequest(`/notifications?view=${view}`, { schema: notificationsResponseSchema, signal });
+export const markNotification = (id: string, read: boolean): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/${read ? 'read' : 'unread'}`, { method: 'POST' });
+export const snoozeNotification = (id: string, minutes: number): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/snooze`, { method: 'POST', body: { minutes } });
+export const dismissNotification = (id: string): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
+export const fetchNotificationPreferences = (signal?: AbortSignal) => apiRequest('/notifications/preferences', { schema: notificationPreferencesResponseSchema, signal });
+export const saveNotificationPreferences = (preferences: NotificationPreferences): Promise<void> => apiRequest<void>('/notifications/preferences', { method: 'PUT', body: preferences });
