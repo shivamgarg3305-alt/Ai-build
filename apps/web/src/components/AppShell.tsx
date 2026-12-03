@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { ChatIcon, LifeIcon, MemoryIcon, SettingsIcon, TasksIcon } from './icons';
 import { RecoveryNotice } from './RecoveryNotice';
+import { StatusBanner } from './StatusBanner';
 
 const items: { to: string; label: string; icon: ReactNode; end?: boolean }[] = [
   { to: '/', label: 'Conversation', icon: <ChatIcon />, end: true },
@@ -18,8 +19,8 @@ export function AppShell() {
         Skip to content
       </a>
       <aside className="rail">
-        {/* Text only: the approved PAPPU logo is not in the repository yet, so no mark is shown here. */}
-        <div className="brand">Assistant</div>
+        {/* Text only: public/icon.svg is the placeholder mark until the approved logo is supplied; it is used only as the installed-app icon. */}
+        <div className="brand">EVIE</div>
         <nav className="nav" aria-label="Primary">
           {items.map((item) => (
             <NavLink
@@ -35,6 +36,7 @@ export function AppShell() {
         </nav>
       </aside>
       <main id="main" className="stage" tabIndex={-1}>
+        <StatusBanner />
         <RecoveryNotice />
         <Outlet />
       </main>

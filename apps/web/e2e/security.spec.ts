@@ -56,7 +56,10 @@ const sessionCookies = async (ctx: BrowserContext = context) => (await ctx.cooki
 test.describe.configure({ mode: 'serial' });
 
 test.beforeAll(async ({ browser }) => {
-  context = await browser.newContext({ baseURL: APP_ORIGIN });
+  // F7: this suite intercepts page requests (page.route), which Playwright cannot do for requests a service worker
+  // makes, so the worker is blocked HERE. The installed worker, under the same CSP collector, is tested in
+  // e2e/sync-devices.spec.ts.
+  context = await browser.newContext({ baseURL: APP_ORIGIN, serviceWorkers: 'block' });
   await context.addInitScript(COLLECTOR);
   page = await context.newPage();
   page.on('console', (msg) => {

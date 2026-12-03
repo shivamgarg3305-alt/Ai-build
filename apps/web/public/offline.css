@@ -1,0 +1,16 @@
+/* F7 offline page: static, strictly black on white, no script. */
+:root { color-scheme: light; }
+* { box-sizing: border-box; }
+html, body { margin: 0; background: #FFFFFF; color: #000000; }
+body { font: 400 1rem/1.55 system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }
+.offline {
+  max-width: 34rem; margin: 0 auto; min-height: 100dvh;
+  padding: calc(env(safe-area-inset-top) + 2rem) 1.25rem calc(env(safe-area-inset-bottom) + 2rem);
+}
+h1 { font-size: 1.5rem; margin: 0 0 1rem; }
+p { margin: 0 0 1rem; }
+.offline-retry {
+  display: inline-flex; align-items: center; min-height: 2.75rem; padding: 0 1.2rem; border: 2px solid #000000;
+  border-radius: 0.6rem; background: #000000; color: #FFFFFF; font-weight: 600; text-decoration: none;
+}
+.offline-retry:focus-visible { outline: 3px solid #000000; outline-offset: 3px; }

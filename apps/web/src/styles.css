@@ -38,6 +38,7 @@ code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.9em;
 .visually-hidden {
   position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden;
   clip: rect(0 0 0 0); white-space: nowrap; border: 0;
+  left: 0; /* F7: never left at the end of a wrapped row, where it widened the page on phones */
 }
 .skip-link {
   position: fixed; left: 1rem; top: -4rem; z-index: 100; padding: 0.6rem 1rem;
@@ -115,7 +116,7 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
 .msg-note { font-size: 0.85rem; margin-top: 0.5rem; font-style: italic; }
 .msg-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.7rem; }
 .msg-details { margin-top: 0.6rem; font-size: 0.85rem; }
-.msg-details summary { cursor: pointer; min-height: 1.75rem; display: inline-flex; align-items: center; text-decoration: underline; text-underline-offset: 3px; }
+.msg-details summary { cursor: pointer; min-height: 2.75rem; display: inline-flex; align-items: center; text-decoration: underline; text-underline-offset: 3px; }
 .msg-details .facts { margin: 0.4rem 0 0; }
 .msg-details .facts > div { padding: 0.35rem 0; }
 .thinking { align-self: flex-start; display: flex; align-items: center; gap: 0.6rem; padding: 0.4rem 0.2rem; }
@@ -242,6 +243,30 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
 .life-detail { margin-bottom: 1rem; }
 .life-subtitle { font-size: 1rem; margin: 1rem 0 0.25rem; }
 .life-asof { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; margin-top: 0.75rem; }
-.life-asof input, .memory-edit select, .memory-add input { font: inherit; padding: 0.4rem 0.5rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); min-width: 0; }
+.life-asof input, .memory-edit select, .memory-add input { font: inherit; min-height: 2.75rem; padding: 0.4rem 0.5rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); min-width: 0; }
 .life-actions { margin-top: 0.75rem; }
 @media (min-width: 30rem) { .life-item { grid-template-columns: minmax(6.5rem, auto) 1fr; } }
+
+/* F7: cross-device status, rename and the on-screen keyboard. Black and white only. */
+.banner {
+  margin: 0 0 0.75rem; padding: 0.7rem 0.9rem; font-size: 0.92rem; line-height: 1.45;
+  background: var(--white); border: var(--rule-strong) solid var(--black); border-radius: var(--radius-md);
+}
+.signin-stack { width: min(100%, 26rem); display: grid; gap: 0.75rem; }
+.rename-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; }
+.rename-form label { font-weight: 600; width: 100%; }
+.rename-form input {
+  flex: 1 1 12rem; min-width: 0; min-height: 2.75rem; padding: 0.4rem 0.6rem; font: inherit; font-size: 1rem;
+  color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm);
+}
+/* Phones: while the keyboard is up for the message box, the floating bottom bar steps aside so it never covers the
+   composer or the keyboard (with interactive-widget=resizes-content the layout viewport shrinks above the keyboard). */
+.shell:has(.composer textarea:focus) { --nav-h: 0px; }
+.shell:has(.composer textarea:focus) .nav { display: none; }
+/* Nothing wider than the screen. */
+img, svg, video { max-width: 100%; }
+@media (min-width: 900px) {
+  .shell:has(.composer textarea:focus) .nav { display: flex; }
+}
+/* F7: disclosure toggles are full-size tap targets too. */
+summary { cursor: pointer; display: list-item; min-height: 2.75rem; padding-block: 0.6rem; }

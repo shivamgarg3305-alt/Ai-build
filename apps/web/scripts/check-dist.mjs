@@ -33,6 +33,7 @@ const ALLOWED_URL_LITERALS = new Set([
   'https://reactrouter.com/en/main/routers/picking-a-router.',
   'http://localhost', // react-router: a dummy base for new URL(path, base); never fetched
   'http://', // a scheme prefix inside react-router's absolute-URL test
+  'https://github.com/ungap/url-search-params.', // F7: react-router's useSearchParams error text (a polyfill hint); never fetched
 ]);
 
 /** zod's eval probe, minified: `...jitless||...)return!1;try{const r=Function;return new r(""),!0}catch{return!1}` */

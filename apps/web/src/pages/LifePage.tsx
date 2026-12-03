@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
   GOAL_HORIZONS,
   GOAL_STATES,
@@ -15,6 +16,7 @@ import {
   type TimelineResponse,
 } from '@assistant/shared';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
+import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 import {
   ApiError,
@@ -108,9 +110,33 @@ export function LifePage() {
   }, [view, filter, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  useRefreshOnFocus(reload); // F7: changes made on another device appear when this one comes back
   const refreshOpen = async (id: string, date = asOf) => setOpen(await fetchLifeEntity(id, date || undefined));
   const act = (label: string, run: () => Promise<void>) => void flow.start(label, async () => { await run(); reload(); });
-  const show = (id: string) => void flow.start('open a record', () => refreshOpen(id));
+  // F7: the open record is part of the URL (?record=id), so the browser and Android back button close it, a reload
+  // keeps it open, and the same link works on another device. Only the id is in the URL, never any content.
+  const [params, setParams] = useSearchParams();
+  const navigate = useNavigate();
+  const recordId = params.get('record');
+  const openRef = useRef(open);
+  openRef.current = open;
+  const pushedRef = useRef(false);
+  useEffect(() => {
+    if (!recordId) setOpen(null);
+    else if (openRef.current?.id !== recordId) void flow.start('open a record', () => refreshOpen(recordId));
+  }, [recordId]); // eslint-disable-line react-hooks/exhaustive-deps
+  const show = (id: string) => {
+    if (id === recordId) return;
+    pushedRef.current = true;
+    setParams({ record: id });
+  };
+  /** Back to the list: undo our own history entry if we added it, otherwise (a direct link) replace it. */
+  const close = () => {
+    if (pushedRef.current) {
+      pushedRef.current = false;
+      navigate(-1);
+    } else setParams({}, { replace: true });
+  };
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -129,6 +155,8 @@ export function LifePage() {
       const created = await createLifeEntity({ type: draft.type, title: draft.title.trim(), ...(Object.keys(details).length ? { details } : {}), ...(draft.note.trim() ? { note: draft.note.trim() } : {}), ...(effectiveTime ? { effectiveTime } : {}) });
       setDraft({ ...draft, title: '', date: '', note: '', options: '', chosen: '', reasoning: '', expected: '' });
       setOpen(created);
+      openRef.current = created;
+      show(created.id);
       flow.setMessage('Recorded.');
     });
   };
@@ -147,13 +175,21 @@ export function LifePage() {
     if (change.lessons.trim()) details.lessons = change.lessons.trim();
     const effectiveTime = timeFrom(change.date, change.precision);
     act('record a change', async () => {
-      const updated = await addLifeVersion(open.id, {
-        change: change.change,
-        ...(change.title.trim() && change.title.trim() !== open.title ? { title: change.title.trim() } : {}),
-        ...(Object.keys(details).length ? { details } : {}),
-        ...(change.note.trim() ? { note: change.note.trim() } : {}),
-        ...(effectiveTime ? { effectiveTime } : {}),
-      });
+      let updated: LifeEntityDetail;
+      try {
+        updated = await addLifeVersion(open.id, {
+          expectedVersion: open.version, // F7: never overwrite a newer change made on another device
+          change: change.change,
+          ...(change.title.trim() && change.title.trim() !== open.title ? { title: change.title.trim() } : {}),
+          ...(Object.keys(details).length ? { details } : {}),
+          ...(change.note.trim() ? { note: change.note.trim() } : {}),
+          ...(effectiveTime ? { effectiveTime } : {}),
+        });
+      } catch (error) {
+        // Show the newer record; the owner's unsaved change stays in the form to re-apply.
+        if (error instanceof ApiError && error.code === 'stale_version') await refreshOpen(open.id).catch(() => undefined);
+        throw error;
+      }
       setOpen(updated);
       setChange(null);
     });
@@ -345,9 +381,9 @@ export function LifePage() {
                 {open.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}
               </button>
               <button type="button" className="btn" onClick={() => setDeleting({ kind: 'entity', id: open.id })}>Delete</button>
-              <button type="button" className="btn" onClick={() => setOpen(null)}>Close</button>
+              <button type="button" className="btn" onClick={close}>Close</button>
             </div>
-          ) : <button type="button" className="btn" onClick={() => setOpen(null)}>Close</button>}
+          ) : <button type="button" className="btn" onClick={close}>Close</button>}
 
           {change ? (
             <form className="memory-edit" aria-label="Record a change" onSubmit={saveChange}>
@@ -394,7 +430,7 @@ export function LifePage() {
             <div role="alertdialog" aria-label={deleting.kind === 'entity' ? 'Delete this record?' : 'Delete this relationship?'}>
               <p>{deleting.kind === 'entity' ? 'Delete this record, all its versions and its relationships? The text is erased; a record that it existed remains.' : 'Delete this relationship? Its note is erased.'}</p>
               <button type="button" className="btn btn-primary" disabled={flow.busy} onClick={() => act('delete', async () => {
-                if (deleting.kind === 'entity') { await deleteLifeEntity(deleting.id); setOpen(null); } else { await deleteLifeLink(deleting.id); await refreshOpen(open.id); }
+                if (deleting.kind === 'entity') { await deleteLifeEntity(deleting.id); setOpen(null); setParams({}, { replace: true }); pushedRef.current = false; } else { await deleteLifeLink(deleting.id); await refreshOpen(open.id); }
                 setDeleting(null);
                 flow.setMessage('Deleted.');
               })}>Delete permanently</button>{' '}

@@ -5,7 +5,8 @@ import { onUnauthorized } from '../lib/session';
 
 export type AuthState =
   | { status: 'checking' }
-  | { status: 'signedOut' }
+  /** `ended`: this device WAS signed in and the server ended the session (expired, signed out elsewhere, revoked). */
+  | { status: 'signedOut'; reason?: 'ended' }
   | { status: 'error'; message: string }
   | { status: 'signedIn'; user: PublicUser };
 
@@ -43,7 +44,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [attempt]);
 
-  useEffect(() => onUnauthorized(() => setState({ status: 'signedOut' })), []);
+  useEffect(() => onUnauthorized(() => setState({ status: 'signedOut', reason: 'ended' })), []);
 
   const signIn = useCallback(async (email: string, password: string) => {
     const session = await login(email, password); // the server sets the HttpOnly cookie

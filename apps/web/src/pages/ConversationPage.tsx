@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ApiError } from '../lib/api';
 import { ChatIcon } from '../components/icons';
 import { MessageBubble } from '../components/MessageBubble';
 import { StatePanel } from '../components/StatePanel';
@@ -36,7 +37,9 @@ const SYNC_LABEL: Record<SyncStatus, string> = {
 
 export function ConversationPage() {
   const { state: ai, refresh } = useAiStatus();
-  const { conversations, currentId, messages, thinking, syncStatus, hasFailed, send, retry, discard, cancel, open, newConversation, sync, removeCurrent } = useConversation();
+  const { conversations, currentId, messages, thinking, syncStatus, hasFailed, send, retry, discard, cancel, open, newConversation, sync, removeCurrent, renameCurrent } = useConversation();
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const [renameNote, setRenameNote] = useState<string | null>(null);
   const flow = useSensitiveAction();
   const [confirming, setConfirming] = useState(false);
   const [draft, setDraft] = useState('');
@@ -81,6 +84,7 @@ export function ConversationPage() {
           disabled={thinking || conversations === null}
           onChange={(event) => {
             setConfirming(false);
+            setRenaming(null);
             void open(event.target.value || null);
           }}
         >
@@ -91,13 +95,36 @@ export function ConversationPage() {
         </select>
         <button type="button" className="btn" disabled={thinking || currentId === null} onClick={() => { setConfirming(false); newConversation(); }}>New</button>
         {currentId ? (
-          <button type="button" className="btn" disabled={thinking || flow.busy} onClick={() => setConfirming(true)}>Delete</button>
+          <>
+            <button type="button" className="btn" disabled={thinking || renaming !== null} onClick={() => { setRenameNote(null); setRenaming(conversations?.find((c) => c.id === currentId)?.title ?? ''); }}>Rename</button>
+            <button type="button" className="btn" disabled={thinking || flow.busy} onClick={() => setConfirming(true)}>Delete</button>
+          </>
         ) : null}
         <span className="sync-status" role="status" aria-live="polite" aria-label={`Sync status: ${SYNC_LABEL[syncStatus]}`}>
           {SYNC_LABEL[syncStatus]}
           {syncStatus === 'offline' ? <> <button type="button" className="btn-link" onClick={() => void sync()}>Retry now</button></> : null}
         </span>
       </div>
+      {renaming !== null && currentId ? (
+        <form
+          className="notice rename-form"
+          aria-label="Rename this conversation"
+          onSubmit={(event) => {
+            event.preventDefault();
+            const title = renaming.trim();
+            if (!title) return;
+            renameCurrent(title)
+              .then(() => { setRenaming(null); setRenameNote('Renamed.'); })
+              .catch((error: unknown) => setRenameNote(error instanceof ApiError ? error.message : 'Something went wrong.'));
+          }}
+        >
+          <label htmlFor="conversation-title">New name</label>
+          <input id="conversation-title" maxLength={80} required value={renaming} onChange={(e) => setRenaming(e.target.value)} />
+          <button type="submit" className="btn btn-primary" disabled={renaming.trim() === ''}>Save</button>{' '}
+          <button type="button" className="btn" onClick={() => setRenaming(null)}>Cancel</button>
+        </form>
+      ) : null}
+      {renameNote ? <p className="notice" role="status">{renameNote}</p> : null}
       {confirming ? (
         <div className="notice" role="alertdialog" aria-label="Delete this conversation?">
           <p>Delete this conversation and all its messages permanently? This cannot be undone.</p>

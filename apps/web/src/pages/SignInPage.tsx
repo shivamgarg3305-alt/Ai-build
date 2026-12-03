@@ -1,11 +1,13 @@
 import { useState, type FormEvent } from 'react';
 import { ApiError } from '../lib/api';
+import { StatusBanner } from '../components/StatusBanner';
 import { useAuth } from '../hooks/useAuth';
 
 type Mode = 'signin' | 'create' | 'recover';
 
 export function SignInPage() {
-  const { signIn, signUp, recover } = useAuth();
+  const { state, signIn, signUp, recover } = useAuth();
+  const ended = state.status === 'signedOut' && state.reason === 'ended';
   const [mode, setMode] = useState<Mode>('signin');
   const creating = mode === 'create';
   const recovering = mode === 'recover';
@@ -34,6 +36,13 @@ export function SignInPage() {
 
   return (
     <main className="signin">
+      <div className="signin-stack">
+      <StatusBanner />
+      {ended && mode === 'signin' ? (
+        <p className="notice" role="status">
+          <strong>Your session on this device has ended.</strong> It expired, or this device was signed out from another device or with a password reset. Sign in again to continue; your conversations are kept on your server.
+        </p>
+      ) : null}
       <form className="panel signin-card" onSubmit={submit} aria-labelledby="signin-title">
         <h1 id="signin-title">{creating ? 'Create the owner account' : recovering ? 'Reset your password' : 'Sign in'}</h1>
         <p className="state-text">
@@ -93,6 +102,7 @@ export function SignInPage() {
           </button>
         )}
       </form>
+      </div>
     </main>
   );
 }

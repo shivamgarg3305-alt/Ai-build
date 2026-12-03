@@ -1,4 +1,5 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it } from 'vitest';
 import { apiError, json, mockFetch } from '../test/helpers';
 import { LifePage } from './LifePage';
@@ -40,7 +41,7 @@ describe('Life page (F6)', () => {
       }),
       'GET /life/entities': () => json({ entities: [] }),
     });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     const tl = await screen.findByRole('list', { name: 'Timeline' });
     const rows = within(tl).getAllByRole('listitem');
     expect(rows.map((r) => r.textContent?.slice(0, 40))).toEqual([
@@ -57,7 +58,7 @@ describe('Life page (F6)', () => {
 
   it('filters the timeline by type, period and keyword', async () => {
     const { calls } = mockFetch({ 'GET /life/timeline': () => json(emptyTimeline), 'GET /life/entities': () => json({ entities: [] }) });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     await screen.findByText('Nothing on the timeline');
     fireEvent.change(screen.getByLabelText('Type filter'), { target: { value: 'decision' } });
     fireEvent.change(screen.getByLabelText('From'), { target: { value: '2020-01-01' } });
@@ -75,7 +76,7 @@ describe('Life page (F6)', () => {
       'GET /life/entities': () => json({ entities: [] }),
       'POST /life/entities': () => json({ entity: detail(goal) }, 201),
     });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     const form = await screen.findByRole('form', { name: 'Record something' });
     fireEvent.change(within(form).getByLabelText('Type'), { target: { value: 'goal' } });
     fireEvent.change(within(form).getByLabelText('Horizon'), { target: { value: 'long' } });
@@ -106,7 +107,7 @@ describe('Life page (F6)', () => {
       'POST /life/entities/g1/versions': () => json({ entity: detail(g, { states }) }),
       'PUT /life/entities/g1/retrieval': () => new Response(null, { status: 204 }),
     });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'Goals' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Learn synthetic Portuguese' }));
     const panel = await screen.findByRole('region', { name: 'Record details' });
@@ -123,7 +124,7 @@ describe('Life page (F6)', () => {
     fireEvent.change(within(form).getByLabelText(/Progress \(0 to 100/), { target: { value: '30' } });
     fireEvent.change(within(form).getByLabelText(/Evidence or reason/), { target: { value: 'Passed synthetic A2' } });
     fireEvent.click(within(form).getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(calls.find((c) => c.key === 'POST /life/entities/g1/versions')?.body).toEqual({ change: 'progress', details: { progress: 30 }, note: 'Passed synthetic A2' }));
+    await waitFor(() => expect(calls.find((c) => c.key === 'POST /life/entities/g1/versions')?.body).toEqual({ expectedVersion: 1, change: 'progress', details: { progress: 30 }, note: 'Passed synthetic A2' }));
     fireEvent.click(within(panel).getByRole('button', { name: 'Never recall' }));
     await waitFor(() => expect(calls.find((c) => c.key === 'PUT /life/entities/g1/retrieval')?.body).toEqual({ excluded: true }));
   });
@@ -135,7 +136,7 @@ describe('Life page (F6)', () => {
       'GET /life/entities': () => json({ entities: [d] }),
       'GET /life/entities/d1': () => json({ entity: detail(d, { relatedDecisions: [{ id: 'd0', title: 'Synthetic decision to move', reason: 'Both are linked to "Synthetic Pune".', effectiveTime: '2018' }] }) }),
     });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'Decisions' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Synthetic decision to rent' }));
     const panel = await screen.findByRole('region', { name: 'Record details' });
@@ -153,7 +154,7 @@ describe('Life page (F6)', () => {
       'DELETE /life/entities/x1': () => (fresh ? new Response(null, { status: 204 }) : apiError(403, 'reauth_required', 'Please enter your password again to continue.', { maxAgeSeconds: 600 })),
       'POST /auth/reauth': () => ((fresh = true), new Response(null, { status: 204 })),
     });
-    render(<LifePage />);
+    render(<MemoryRouter><LifePage /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'Synthetic cousin' }));
     const panel = await screen.findByRole('region', { name: 'Record details' });
     fireEvent.click(within(panel).getByRole('button', { name: 'Delete' }));

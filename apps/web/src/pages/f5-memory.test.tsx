@@ -48,7 +48,7 @@ describe('Memory page (F5)', () => {
     fireEvent.change(within(form).getByLabelText('Corrected memory'), { target: { value: 'Lives in Nagpur' } });
     fireEvent.change(within(form).getByLabelText('Why (optional)'), { target: { value: 'Moved in May' } });
     fireEvent.click(within(form).getByRole('button', { name: 'Save correction' }));
-    await waitFor(() => expect(calls.find((c) => c.key === 'POST /memories/m1/corrections')?.body).toEqual({ content: 'Lives in Nagpur', reason: 'Moved in May' }));
+    await waitFor(() => expect(calls.find((c) => c.key === 'POST /memories/m1/corrections')?.body).toEqual({ content: 'Lives in Nagpur', reason: 'Moved in May', expectedVersion: 1 }));
     fireEvent.change(screen.getByLabelText('Search memories'), { target: { value: 'pune' } });
     await waitFor(() => expect(calls.some((c) => c.key === 'GET /memories' && new URLSearchParams(c.search).get('q') === 'pune')).toBe(true));
   });

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ConversationSummary, ResponseTrace, StoredMessage } from '@assistant/shared';
-import { ApiError, deleteConversation, fetchConversations, fetchMessagesAfter, sendMessage } from '../lib/api';
+import { ApiError, deleteConversation, fetchConversations, fetchMessagesAfter, renameConversation, sendMessage } from '../lib/api';
 
 export interface MessageError {
   code: string;
@@ -171,13 +171,17 @@ export function useConversation() {
     const onVisible = () => {
       if (document.visibilityState === 'visible') void sync();
     };
+    // F7: the connection came back: catch up at once instead of waiting for the next 30-second tick.
+    const onOnline = () => void sync();
     document.addEventListener('visibilitychange', onVisible);
     window.addEventListener('focus', onVisible);
+    window.addEventListener('online', onOnline);
     const timer = window.setInterval(onVisible, SYNC_INTERVAL_MS);
     return () => {
       mounted.current = false;
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('focus', onVisible);
+      window.removeEventListener('online', onOnline);
       window.clearInterval(timer);
       controllerRef.current?.abort();
     };
@@ -265,6 +269,24 @@ export function useConversation() {
     await refreshList();
   }, [refreshList]);
 
+  /**
+   * F7: renames the current conversation, but only if its title is still the one this device shows; a rename made
+   * meanwhile on another device is never silently overwritten (the server answers stale_version and the list reloads).
+   */
+  const renameCurrent = useCallback(
+    async (title: string) => {
+      const id = currentRef.current;
+      if (!id) return;
+      const shown = conversations?.find((c) => c.id === id)?.title ?? null;
+      try {
+        await renameConversation(id, title, shown);
+      } finally {
+        await refreshList();
+      }
+    },
+    [conversations, refreshList],
+  );
+
   return {
     conversations,
     currentId,
@@ -280,5 +302,6 @@ export function useConversation() {
     newConversation: () => void open(null),
     sync,
     removeCurrent,
+    renameCurrent,
   };
 }

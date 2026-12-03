@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { MEMORY_CATEGORIES, type MemoryCategory, type MemoryDetail, type MemoryInfo } from '@assistant/shared';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
+import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 import {
   ApiError,
@@ -47,7 +48,7 @@ export function MemoryPage() {
   const [category, setCategory] = useState<MemoryCategory | ''>('');
   const [attempt, setAttempt] = useState(0);
   const [open, setOpen] = useState<MemoryDetail | null>(null);
-  const [editing, setEditing] = useState<{ id: string; content: string; reason: string } | null>(null);
+  const [editing, setEditing] = useState<{ id: string; content: string; reason: string; version: number } | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [newText, setNewText] = useState('');
   const [newCategory, setNewCategory] = useState<MemoryCategory>('fact');
@@ -63,7 +64,25 @@ export function MemoryPage() {
   }, [q, category, attempt]);
 
   const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  useRefreshOnFocus(reload); // F7: changes made on another device appear when this one comes back
   const act = (label: string, run: () => Promise<void>) => void flow.start(label, async () => { await run(); reload(); });
+  /** After a conflict the owner has seen the newer copy, so saving again is a deliberate correction OF that copy. */
+  const adoptLatest = (id: string) =>
+    void fetchMemory(id)
+      .then((latest) => setEditing((e) => (e && e.id === id ? { ...e, version: latest.version } : e)))
+      .catch(() => undefined);
+  /** F7: a correction based on an older version is refused by the server; show the newer copy and keep the owner's text. */
+  const staleAware = async <T,>(write: () => Promise<T>, onStale: () => void): Promise<T> => {
+    try {
+      return await write();
+    } catch (error) {
+      if (error instanceof ApiError && error.code === 'stale_version') {
+        reload();
+        onStale();
+      }
+      throw error;
+    }
+  };
 
   const add = (event: FormEvent) => {
     event.preventDefault();
@@ -167,7 +186,7 @@ export function MemoryPage() {
                         </ol>
                       ) : null}
                       {editing?.id === m.id ? (
-                        <form className="memory-edit" aria-label="Correct this memory" onSubmit={(e) => { e.preventDefault(); act('correct a memory', async () => { await correctMemory(m.id, editing.content, editing.reason); setEditing(null); }); }}>
+                        <form className="memory-edit" aria-label="Correct this memory" onSubmit={(e) => { e.preventDefault(); act('correct a memory', async () => { await staleAware(() => correctMemory(m.id, editing.content, editing.reason, editing.version), () => adoptLatest(m.id)); setEditing(null); }); }}>
                           <label htmlFor={`edit-${m.id}`}>Corrected memory</label>
                           <textarea id={`edit-${m.id}`} rows={2} value={editing.content} onChange={(e) => setEditing({ ...editing, content: e.target.value })} />
                           <label htmlFor={`reason-${m.id}`}>Why (optional)</label>
@@ -186,7 +205,7 @@ export function MemoryPage() {
                     </div>
                     <div className="memory-actions">
                       <button type="button" className="btn" aria-label={`History: ${m.content}`} onClick={() => void (open?.id === m.id ? setOpen(null) : fetchMemory(m.id).then(setOpen))}>History</button>
-                      <button type="button" className="btn" aria-label={`Correct: ${m.content}`} onClick={() => setEditing({ id: m.id, content: m.content, reason: '' })}>Correct</button>
+                      <button type="button" className="btn" aria-label={`Correct: ${m.content}`} onClick={() => setEditing({ id: m.id, content: m.content, reason: '', version: m.version })}>Correct</button>
                       <label htmlFor={`status-${m.id}`} className="visually-hidden">Status of {m.content}</label>
                       <select id={`status-${m.id}`} value={m.status} disabled={flow.busy} onChange={(e) => act('change a status', () => setMemoryStatus(m.id, e.target.value as 'active' | 'outdated' | 'disputed'))}>
                         <option value="active">Current</option>

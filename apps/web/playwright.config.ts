@@ -49,7 +49,19 @@ export default defineConfig({
     // Permissions-Policy test tell "refused by policy" apart from "no microphone attached".
     launchOptions: { args: ['--host-resolver-rules=MAP localhost 127.0.0.1', '--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream'] },
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] }, testIgnore: /mobile\.spec\.ts/ },
+    // F7 phone layouts. EMULATED in Chromium (viewport, touch, device scale, user agent): not real devices. Android
+    // Chrome is Chromium, so this is close; iPhone Safari is WebKit, which is not installed here, so the iPhone project
+    // checks layout at iPhone size only, not Safari's engine. Real-device checks are still required (docs/CROSS_DEVICE.md).
+    { name: 'android-emulated', use: { ...devices['Pixel 7'] }, testMatch: /mobile\.spec\.ts/, dependencies: ['chromium'] },
+    {
+      name: 'iphone-size-emulated-in-chromium',
+      use: { ...devices['iPhone 13'], browserName: 'chromium', defaultBrowserType: 'chromium' },
+      testMatch: /mobile\.spec\.ts/,
+      dependencies: ['chromium'],
+    },
+  ],
   webServer: {
     command: 'npx tsx src/db/migrate-cli.ts && npx tsx src/node.ts',
     cwd: '../api',

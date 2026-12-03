@@ -323,8 +323,9 @@ export const fetchConversations = async (signal?: AbortSignal): Promise<Conversa
 export const fetchMessagesAfter = (conversationId: string, after: number, signal?: AbortSignal): Promise<MessagesDelta> =>
   apiRequest(`/assistant/conversations/${encodeURIComponent(conversationId)}/messages?after=${after}&limit=200`, { schema: messagesDeltaResponseSchema, signal });
 
-export const renameConversation = (id: string, title: string): Promise<void> =>
-  apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } });
+/** F7: `expectedTitle` is the title this device showed; a rename made meanwhile elsewhere fails with stale_version. */
+export const renameConversation = (id: string, title: string, expectedTitle?: string | null): Promise<void> =>
+  apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', body: expectedTitle === undefined ? { title } : { title, expectedTitle } });
 
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteConversation = (id: string): Promise<void> => apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' });
@@ -348,8 +349,15 @@ export const fetchMemory = async (id: string, signal?: AbortSignal): Promise<Mem
   (await apiRequest(`/memories/${encodeURIComponent(id)}`, { schema: memoryResponseSchema, signal })).memory;
 export const createMemory = async (category: MemoryCategory, content: string): Promise<MemoryDetail> =>
   (await apiRequest('/memories', { method: 'POST', body: { category, content }, schema: memoryResponseSchema })).memory;
-export const correctMemory = async (id: string, content: string, reason: string): Promise<MemoryDetail> =>
-  (await apiRequest(`/memories/${encodeURIComponent(id)}/corrections`, { method: 'POST', body: reason ? { content, reason } : { content }, schema: memoryResponseSchema })).memory;
+/** F7: `expectedVersion` is the version the owner corrected; a newer one (changed on another device) fails with stale_version. */
+export const correctMemory = async (id: string, content: string, reason: string, expectedVersion?: number): Promise<MemoryDetail> =>
+  (
+    await apiRequest(`/memories/${encodeURIComponent(id)}/corrections`, {
+      method: 'POST',
+      body: { content, ...(reason ? { reason } : {}), ...(expectedVersion !== undefined ? { expectedVersion } : {}) },
+      schema: memoryResponseSchema,
+    })
+  ).memory;
 export const setMemoryStatus = (id: string, status: 'active' | 'outdated' | 'disputed'): Promise<void> =>
   apiRequest<void>(`/memories/${encodeURIComponent(id)}/status`, { method: 'POST', body: { status } });
 export const confirmMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}/confirm`, { method: 'POST' });
@@ -394,6 +402,8 @@ export interface LifeChangeInput {
   details?: LifeDetails;
   note?: string;
   effectiveTime?: LifeTime | null;
+  /** F7: the version the owner was looking at (stale_version if it has moved on). */
+  expectedVersion?: number;
 }
 export const addLifeVersion = async (id: string, input: LifeChangeInput): Promise<LifeEntityDetail> =>
   (await apiRequest(`/life/entities/${lifeId(id)}/versions`, { method: 'POST', body: input, schema: lifeEntityResponseSchema })).entity;
