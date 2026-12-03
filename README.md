@@ -49,14 +49,16 @@ Open http://localhost:5173, choose "Create the owner account" (registration clos
 curl -s http://127.0.0.1:8787/api/v1/health
 ```
 
-Without `db:migrate`, the health check returns HTTP 503 with `"schema":"missing"` (by design).
+The public health check is liveness only and answers `{"status":"ok"}`. The detailed report (database, schema, identity layers) is at `/api/v1/health/details` for a signed-in session, and is shown in Settings; without `db:migrate` it reports HTTP 503 with `"schema":"missing"` (by design).
+
+**One origin (F2.2).** The browser only ever talks to one origin. In development that is the Vite server (http://localhost:5173), which proxies `/api` to the API. To serve the production build and the API together from Node, build the web app and set `WEB_DIST_DIR=../web/dist` and `APP_ORIGIN` (the exact origin the browser uses). There is no CORS.
 
 ## Environment configuration
 
 - `npm run setup` copies [`.env.example`](.env.example) to `.env` and generates `SESSION_SECRET` and `BOOTSTRAP_TOKEN`. It never overwrites an existing `.env` and never prints either value. To create the owner account, enter the `BOOTSTRAP_TOKEN` from `.env` as the setup token.
 - `.env` is git-ignored. Never commit it, and never put real values in `.env.example`.
 - The API reads `.env` from its working directory or the repository root, and validates every value at startup (`apps/api/src/env.ts`). Invalid configuration stops the API; error messages name the variable but never echo its value.
-- `VITE_API_BASE_URL` (web, build time only) is read by Vite from the shell or `apps/web/.env*`, not from the root `.env`. Leave it unset in development.
+- The web app has no API-host setting: it always calls `/api` on its own origin (F2.2). `VITE_API_BASE_URL` no longer exists.
 - Cloudflare secrets are set with `npx wrangler secret put <NAME>`, and local Worker secrets go in `apps/api/.dev.vars` (git-ignored). See docs/DEPLOYMENT.md.
 
 | Variable | Default | Notes |
@@ -71,8 +73,9 @@ Without `db:migrate`, the health check returns HTTP 503 with `"schema":"missing"
 | `API_HOST` / `API_PORT` | `127.0.0.1` / `8787` | Loopback by default |
 | `DATABASE_PATH` | `./data/assistant.db` | Relative to `apps/api` |
 | `STORAGE_DIR` | `./data/storage` | Local object storage root |
-| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated exact origins |
-| `SESSION_TTL_HOURS` | `720` | Session lifetime |
+| `APP_ORIGIN` | `http://localhost:5173` outside production; **required** in production | The one origin serving the PWA and the API (`scheme://host[:port]`, nothing else). State-changing requests must carry exactly this `Origin` (CSRF). https only, except plain http on a loopback host outside production |
+| `WEB_DIST_DIR` | none | Node only: serve the built PWA from the same origin (for example `../web/dist`) |
+| `SESSION_TTL_HOURS` | `720` | Absolute session lifetime; **at most 720** (30 days). Sessions also end after 7 days without use (fixed) |
 | `AI_ENABLED`, `GEMINI_API_KEY`, `GEMINI_TERMS_REVIEWED` | off / none / `false` | **Live AI is off and activation is currently blocked** pending the compliance and privacy review. See docs/AI_PROVIDER.md |
 
 ## Commands
@@ -116,8 +119,10 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 
 ### Implemented (tested with mocks and local runs)
 
-- **API:** `GET /api/v1/health`; `POST /api/v1/auth/register | login | logout`; `GET /api/v1/auth/me`; assistant routes for identity (read-only), personality setting, preferences, instruction preview, AI status and `POST /assistant/respond`. Zod validation, one JSON error shape, request ids, structured logs with secret redaction, CORS allow-list, secure headers, 1 MB body limit.
-- **Authentication:** a single owner, created once with the one-time `BOOTSTRAP_TOKEN` and bound permanently in `owner_binding` (every assistant route requires that owner); progressive login throttling per IP, per account and globally, with generic errors and no permanent lockout; versioned PBKDF2-SHA256 password hashing (600,000 iterations by default, upgraded on sign-in); password change that requires the current password and signs out every other session; opaque bearer sessions stored only as keyed hashes under versioned session keys; audit records for auth events and throttle transitions.
+- **API:** `GET /api/v1/health` (public liveness) and `/health/details` (signed in); `POST /api/v1/auth/register | login | logout | reauth | password`; `GET /api/v1/auth/me`; `GET /api/v1/auth/sessions`, `DELETE /auth/sessions/:id`, `POST /auth/sessions/revoke-all`; assistant routes for identity (read-only), personality setting, preferences, instruction preview, AI status and `POST /assistant/respond`. Zod validation, one JSON error shape, request ids, structured logs with secret redaction, no CORS, an explicit security-header set on every response, 1 MB body limit.
+- **Browser security (F2.2):** one origin for the PWA and the API; the session is only an HttpOnly `__Host-pappu_session` cookie (Secure, SameSite=Strict, Path=/, host-only) and is never visible to page script; CSRF defence on every state-changing request (exact `Origin` plus `X-PAPPU-Request: 1`); a strict CSP with no `unsafe-inline` or `unsafe-eval`, with Trusted Types enforced; Permissions-Policy with the microphone and every other powerful feature off; HSTS, nosniff, `Referrer-Policy: no-referrer`, COOP and CORP; assistant output rendered only as text. Checked by a production asset scan on every build and a Playwright suite in Chromium (`npm run test:browser`).
+- **Session lifecycle (F2.2):** 30-day absolute and 7-day idle expiry; the token is rotated on sign-in, re-authentication and password change; a device list (coarse labels from the browser's User-Agent) with sign-out of one device, every other device, or everywhere; sensitive operations (password change, signing devices out) require the password within the last 10 minutes.
+- **Authentication:** a single owner, created once with the one-time `BOOTSTRAP_TOKEN` and bound permanently in `owner_binding` (every assistant route requires that owner); progressive login throttling per IP, per account and globally, with generic errors and no permanent lockout; versioned PBKDF2-SHA256 password hashing (600,000 iterations by default, upgraded on sign-in); password change that requires the current password and signs out every other session; opaque session tokens (cookie only) stored only as keyed hashes under versioned session keys; audit records for auth events and throttle transitions.
 - **Identity system:** six instruction layers (identity, constitution, personality, user preferences, session context, task instructions). Layers 1–3 are versioned, hash-locked code with a tamper-evident ledger; "Sir" is the fixed address term. See docs/IDENTITY.md.
 - **AI provider layer:** provider interface and registry, a Gemini provider over REST, normalized errors, usage limits and cool-downs, response traces. **Off by default and never tested against Google.**
 - **Web app:** sign-in and owner creation, a Conversation screen (send, thinking state, errors, retry, stop), Settings with live API and AI status, a responsive shell, a PWA manifest.
@@ -131,7 +136,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
 - Attachments and document ingestion, integrations (email, calendar), Digital Operator actions and approvals.
 - Background jobs, reminders and notifications; data export, deletion and backup tooling.
-- Passkeys, trusted devices and recovery codes, device management, a hardened session cookie (planned in F2; see Known limitations).
+- Passkeys, trusted devices and recovery codes (trusted devices and recovery are planned for F2.3; passkeys are deferred).
 - Any deployment: the Cloudflare configuration has placeholders and has never been deployed.
 
 ## Known limitations
@@ -143,13 +148,13 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
    - A successful sign-in intentionally **clears the account counter** (proving the password restores access); failed attempts stay counted by the per-IP throttle.
    - The global valve is **advisory**: under load it spaces attempts per address but does **not** cap aggregate traffic across many addresses. An aggregate cap is deferred to F2.3 for a separate decision.
 2. **Password hashing on Cloudflare is unverified, and no production host is chosen.** The policy is 600,000 PBKDF2-SHA256 iterations on every runtime, enforced as a minimum (measured locally: about 100 ms per hash on Node; local workerd accepted it, which says nothing about production limits). The Workers Free plan documents 10 ms of CPU per request; whether Cloudflare's production runtime can run this policy (its PBKDF2 iteration cap and real CPU cost) is **unverified**, and the policy will not be lowered to fit a provider. If a runtime refuses a derivation, sign-in fails with `503 authentication_unavailable` (logged), never as a wrong password. Node is a candidate for later hosting evaluation, not an approved production deployment.
-3. **The session token is kept in `localStorage`** and there is no Content Security Policy yet.
+3. **Browser security is verified locally only.** The F2.2 cookie, CSRF, CSP and header behaviour is tested with the Node server and Chromium (Playwright). It is **unverified on Cloudflare**: how Workers Static Assets responses pass through the Worker (`run_worker_first`), the SPA fallback, and the `__Host-` cookie on a real HTTPS domain. It is also untested in Firefox and Safari. The production bundle still *contains* two zod code paths that use the `Function` constructor; zod's `jitless` mode (set in `@assistant/shared` before any schema exists) makes them unreachable, the CSP and Trusted Types would refuse them anyway, and both the asset scan and the browser suite fail if that changes. Script on the PAPPU origin would still act with the owner's authority (plain-text rendering, the CSP and Trusted Types mitigate this; they do not eliminate it).
 4. **Owner bootstrap needs the setup token:** registration requires `BOOTSTRAP_TOKEN` and binds the single owner permanently (`owner_binding`); losing the token before registering means setting a new one on the server.
-5. **Expired sessions** are removed only when presented; jobs are not durable; only local file storage exists.
+5. **Expired or idle sessions** are deleted when presented and hidden from the device list, but there is no scheduled cleanup yet; jobs are not durable; only local file storage exists. Device labels are self-reported by the browser and are for recognition only.
 6. **The UI follows the strict black-and-white design rule** (docs/DESIGN.md), except the coloured placeholder `apps/web/public/icon.svg`: the approved PAPPU logo is not in the repository yet.
 7. **PWA is partial** (no service worker, no PNG icons), and the UI has not been verified on real devices.
 8. **`node:sqlite` is experimental** in Node 22.
-9. **The health endpoint is public** and reports version and environment.
+9. **Re-authentication is a password re-entry** for sensitive operations (10-minute window). There is no second factor until passkeys (deferred).
 10. **The secret scanner** checks the current files Git would commit, not past Git history, and only catches the credential formats it knows.
 
 ## Free-tier notes

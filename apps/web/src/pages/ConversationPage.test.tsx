@@ -1,9 +1,9 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { ConversationPage } from './ConversationPage';
 import { apiError, deferred, json, mockFetch, reply, status } from '../test/helpers';
 
-beforeEach(() => localStorage.setItem('assistant.session', 'tok-123'));
+// F2.2: the session is the browser's HttpOnly cookie; these tests mock the API, so no client-side setup is needed.
 
 const composer = () => screen.getByLabelText('Message') as HTMLTextAreaElement;
 const sendButton = () => screen.getByRole('button', { name: 'Send' }) as HTMLButtonElement;
@@ -103,7 +103,8 @@ describe('Conversation: sending and receiving', () => {
 
     // exactly what is allowed on the wire: authenticated, only user/assistant messages, no system or provider fields
     const call = calls.find((c) => c.key === 'POST /assistant/respond')!;
-    expect(call.headers.get('authorization')).toBe('Bearer tok-123');
+    expect(call.headers.get('authorization')).toBeNull();
+    expect(call.headers.get('x-pappu-request')).toBe('1');
     expect(call.body).toEqual({ messages: [{ role: 'user', content: 'Good evening' }] });
   });
 

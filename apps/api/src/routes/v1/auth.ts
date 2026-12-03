@@ -2,20 +2,35 @@ import { Hono, type Context } from 'hono';
 import {
   changePasswordRequestSchema,
   loginRequestSchema,
+  reauthRequestSchema,
   registerRequestSchema,
+  revokeAllSessionsRequestSchema,
   type AuthSessionResponse,
   type MeResponse,
+  type SessionsResponse,
 } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { recordAudit } from '../../auth/audit';
 import { normaliseClientIp } from '../../auth/client-ip';
+import { clearedSessionCookie, readSessionToken, sessionCookie } from '../../auth/cookie';
 import { getOwnerEmail } from '../../auth/owner';
 import { decoyHash, hashPassword, timingSafeEqual, verifyPassword } from '../../auth/password';
-import { createSession, revokeSession } from '../../auth/sessions';
+import {
+  createSession,
+  deviceLabel,
+  listSessions,
+  resolveSession,
+  revokeSession,
+  revokeUserSession,
+  revokeUserSessions,
+  rotateSession,
+  type NewSession,
+} from '../../auth/sessions';
 import { AuthThrottle, keyRef, type ThrottleKey } from '../../auth/throttle';
 import { findPasswordHash, findUserByEmail, findUserById, registerOwner } from '../../auth/users';
 import { AppError } from '../../errors';
 import { parseJson } from '../../middleware/validate';
+import { requireRecentAuth } from '../../middleware/reauth';
 import { requireAuth, requireOwner } from '../../middleware/require-auth';
 import { nowOf, type Services } from '../../services';
 
@@ -24,6 +39,7 @@ const invalidCredentials = () => AppError.unauthorized('Email or password is inc
 const tooManyAttempts = (retryAfterSeconds: number) =>
   new AppError(429, 'too_many_attempts', 'Too many attempts. Please wait and try again.', { retryAfterSeconds });
 const registrationRefused = () => AppError.forbidden('registration_refused', 'Registration is not available.');
+const sessionEnded = () => AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
 
 const encoder = new TextEncoder();
 const compareKey = crypto.getRandomValues(new Uint8Array(32));
@@ -47,6 +63,12 @@ export function authRoutes(services: Services) {
   });
   const ipKey = (c: Context<AppEnv>) => throttle.key('ip', normaliseClientIp(services.clientIp?.(c)));
 
+  /** Sets the session cookie. The token itself is never placed in a response body. */
+  const issueCookie = (c: Context<AppEnv>, session: NewSession, now: Date) => {
+    c.header('set-cookie', sessionCookie(session.token, session.expiresAt, now));
+    c.header('cache-control', 'no-store');
+  };
+
   /**
    * Atomic admission BEFORE any expensive work: reserves one attempt on every key (a parallel burst cannot slip past
    * the counter). Throws the generic 429 when the attempt must wait. Audits only state transitions.
@@ -68,6 +90,12 @@ export function authRoutes(services: Services) {
   /** A failed attempt was already counted at admission; it is only logged (hashed key references only). */
   const failed = (c: Context<AppEnv>, keys: ThrottleKey[]) => c.get('logger').warn('auth attempt failed', { keyRefs: keys.map(keyRef) });
 
+  /** The session the request already carries, if it is valid (for rotation on sign-in). */
+  const presentedSession = async (c: Context<AppEnv>, now: Date) => {
+    const token = readSessionToken(c.req.header('cookie'));
+    return token ? resolveSession(db, config.sessionKeys, token, now, config.session) : null;
+  };
+
   routes.post('/register', async (c) => {
     const input = await parseJson(c, registerRequestSchema);
     const now = nowOf(services);
@@ -86,9 +114,10 @@ export function authRoutes(services: Services) {
       throw registrationRefused();
     }
     await throttle.recordSuccess(null, ip);
-    const session = await createSession(db, config.sessionKeys, user.id, config.sessionTtlHours, now);
+    const session = await createSession(db, config.sessionKeys, user.id, config.session, now, { deviceLabel: deviceLabel(c.req.header('user-agent')) });
     await recordAudit(db, { userId: user.id, event: 'auth.register', metadata: { ownerBound: true, passwordIterations: policy() } }, now);
-    const body: AuthSessionResponse = { ...session, user };
+    issueCookie(c, session, now);
+    const body: AuthSessionResponse = { expiresAt: session.expiresAt, user };
     return c.json(body, 201);
   });
 
@@ -113,21 +142,53 @@ export function authRoutes(services: Services) {
         await recordAudit(db, { userId: user.id, event: 'auth.password_rehashed', metadata: { fromFormat: result.parsed.format, fromIterations: result.parsed.iterations, toIterations: policy() } }, now);
       }
     }
-    const session = await createSession(db, config.sessionKeys, user.id, config.sessionTtlHours, now);
-    await recordAudit(db, { userId: user.id, event: 'auth.login', metadata: { priorFailures } }, now);
+    // Rotation on sign-in: a session this browser already carried is replaced, never reused (session fixation).
+    const previous = await presentedSession(c, now);
+    const session = await createSession(db, config.sessionKeys, user.id, config.session, now, {
+      deviceLabel: deviceLabel(c.req.header('user-agent')),
+      rotatedFrom: previous?.userId === user.id ? previous.sessionId : null,
+    });
+    if (previous) await revokeSession(db, previous.sessionId);
+    await recordAudit(db, { userId: user.id, event: 'auth.login', metadata: { priorFailures, rotated: previous !== null } }, now);
+    issueCookie(c, session, now);
     const { passwordHash: _omit, ...publicUser } = user;
-    const body: AuthSessionResponse = { ...session, user: publicUser };
+    const body: AuthSessionResponse = { expiresAt: session.expiresAt, user: publicUser };
     return c.json(body);
   });
 
-  // Owner only. The current password is required (re-authentication); success revokes every OTHER session.
-  routes.post('/password', requireOwner(services), async (c) => {
+  // Re-authentication (F2.2): the owner proves the password again; the session token is rotated and auth_time is set,
+  // which opens the 10-minute window for sensitive operations. Same throttles and generic errors as sign-in.
+  routes.post('/reauth', requireOwner(services), async (c) => {
+    const auth = c.get('auth');
+    if (!auth) throw AppError.unauthorized();
+    const input = await parseJson(c, reauthRequestSchema);
+    const now = nowOf(services);
+    const account = await findPasswordHash(db, auth.userId);
+    if (!account) throw sessionEnded();
+    const keys = [await ipKey(c), await throttle.key('account', account.email)];
+    await admit(c, keys, now, auth.userId);
+    const result = await verifyPassword(input.password, account.passwordHash, policy());
+    if (!result.ok) {
+      failed(c, keys);
+      throw AppError.unauthorized('The password is incorrect.', 'invalid_credentials');
+    }
+    await throttle.recordSuccess(keys[1]!, keys[0]!);
+    const rotated = await rotateSession(db, config.sessionKeys, auth, now);
+    if (!rotated) throw sessionEnded(); // revoked while re-authenticating
+    await recordAudit(db, { userId: auth.userId, event: 'auth.reauthenticated' }, now);
+    issueCookie(c, rotated, now);
+    return c.body(null, 204);
+  });
+
+  // Owner only, sensitive: needs a re-authentication within 10 minutes AND the current password (F2.1). Success
+  // revokes every OTHER session and rotates this one.
+  routes.post('/password', requireRecentAuth(services), async (c) => {
     const auth = c.get('auth');
     if (!auth) throw AppError.unauthorized();
     const input = await parseJson(c, changePasswordRequestSchema);
     const now = nowOf(services);
     const account = await findPasswordHash(db, auth.userId);
-    if (!account) throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    if (!account) throw sessionEnded();
     const keys = [await ipKey(c), await throttle.key('account', account.email)];
     await admit(c, keys, now, auth.userId);
     const current = await verifyPassword(input.currentPassword, account.passwordHash, policy());
@@ -145,8 +206,42 @@ export function authRoutes(services: Services) {
       { sql: 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', params: [newHash, now.toISOString(), auth.userId] },
       { sql: 'DELETE FROM sessions WHERE user_id = ? AND id <> ?', params: [auth.userId, auth.sessionId] },
     ]);
+    // Privilege change: this session's token is rotated too.
+    const rotated = await rotateSession(db, config.sessionKeys, auth, now);
     await recordAudit(db, { userId: auth.userId, event: 'auth.password_changed', metadata: { revokedSessions: revoked } }, now);
+    if (rotated) issueCookie(c, rotated, now);
+    else c.header('set-cookie', clearedSessionCookie());
     return c.body(null, 204);
+  });
+
+  // ---- Device / session visibility (F2.2) -----------------------------------------------------------------------
+  routes.get('/sessions', requireOwner(services), async (c) => {
+    const auth = c.get('auth');
+    if (!auth) throw AppError.unauthorized();
+    const body: SessionsResponse = { sessions: await listSessions(db, auth.userId, auth.sessionId, nowOf(services), config.session) };
+    return c.json(body);
+  });
+
+  // Sensitive: revoking a session needs a re-authentication within 10 minutes.
+  routes.delete('/sessions/:id', requireRecentAuth(services), async (c) => {
+    const auth = c.get('auth');
+    if (!auth) throw AppError.unauthorized();
+    const id = c.req.param('id');
+    if (!(await revokeUserSession(db, auth.userId, id))) throw AppError.notFound('Session not found.');
+    const current = id === auth.sessionId;
+    await recordAudit(db, { userId: auth.userId, event: 'auth.session_revoked', metadata: { current } }, nowOf(services));
+    if (current) c.header('set-cookie', clearedSessionCookie());
+    return c.body(null, 204);
+  });
+
+  routes.post('/sessions/revoke-all', requireRecentAuth(services), async (c) => {
+    const auth = c.get('auth');
+    if (!auth) throw AppError.unauthorized();
+    const { includeCurrent } = await parseJson(c, revokeAllSessionsRequestSchema);
+    const revoked = await revokeUserSessions(db, auth.userId, includeCurrent ? null : auth.sessionId);
+    await recordAudit(db, { userId: auth.userId, event: 'auth.sessions_revoked', metadata: { revoked, includeCurrent } }, nowOf(services));
+    if (includeCurrent) c.header('set-cookie', clearedSessionCookie());
+    return c.json({ revoked });
   });
 
   routes.post('/logout', requireAuth(services), async (c) => {
@@ -154,6 +249,7 @@ export function authRoutes(services: Services) {
     if (!auth) throw AppError.unauthorized();
     await revokeSession(db, auth.sessionId);
     await recordAudit(db, { userId: auth.userId, event: 'auth.logout' }, nowOf(services));
+    c.header('set-cookie', clearedSessionCookie());
     return c.body(null, 204);
   });
 
@@ -161,7 +257,7 @@ export function authRoutes(services: Services) {
     const auth = c.get('auth');
     if (!auth) throw AppError.unauthorized();
     const user = await findUserById(db, auth.userId);
-    if (!user) throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    if (!user) throw sessionEnded();
     const body: MeResponse = { user };
     return c.json(body);
   });

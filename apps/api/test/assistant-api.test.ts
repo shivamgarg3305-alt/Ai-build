@@ -7,7 +7,7 @@ import {
 } from '@assistant/shared';
 import { describe, expect, it } from 'vitest';
 import { IDENTITY_DECLARATION } from '../src/assistant/identity';
-import { client, createTestApp, registerOwner } from './helpers';
+import { CSRF_HEADERS, client, createTestApp, registerOwner, sessionCookieHeader } from './helpers';
 
 async function setup() {
   const ctx = createTestApp();
@@ -28,7 +28,7 @@ describe('assistant API: access control', () => {
       ['POST', '/assistant/instructions/preview'],
     ];
     for (const [method, path] of routes) {
-      const res = await app.request(`/api/v1${path}`, { method });
+      const res = await app.request(`/api/v1${path}`, { method, headers: CSRF_HEADERS });
       expect(res.status, `${method} ${path}`).toBe(401);
     }
   });
@@ -184,7 +184,8 @@ describe('POST /assistant/instructions/preview', () => {
 describe('health reports instruction integrity', () => {
   it('is ok with verified versions on a migrated database', async () => {
     const { app } = createTestApp();
-    const body = (await (await app.request('/api/v1/health')).json()) as { checks: { instructions: unknown } };
+    const token = await registerOwner(app);
+    const body = (await (await app.request('/api/v1/health/details', { headers: sessionCookieHeader(token) })).json()) as { checks: { instructions: unknown } };
     expect(body.checks.instructions).toEqual({ status: 'ok', identityVersion: '1.0.0', constitutionVersion: '1.0.0', personalityVersion: '1.0.0' });
   });
 });

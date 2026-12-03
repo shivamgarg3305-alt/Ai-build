@@ -11,9 +11,18 @@ AI_ENABLED = "false"
 # Secrets, set with `npx wrangler secret put <NAME>`: SESSION_SECRET (or SESSION_KEYS for rotation), BOOTSTRAP_TOKEN
 # (one-time owner registration; delete it afterwards), THROTTLE_KEYS (required in production), GEMINI_API_KEY
 # The owner also confirms the terms review: GEMINI_TERMS_REVIEWED = "true"
-# Set to your deployed web origin(s), comma-separated.
-CORS_ORIGINS = "https://assistant-web.pages.dev"
+# F2.2 one-origin model: the single origin that serves both the PWA and the API (no CORS). Placeholder; never deployed.
+APP_ORIGIN = "https://REPLACE_WITH_YOUR_PAPPU_ORIGIN"
 # SESSION_SECRET is a secret, not a var: `npx wrangler secret put SESSION_SECRET`
+
+# The built PWA (npm run build -w @assistant/web) is served by this same Worker, from the same origin as the API.
+# run_worker_first: every request passes through the Worker, which adds the security headers to static responses too.
+# UNVERIFIED on Cloudflare (never deployed): header behaviour on real static-asset responses and the SPA fallback.
+[assets]
+directory = "../web/dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = true
 
 [[d1_databases]]
 binding = "DB"

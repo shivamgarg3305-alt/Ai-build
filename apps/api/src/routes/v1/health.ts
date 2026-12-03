@@ -1,8 +1,9 @@
 import { Hono } from 'hono';
-import type { HealthResponse } from '@assistant/shared';
+import type { HealthResponse, PublicHealthResponse } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { getCoreLayers } from '../../assistant/core';
 import { ensureInstructionRevisions } from '../../assistant/ledger';
+import { requireAuth } from '../../middleware/require-auth';
 import type { Services } from '../../services';
 
 const REQUIRED_TABLES = ['users', 'instruction_revisions', 'personality_settings', 'user_preferences', 'ai_usage'] as const;
@@ -10,7 +11,15 @@ const REQUIRED_TABLES = ['users', 'instruction_revisions', 'personality_settings
 export function healthRoutes(services: Services) {
   const routes = new Hono<AppEnv>();
 
-  routes.get('/', async (c) => {
+  // Public liveness only (F2.2, V11): the process is up and answering. No version, environment, driver, schema or
+  // database state is revealed, and no database work is done for an unauthenticated caller.
+  routes.get('/', (c) => {
+    const body: PublicHealthResponse = { status: 'ok' };
+    return c.json(body);
+  });
+
+  // Full detail, only for a signed-in session.
+  routes.get('/details', requireAuth(services), async (c) => {
     const log = c.get('logger');
     const started = performance.now();
     let dbStatus: 'ok' | 'error' = 'ok';

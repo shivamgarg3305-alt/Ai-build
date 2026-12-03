@@ -1,7 +1,21 @@
 import { z } from 'zod';
 
+// zod's object parser can compile a fast path with `new Function`, and probes for that ability at schema
+// CONSTRUCTION time. PAPPU's production CSP forbids eval (no 'unsafe-eval'), and even the caught probe is reported as a
+// CSP violation. jitless mode (zod's documented setting for strict-CSP environments) skips both the probe and the
+// compiled path; parsing results are identical. It must run before any schema below is constructed, which is why it
+// lives at the top of the module that defines them.
+z.config({ jitless: true });
+
 export const API_VERSION = 'v1' as const;
 export const API_PREFIX = `/api/${API_VERSION}` as const;
+
+// ---- Browser session and CSRF (F2.2) ----------------------------------------
+/** The HttpOnly session cookie. The __Host- prefix requires Secure, Path=/ and no Domain attribute. */
+export const SESSION_COOKIE = '__Host-pappu_session' as const;
+/** Required on every state-changing API request, together with an Origin equal to the app origin. */
+export const CSRF_HEADER = 'X-PAPPU-Request' as const;
+export const CSRF_HEADER_VALUE = '1' as const;
 
 // ---- Errors ---------------------------------------------------------------
 export const errorResponseSchema = z.object({
@@ -15,6 +29,11 @@ export const errorResponseSchema = z.object({
 export type ErrorResponse = z.infer<typeof errorResponseSchema>;
 
 // ---- Health ---------------------------------------------------------------
+/** Public liveness only (GET /health). Reveals nothing about versions, environment or the database. */
+export const publicHealthResponseSchema = z.object({ status: z.literal('ok') });
+export type PublicHealthResponse = z.infer<typeof publicHealthResponseSchema>;
+
+/** Full detail (GET /health/details), only for a signed-in session. */
 export const healthResponseSchema = z.object({
   status: z.enum(['ok', 'degraded']),
   version: z.string(),
@@ -73,12 +92,33 @@ export const publicUserSchema = z.object({
 });
 export type PublicUser = z.infer<typeof publicUserSchema>;
 
+/** The session itself travels only in the HttpOnly cookie; no token is ever returned to JavaScript. */
 export const authSessionResponseSchema = z.object({
-  token: z.string(),
   expiresAt: z.string(),
   user: publicUserSchema,
 });
 export type AuthSessionResponse = z.infer<typeof authSessionResponseSchema>;
+
+/** Re-authentication for sensitive operations (the password again, within the last 10 minutes). */
+export const reauthRequestSchema = z.object({ password: z.string().min(1).max(128) });
+export type ReauthRequest = z.infer<typeof reauthRequestSchema>;
+
+export const sessionInfoSchema = z.object({
+  id: z.string(),
+  deviceLabel: z.string(),
+  createdAt: z.string(),
+  lastSeenAt: z.string(),
+  expiresAt: z.string(),
+  current: z.boolean(),
+});
+export type SessionInfo = z.infer<typeof sessionInfoSchema>;
+export const sessionsResponseSchema = z.object({ sessions: z.array(sessionInfoSchema) });
+export type SessionsResponse = z.infer<typeof sessionsResponseSchema>;
+
+/** includeCurrent=false signs out every OTHER device; true also ends this one. */
+export const revokeAllSessionsRequestSchema = z.object({ includeCurrent: z.boolean() });
+export type RevokeAllSessionsRequest = z.infer<typeof revokeAllSessionsRequestSchema>;
+export const revokeAllSessionsResponseSchema = z.object({ revoked: z.number().int().nonnegative() });
 
 export const meResponseSchema = z.object({ user: publicUserSchema });
 export type MeResponse = z.infer<typeof meResponseSchema>;

@@ -7,8 +7,14 @@ import { loadConfig } from './env';
 import { InProcessJobRunner } from './jobs/in-process';
 import { createLogger } from './logger';
 
+interface AssetsBinding {
+  fetch(request: Request): Promise<Response>;
+}
+
 interface WorkerEnv {
   DB: D1DatabaseLike;
+  /** Workers Static Assets (wrangler.toml [assets]): the built PWA on the same origin as the API. */
+  ASSETS?: AssetsBinding;
   [key: string]: unknown;
 }
 
@@ -31,6 +37,9 @@ function getApp(env: WorkerEnv) {
       jobs: new InProcessJobRunner(logger),
       // Set by Cloudflare's edge; a client cannot override it.
       clientIp: (c) => c.req.header('cf-connecting-ip') ?? null,
+      // run_worker_first = true routes every request through this Worker, so the PWA gets the same security headers
+      // as the API (createApp adds them). Asset lookup and the SPA fallback are the binding's own behaviour.
+      ...(env.ASSETS ? { staticAssets: (request: Request) => env.ASSETS!.fetch(request) } : {}),
     });
   }
   return app;

@@ -21,6 +21,12 @@ export interface Services {
    * client-controlled header such as X-Forwarded-For. Absent or null: every client shares one throttle bucket.
    */
   clientIp?: (c: Context<AppEnv>) => string | null | undefined;
+  /**
+   * The built PWA, served from the same origin as the API (F2.2). Node: files from WEB_DIST_DIR; Workers: the static
+   * assets binding. Returns the asset, index.html for a client-side route, or a 404. Absent: API only (development,
+   * where Vite serves the app and proxies /api, so the browser still sees one origin).
+   */
+  staticAssets?: (request: Request) => Promise<Response>;
   /** Clock for authentication decisions (tests substitute it to move time). Defaults to the system clock. */
   now?: () => Date;
 }

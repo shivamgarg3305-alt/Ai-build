@@ -1,17 +1,20 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, fetchAiStatus, login, sendConversation } from './api';
+import { ApiError, fetchAiStatus, login, reauthenticate, sendConversation } from './api';
 import { onUnauthorized } from './session';
 import { apiError, json, mockFetch, reply, status } from '../test/helpers';
 
 describe('api client', () => {
   afterEach(() => vi.useRealTimers());
 
-  it('sends the bearer token and only the messages, and validates the reply', async () => {
-    localStorage.setItem('assistant.session', 'tok-abc');
+  it('sends only the messages, same-origin with the CSRF header and no token, and validates the reply', async () => {
     const { calls } = mockFetch({ 'POST /assistant/respond': () => json(reply('Hello, Sir.')) });
     const result = await sendConversation([{ role: 'user', content: 'hi' }]);
     expect(result.message.content).toBe('Hello, Sir.');
-    expect(calls[0]!.headers.get('authorization')).toBe('Bearer tok-abc');
+    // F2.2: the browser attaches the HttpOnly cookie itself; the app never sends a credential.
+    expect(calls[0]!.headers.get('authorization')).toBeNull();
+    expect(calls[0]!.headers.get('x-pappu-request')).toBe('1');
+    expect(calls[0]!.credentials).toBe('same-origin');
+    expect(calls[0]!.url).toBe('/api/v1/assistant/respond'); // relative: always this page's own origin
     expect(calls[0]!.body).toEqual({ messages: [{ role: 'user', content: 'hi' }] });
   });
 
@@ -45,26 +48,31 @@ describe('api client', () => {
     expect(await pending).toMatchObject({ code: 'timeout', retryable: true });
   });
 
-  it('signs the user out when the server rejects the stored token', async () => {
-    localStorage.setItem('assistant.session', 'expired');
+  it('signs the user out when the server says the session is gone', async () => {
     const listener = vi.fn();
     const off = onUnauthorized(listener);
     mockFetch({ 'GET /assistant/ai/status': () => apiError(401, 'invalid_session', 'Your session is invalid or has expired.') });
     await expect(fetchAiStatus()).rejects.toMatchObject({ status: 401 });
     expect(listener).toHaveBeenCalledTimes(1);
-    expect(localStorage.getItem('assistant.session')).toBeNull();
+    off();
+  });
+
+  it('does not sign out on a wrong password during re-authentication (the session is intact)', async () => {
+    const listener = vi.fn();
+    const off = onUnauthorized(listener);
+    mockFetch({ 'POST /auth/reauth': () => apiError(401, 'invalid_credentials', 'The password is incorrect.') });
+    await expect(reauthenticate('nope')).rejects.toMatchObject({ code: 'invalid_credentials' });
+    expect(listener).not.toHaveBeenCalled();
     off();
   });
 
   it('does not treat a wrong password as an expired session', async () => {
-    localStorage.setItem('assistant.session', 'still-valid');
     const listener = vi.fn();
     const off = onUnauthorized(listener);
     const { calls } = mockFetch({ 'POST /auth/login': () => apiError(401, 'invalid_credentials', 'Email or password is incorrect.') });
     await expect(login('a@b.test', 'wrong')).rejects.toMatchObject({ code: 'invalid_credentials' });
     expect(listener).not.toHaveBeenCalled();
-    expect(localStorage.getItem('assistant.session')).toBe('still-valid');
-    expect(calls[0]!.headers.get('authorization')).toBeNull(); // sign-in never sends a stale token
+    expect(calls[0]!.headers.get('authorization')).toBeNull(); // no client-side credential exists at all
     off();
   });
 

@@ -8,7 +8,7 @@ const EXPECTED_TABLES = [
   'messages', 'owner_binding', 'permissions', 'personality_settings', 'projects', 'sessions', 'tasks',
   'user_preferences', 'users',
 ];
-const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql'];
+const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql', '0005_sessions.sql'];
 
 describe('migrations', () => {
   it('create every table and are idempotent', async () => {

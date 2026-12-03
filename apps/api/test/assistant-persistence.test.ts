@@ -6,7 +6,7 @@ import { instructionPreviewResponseSchema, assistantIdentityResponseSchema } fro
 import { InstructionIntegrityError, ensureInstructionRevisions } from '../src/assistant/ledger';
 import { migrateSqlite } from '../src/db/migrate-node';
 import { SqliteDatabase } from '../src/db/sqlite';
-import { MIGRATIONS_DIR, client, createTestApp, loginOwner, registerOwner } from './helpers';
+import { MIGRATIONS_DIR, client, createTestApp, loginOwner, registerOwner, sessionCookieHeader } from './helpers';
 
 let dir: string;
 let dbPath: string;
@@ -74,11 +74,12 @@ describe('ledger integrity', () => {
   it('turns health degraded when integrity fails', async () => {
     const first = boot();
     await ensureInstructionRevisions(first.db);
+    const token = await registerOwner(first.app); // detailed health is for a signed-in session (F2.2)
     const tampered = await first.db.run("UPDATE instruction_revisions SET content_hash = 'deadbeef' WHERE layer = 'constitution'");
     expect(tampered.changes).toBe(1);
     await first.stop();
     const second = boot();
-    const res = await second.app.request('/api/v1/health');
+    const res = await second.app.request('/api/v1/health/details', { headers: sessionCookieHeader(token) });
     expect(res.status).toBe(503);
     const body = (await res.json()) as { status: string; checks: { instructions: { status: string } } };
     expect(body.status).toBe('degraded');

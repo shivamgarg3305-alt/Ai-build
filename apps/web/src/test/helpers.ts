@@ -7,6 +7,7 @@ export interface Call {
   method: string;
   body: unknown;
   headers: Headers;
+  credentials: RequestCredentials | undefined;
   signal: AbortSignal | null | undefined;
 }
 export type Handler = (call: Call) => Response | Promise<Response>;
@@ -25,7 +26,7 @@ export function mockFetch(routes: Record<string, Handler>) {
     const method = init?.method ?? 'GET';
     const key = `${method} ${url.pathname.replace('/api/v1', '')}`;
     const call: Call = {
-      key, url: url.pathname, method, headers: new Headers(init?.headers),
+      key, url: url.pathname, method, headers: new Headers(init?.headers), credentials: init?.credentials,
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined, signal: init?.signal,
     };
     calls.push(call);

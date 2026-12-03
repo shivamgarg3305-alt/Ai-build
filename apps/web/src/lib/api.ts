@@ -1,21 +1,27 @@
 import {
   API_PREFIX,
+  CSRF_HEADER,
+  CSRF_HEADER_VALUE,
   aiStatusSchema,
   authSessionResponseSchema,
   errorResponseSchema,
   healthResponseSchema,
   meResponseSchema,
   respondResponseSchema,
+  revokeAllSessionsResponseSchema,
+  sessionsResponseSchema,
   type AiStatus,
   type AuthSessionResponse,
   type ConversationMessage,
   type HealthResponse,
   type PublicUser,
   type RespondResponse,
+  type SessionInfo,
 } from '@assistant/shared';
-import { clearToken, getToken, notifyUnauthorized } from './session';
+import { notifyUnauthorized } from './session';
 
-const base = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, '');
+// F2.2 one origin: the API is always this page's own origin (/api/...). There is no configurable API host and no
+// cross-origin request; the browser attaches the HttpOnly session cookie by itself (credentials: 'same-origin').
 const DEFAULT_TIMEOUT_MS = 15_000;
 /** Longer than the server's provider timeout plus one retry, so the server's answer arrives before we give up. */
 const RESPOND_TIMEOUT_MS = 100_000;
@@ -59,10 +65,9 @@ interface RequestOptions<T> {
 
 async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
   const { method = 'GET', body, signal, schema, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
-  const headers: Record<string, string> = { accept: 'application/json' };
+  // The CSRF marker goes on every request; the server requires it (with a matching Origin) on state changes.
+  const headers: Record<string, string> = { accept: 'application/json', [CSRF_HEADER]: CSRF_HEADER_VALUE };
   if (body !== undefined) headers['content-type'] = 'application/json';
-  const token = auth ? getToken() : null;
-  if (token) headers['authorization'] = `Bearer ${token}`;
 
   const controller = new AbortController();
   let timedOut = false;
@@ -75,9 +80,11 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
 
   let res: Response;
   try {
-    res = await fetch(`${base}${API_PREFIX}${path}`, {
+    res = await fetch(`${API_PREFIX}${path}`, {
       method,
       headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       signal: controller.signal,
     });
@@ -95,10 +102,9 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
 
   if (!res.ok) {
     const failure = errorResponseSchema.safeParse(payload);
-    if (res.status === 401 && auth) {
-      clearToken();
-      notifyUnauthorized();
-    }
+    // A 401 means the session is gone, EXCEPT a wrong password on re-authentication (invalid_credentials), which
+    // leaves the session intact.
+    if (res.status === 401 && auth && !(failure.success && failure.data.error.code === 'invalid_credentials')) notifyUnauthorized();
     throw new ApiError(
       failure.success ? failure.data.error.code : 'bad_response',
       failure.success ? failure.data.error.message : `The server returned an unexpected response (${res.status}).`,
@@ -112,7 +118,7 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
   return parsed.data;
 }
 
-// ---- health (public) -------------------------------------------------------------------------------------------
+// ---- health (detailed report: signed in only; the public /health is liveness only) ---------------------------------
 /** A 503 still carries a valid body describing what is wrong, so it is returned, not thrown. */
 export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
   const timeout = new AbortController();
@@ -121,9 +127,9 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
 
   let res: Response;
   try {
-    res = await fetch(`${base}${API_PREFIX}/health`, { signal: timeout.signal, headers: { accept: 'application/json' } });
+    res = await fetch(`${API_PREFIX}/health/details`, { signal: timeout.signal, headers: { accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' });
   } catch {
-    throw new ApiError('network_error', 'The API did not respond. Start it with npm run dev:api, or check VITE_API_BASE_URL.', undefined, { retryable: true });
+    throw new ApiError('network_error', 'The API did not respond. Start it with npm run dev:api.', undefined, { retryable: true });
   } finally {
     clearTimeout(timer);
   }
@@ -132,6 +138,7 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
   const health = healthResponseSchema.safeParse(body);
   if (health.success && (res.status === 200 || res.status === 503)) return health.data;
 
+  if (res.status === 401) notifyUnauthorized();
   const failure = errorResponseSchema.safeParse(body);
   throw new ApiError(
     failure.success ? failure.data.error.code : 'bad_response',
@@ -150,6 +157,20 @@ export const register = (email: string, displayName: string, password: string, b
 export const fetchMe = async (): Promise<PublicUser> => (await apiRequest('/auth/me', { schema: meResponseSchema })).user;
 
 export const logout = (): Promise<void> => apiRequest<void>('/auth/logout', { method: 'POST' });
+
+/** Proves the password again; the server rotates the session cookie and opens the 10-minute window for sensitive actions. */
+export const reauthenticate = (password: string): Promise<void> => apiRequest<void>('/auth/reauth', { method: 'POST', body: { password } });
+
+// ---- devices / sessions ------------------------------------------------------------------------------------------
+export const fetchSessions = async (signal?: AbortSignal): Promise<SessionInfo[]> =>
+  (await apiRequest('/auth/sessions', { schema: sessionsResponseSchema, signal })).sessions;
+
+/** Sensitive: may fail with reauth_required (403). */
+export const revokeSession = (id: string): Promise<void> => apiRequest<void>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+/** Sensitive: may fail with reauth_required (403). includeCurrent=false signs out every other device. */
+export const revokeAllSessions = async (includeCurrent: boolean): Promise<number> =>
+  (await apiRequest('/auth/sessions/revoke-all', { method: 'POST', body: { includeCurrent }, schema: revokeAllSessionsResponseSchema })).revoked;
 
 // ---- assistant ---------------------------------------------------------------------------------------------------
 export const fetchAiStatus = (signal?: AbortSignal): Promise<AiStatus> => apiRequest('/assistant/ai/status', { schema: aiStatusSchema, signal });

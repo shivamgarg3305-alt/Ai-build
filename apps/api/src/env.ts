@@ -4,13 +4,6 @@ import { DEFAULT_GEMINI_BASE_URL, DEFAULT_GEMINI_MODEL, type AiConfig } from './
 import { APP_VERSION } from './version';
 import { ConfigError } from './errors';
 
-const csv = z.string().transform((value) =>
-  value
-    .split(',')
-    .map((item) => item.trim())
-    .filter(Boolean),
-);
-
 const flag = z
   .enum(['true', 'false'])
   .default('false')
@@ -25,7 +18,12 @@ const envSchema = z.object({
   API_PORT: z.coerce.number().int().min(1).max(65535).default(8787),
   DATABASE_PATH: z.string().min(1).default('./data/assistant.db'),
   STORAGE_DIR: z.string().min(1).default('./data/storage'),
-  CORS_ORIGINS: csv.default(['http://localhost:5173']),
+  // The single origin that serves both the PWA and the API (F2.2 one-origin model). State-changing requests must
+  // carry exactly this Origin. Required in production; elsewhere it defaults to the Vite dev server. There is no
+  // CORS: no other origin is ever allowed to call the API.
+  APP_ORIGIN: z.string().min(1).optional(),
+  // Node only, optional: serve the built PWA (apps/web/dist) from the same origin as the API. Relative to apps/api.
+  WEB_DIST_DIR: z.string().min(1).optional(),
   // Session-token HMAC keys. SESSION_KEYS="id:secret,id:secret" (the FIRST is current; the others only verify
   // existing sessions until removed). SESSION_SECRET alone is the legacy single key, exposed as key id "v1".
   SESSION_SECRET: z.string().min(32, 'must be at least 32 characters').optional(),
@@ -45,11 +43,12 @@ const envSchema = z.object({
     .min(600_000, 'must be at least 600000 (the approved minimum; it is never lowered automatically)')
     .max(10_000_000)
     .default(600_000),
+  // Absolute session lifetime. F2.2 policy: at most 30 days (720 hours); shorter values are allowed.
   SESSION_TTL_HOURS: z.coerce
     .number()
     .int()
     .min(1)
-    .max(24 * 90)
+    .max(24 * 30, 'must be at most 720 (the approved 30-day absolute session lifetime)')
     .default(24 * 30),
 
   // ---- AI provider (Phase 3). Everything is off until the owner turns it on. ----
@@ -99,6 +98,23 @@ export const AUTH_THROTTLE_DEFAULTS: AuthThrottleConfig = {
   maxRows: 20_000,
   cleanupEvery: 50,
   idleMs: 24 * 60 * 60_000,
+};
+
+/** Session lifecycle from the approved F2.2 design. Only the absolute lifetime can be shortened by configuration. */
+export interface SessionPolicy {
+  absoluteMs: number;
+  /** Signed out after this long without an authenticated request. */
+  idleMs: number;
+  /** Sensitive operations require a password proof (auth_time) within this window. */
+  reauthMs: number;
+  /** last_seen_at is written at most this often per session. */
+  touchIntervalMs: number;
+}
+
+export const SESSION_POLICY_DEFAULTS: Omit<SessionPolicy, 'absoluteMs'> = {
+  idleMs: 7 * 24 * 60 * 60_000,
+  reauthMs: 10 * 60_000,
+  touchIntervalMs: 60_000,
 };
 
 const SESSION_KEY_ID = /^[a-z0-9]{1,16}$/;
@@ -151,10 +167,13 @@ export interface AppConfig {
   port: number;
   databasePath: string;
   storageDir: string;
-  corsOrigins: string[];
+  /** The one origin of the PWA and API (scheme://host[:port]). */
+  appOrigin: string;
+  /** Node only: directory of the built PWA to serve from the same origin, if configured. */
+  webDistDir: string | undefined;
   /** Session-token HMAC keys; index 0 is the current key. Never logged or returned. */
   sessionKeys: SessionKey[];
-  sessionTtlHours: number;
+  session: SessionPolicy;
   /** Throttle-key HMAC keys, independent of sessionKeys; index 0 is current. Never logged or returned. */
   throttleKeys: SessionKey[];
   /** True only when NODE_ENV=test and THROTTLE_KEYS is unset (a per-process random key). */
@@ -187,6 +206,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const sessionKeys = parseSessionKeys(e.SESSION_KEYS, e.SESSION_SECRET, extra);
   const baseUrl = validateBaseUrl(e.GEMINI_BASE_URL, e.NODE_ENV, extra);
   const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
+  const appOrigin = parseAppOrigin(e.APP_ORIGIN, e.NODE_ENV, extra);
   const password: PasswordPolicy = { iterations: e.PASSWORD_PBKDF2_ITERATIONS };
   try {
     new Intl.DateTimeFormat('en-CA', { timeZone: e.AI_QUOTA_TIMEZONE });
@@ -210,11 +230,12 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     port: e.API_PORT,
     databasePath: e.DATABASE_PATH,
     storageDir: e.STORAGE_DIR,
-    corsOrigins: e.CORS_ORIGINS,
+    appOrigin,
+    webDistDir: e.WEB_DIST_DIR,
     sessionKeys,
     throttleKeys: throttle.keys,
     throttleKeysEphemeral: throttle.ephemeral,
-    sessionTtlHours: e.SESSION_TTL_HOURS,
+    session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,
     password,
     authThrottle: structuredClone(AUTH_THROTTLE_DEFAULTS),
@@ -238,6 +259,32 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
 }
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+
+export const DEV_APP_ORIGIN = 'http://localhost:5173';
+
+/**
+ * The app origin, exactly as a browser sends it in the Origin header: scheme://host[:port], nothing else. https is
+ * required, except plain http on a loopback host outside production (local development and the local browser tests).
+ * Required in production: the CSRF check needs it, and guessing it from request headers is not safe.
+ */
+function parseAppOrigin(raw: string | undefined, env: string, problems: string[]): string {
+  if (raw === undefined) {
+    if (env === 'production') problems.push('APP_ORIGIN: required in production (for example https://pappu.example.com)');
+    return DEV_APP_ORIGIN;
+  }
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    problems.push('APP_ORIGIN: not a valid URL');
+    return raw;
+  }
+  if (url.origin !== raw) problems.push('APP_ORIGIN: must be an origin only (scheme://host[:port]) with no path, query or trailing slash');
+  const httpsOk = url.protocol === 'https:';
+  const loopbackOk = url.protocol === 'http:' && LOOPBACK.has(url.hostname) && env !== 'production';
+  if (!httpsOk && !loopbackOk) problems.push('APP_ORIGIN: must be https (plain http only for a loopback host outside production)');
+  return url.origin;
+}
 
 /** HTTPS only. Plain http is accepted solely for loopback and never in production (used to test against a local fake). */
 function validateBaseUrl(raw: string, env: string, problems: string[]): string {

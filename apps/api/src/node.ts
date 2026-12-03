@@ -10,6 +10,7 @@ import { InProcessJobRunner } from './jobs/in-process';
 import { loadDotEnv } from './load-env';
 import { createLogger } from './logger';
 import type { Services } from './services';
+import { nodeStaticAssets } from './static/node-assets';
 import { LocalFsStorage } from './storage/local';
 
 loadDotEnv();
@@ -56,10 +57,12 @@ const services: Services = {
   jobs,
   // The socket address reported by Node, never a client-supplied forwarding header.
   clientIp: (c) => (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? null,
+  // One origin: serve the built PWA too when WEB_DIST_DIR is set (otherwise Vite serves it and proxies /api).
+  ...(config.webDistDir ? { staticAssets: nodeStaticAssets(config.webDistDir) } : {}),
 };
 
 const server = serve({ fetch: createApp(services).fetch, port: config.port, hostname: config.host }, (info) => {
-  logger.info('api listening', { host: info.address, port: info.port, env: config.env, database: config.databasePath });
+  logger.info('api listening', { host: info.address, port: info.port, env: config.env, database: config.databasePath, appOrigin: config.appOrigin, servesWeb: Boolean(config.webDistDir) });
 });
 
 async function shutdown(signal: string) {

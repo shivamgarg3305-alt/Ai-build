@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { PublicUser } from '@assistant/shared';
 import { ApiError, fetchMe, login, logout, register } from '../lib/api';
-import { clearToken, getToken, onUnauthorized, setToken } from '../lib/session';
+import { onUnauthorized } from '../lib/session';
 
 export type AuthState =
   | { status: 'checking' }
@@ -20,14 +20,11 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: ReactNode }) {
-  const [state, setState] = useState<AuthState>(() => (getToken() ? { status: 'checking' } : { status: 'signedOut' }));
+  // F2.2: whether a session exists is known only to the server (the cookie is HttpOnly), so every start asks /auth/me.
+  const [state, setState] = useState<AuthState>({ status: 'checking' });
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    if (!getToken()) {
-      setState({ status: 'signedOut' });
-      return;
-    }
     let cancelled = false;
     setState({ status: 'checking' });
     fetchMe()
@@ -45,14 +42,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => onUnauthorized(() => setState({ status: 'signedOut' })), []);
 
   const signIn = useCallback(async (email: string, password: string) => {
-    const session = await login(email, password);
-    setToken(session.token);
+    const session = await login(email, password); // the server sets the HttpOnly cookie
     setState({ status: 'signedIn', user: session.user });
   }, []);
 
   const signUp = useCallback(async (email: string, displayName: string, password: string, bootstrapToken: string) => {
     const session = await register(email, displayName, password, bootstrapToken);
-    setToken(session.token);
     setState({ status: 'signedIn', user: session.user });
   }, []);
 
@@ -60,9 +55,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       await logout();
     } catch {
-      /* signing out locally still ends this device's session */
+      /* the server clears the cookie; if it could not be reached, the next request finds no valid session */
     }
-    clearToken();
     setState({ status: 'signedOut' });
   }, []);
 

@@ -4,7 +4,7 @@
 
 1. **The app core is runtime-agnostic.** `createApp(services)` in `apps/api/src/app.ts` imports no Node or Cloudflare APIs. Two thin entry points assemble the real dependencies: `node.ts` (SQLite + local filesystem) and `worker.ts` (D1). Tests build the same app with an in-memory database.
 2. **Everything external sits behind an interface** (`Database`, `ObjectStorage`, `AiProvider`, `JobQueue`) so a future phase adds an adapter instead of rewriting callers.
-3. **Secure and boring by default**: loopback bind, CORS allow-list, no secret defaults, validated config, generic 500s, redacted logs.
+3. **Secure and boring by default**: loopback bind, one origin with no CORS, HttpOnly cookie sessions with CSRF checks, an explicit security-header set (strict CSP), no secret defaults, validated config, generic 500s, redacted logs.
 4. **No fake functionality.** Where something does not exist, the code or UI says so (a 501 error, a disabled composer, an empty state).
 5. **Strict black-and-white UI (permanent).** Pure white `#FFFFFF` backgrounds and pure black `#000000` text, icons, borders, buttons and controls. No other colours, no grey shades, no shadows, no dark mode, and no exceptions without the owner's explicit approval. See [DESIGN.md](DESIGN.md).
 
@@ -31,7 +31,7 @@
 
 ```
 request -> requestContext (id, scoped logger, access log)
-        -> secureHeaders -> CORS (/api) -> body limit 1 MB (/api)
+        -> security headers (every response) -> CSRF: Origin + X-PAPPU-Request (/api, state-changing) -> body limit 1 MB (/api)
         -> /api/v1/<route> -> parseJson (Zod) -> handler -> Database / services
         -> errors of any kind -> errorHandler -> { "error": { code, message, requestId, details? } }
 ```
@@ -51,10 +51,10 @@ Tables not yet used by code (`conversations`, `messages`, `attachments`, `memori
 ## Authentication
 
 - **Single owner.** `POST /auth/register` works once. The check and insert are one atomic statement (`INSERT ... WHERE NOT EXISTS`), so concurrent attempts cannot create two owners (tested).
-- **Passwords**: PBKDF2-SHA256 via WebCrypto (identical on Node and Workers), random 16-byte salt, 100,000 iterations (the Workers ceiling), constant-time comparison. Unknown emails are checked against a decoy hash so response time does not reveal which emails exist.
-- **Sessions**: a random 256-bit token is returned once; only `HMAC-SHA256(SESSION_SECRET, token)` is stored, so a database leak does not yield usable tokens. Clients send `Authorization: Bearer <token>`.
+- **Passwords**: PBKDF2-SHA256 via WebCrypto (identical on Node and Workers), random 16-byte salt, 600,000 iterations (the enforced minimum, F2.1), constant-time comparison. Unknown emails are checked against a decoy hash so response time does not reveal which emails exist.
+- **Sessions** (F2.2): a random 256-bit token travels only in the HttpOnly `__Host-pappu_session` cookie; only `HMAC-SHA256(session key, token)` is stored, so a database leak does not yield usable tokens. 30-day absolute and 7-day idle expiry; rotation on sign-in, re-authentication and password change; sensitive operations need a password proof within 10 minutes. There is no bearer-token path.
 - **Audit**: register, login, login failure and logout write `audit_logs` rows. Credentials are never recorded.
-- **Trade-offs** are listed under Known problems in the README (bearer vs cookie, no rate limit, iteration cap).
+- **Trade-offs** are listed under Known limitations in the README.
 
 ## Assistant instruction system
 
@@ -66,7 +66,7 @@ Layers 1 to 3 (identity, constitution, personality profile) are versioned source
 
 ## Frontend
 
-The app is gated by sign-in (existing auth API; the token is kept in `localStorage`). The Conversation screen talks to the engine through a small hook (`useConversation`) that keeps the thread in memory, marks a message `failed` rather than losing it, and sends the whole visible thread on each request. Mobile-first. Note: the current visual style (dark glass, amber accent) predates the permanent strict black-and-white rule in [DESIGN.md](DESIGN.md) and must be migrated. One `<nav>` is a floating glass tab bar on phones and a left rail from 900px up. It respects iOS safe-area insets and `viewport-fit=cover`. A skip link, visible focus rings, `aria-current` on the active route, live regions for loading and error states, and `prefers-reduced-motion` support cover the accessibility basics. State screens use one shared `StatePanel`. The API client validates every response with the shared Zod schemas before use.
+The app is gated by sign-in (existing auth API; since F2.2 the session is an HttpOnly cookie the app never sees, and nothing is kept in browser storage). The Conversation screen talks to the engine through a small hook (`useConversation`) that keeps the thread in memory, marks a message `failed` rather than losing it, and sends the whole visible thread on each request. Mobile-first. Note: the current visual style (dark glass, amber accent) predates the permanent strict black-and-white rule in [DESIGN.md](DESIGN.md) and must be migrated. One `<nav>` is a floating glass tab bar on phones and a left rail from 900px up. It respects iOS safe-area insets and `viewport-fit=cover`. A skip link, visible focus rings, `aria-current` on the active route, live regions for loading and error states, and `prefers-reduced-motion` support cover the accessibility basics. State screens use one shared `StatePanel`. The API client validates every response with the shared Zod schemas before use.
 
 ## Extension points for later phases
 

@@ -14,7 +14,7 @@ Phase 3 connects the assistant to Google Gemini and adds the conversation engine
 ## Architecture
 
 ```
-Browser (React)          POST /api/v1/assistant/respond   { messages: [{role, content}, ...] }   (bearer token)
+Browser (React)          POST /api/v1/assistant/respond   { messages: [{role, content}, ...] }   (session cookie)
    |                                   |
    |                      strict validation: only user/assistant roles, last must be user, unknown keys rejected
    |                                   |
@@ -160,15 +160,15 @@ Nothing is dropped silently: the response reports `context.dropped`, the web app
 
 ## Privacy and security measures
 
-- Credentials server-side only; bearer-token authentication on both routes (the existing auth, no second system).
+- Credentials server-side only; the owner's session cookie authenticates both routes (the existing auth, no second system), with the F2.2 CSRF check on `respond`.
 - Strict request validation: roles limited to user/assistant, last message must be the user's, unknown fields (`system`, `model`, `provider`, `temperature`, `apiKey`, `sessionContext`, ...) rejected, 8,000 characters per message, 1 MB body limit.
 - Provider, model, temperature and limits are never client input.
 - Responses validated against a shared schema before they are returned and again in the browser; message text is rendered as text, never as HTML.
 - Logs carry request id, provider, model, token counts, latency and the fingerprint. They never carry message text, instruction text or keys (tested and verified).
 - Local rate and usage limits protect the one expensive endpoint; they do not replace a rate limit on sign-in (see the README).
-- The browser stores only the session token (in `localStorage`, documented trade-off) and keeps the conversation in memory.
+- The browser stores nothing: the session is an HttpOnly cookie (F2.2) and the conversation is kept in memory.
 
-## API reference (all require a bearer token)
+## API reference (all require the owner's session cookie)
 
 `GET /api/v1/assistant/ai/status` returns state, activation, provider, model, `blockedUntil`/`blockedReason`, usage, limits and the data notice. Never the key.
 
@@ -229,7 +229,7 @@ Do this once, after the steps in [Secure credential setup](#secure-credential-se
 | `ai_timeout` | Provider slow | Raise `AI_REQUEST_TIMEOUT_MS`, or retry. |
 | `ai_response_blocked` | Provider safety filter | Rephrase. |
 | Status `degraded` or schema `missing` | Migration `0003` not applied | `npm run db:migrate` (or `wrangler d1 migrations apply DB --remote`). |
-| Browser shows "Can't reach the server" | API not running, wrong `VITE_API_BASE_URL`, or CORS (`CORS_ORIGINS` must list the web origin exactly) | Start the API; check the setting. |
+| Browser shows "Can't reach the server" | API not running, or the page is not opened at `APP_ORIGIN` (state changes are refused with `csrf_rejected` from any other origin) | Start the API; open the app at exactly `APP_ORIGIN`. |
 
 ## Sources
 

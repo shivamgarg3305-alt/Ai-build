@@ -1,36 +1,11 @@
-// The bearer token issued by POST /api/v1/auth/login. Kept in localStorage so the installed app stays signed in.
-// Trade-off (documented in the README): script running on this origin can read it, so the app must stay free of
-// injected content. All access is wrapped because storage can be unavailable (private mode, blocked storage).
-const KEY = 'assistant.session';
-
-export function getToken(): string | null {
-  try {
-    return localStorage.getItem(KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setToken(token: string): void {
-  try {
-    localStorage.setItem(KEY, token);
-  } catch {
-    /* storage unavailable: the session lasts until the page is closed */
-  }
-}
-
-export function clearToken(): void {
-  try {
-    localStorage.removeItem(KEY);
-  } catch {
-    /* nothing to clear */
-  }
-}
+// F2.2: the session lives ONLY in the HttpOnly __Host-pappu_session cookie, set and cleared by the server. This app
+// never sees, stores or sends a token itself: nothing about the session is in web storage or in any cookie that page
+// script can read, so script running on the page cannot steal it. What remains here is the sign-out signal.
 
 type Listener = () => void;
 const listeners = new Set<Listener>();
 
-/** Called when the server rejects the stored token, so the UI can return to the sign-in screen. */
+/** Called when the server says the session is gone (401), so the UI can return to the sign-in screen. */
 export function onUnauthorized(listener: Listener): () => void {
   listeners.add(listener);
   return () => listeners.delete(listener);

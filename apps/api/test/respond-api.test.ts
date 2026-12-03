@@ -9,7 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AiProviderError, type AiErrorKind } from '../src/ai/errors';
 import { sha256Hex } from '../src/assistant/layers';
 import { createLogger } from '../src/logger';
-import { AI_ACTIVE_ENV, AI_KEY, SECRET, client, createTestApp, fakeProvider, registerOwner } from './helpers';
+import { AI_ACTIVE_ENV, AI_KEY, CSRF_HEADERS, SECRET, client, createTestApp, fakeProvider, registerOwner, sessionCookieHeader } from './helpers';
 
 type Setup = { env?: Record<string, string>; handler?: Parameters<typeof fakeProvider>[0]; register?: boolean };
 
@@ -32,7 +32,7 @@ describe('conversation API: access and validation', () => {
   it('rejects unauthenticated requests', async () => {
     const { app } = createTestApp({ env: AI_ACTIVE_ENV });
     for (const [method, path] of [['POST', '/assistant/respond'], ['GET', '/assistant/ai/status']] as const) {
-      expect((await app.request(`/api/v1${path}`, { method })).status, path).toBe(401);
+      expect((await app.request(`/api/v1${path}`, { method, headers: CSRF_HEADERS })).status, path).toBe(401);
     }
   });
 
@@ -61,7 +61,7 @@ describe('conversation API: access and validation', () => {
 
   it('rejects malformed JSON', async () => {
     const { app, token, requests } = await setup();
-    const res = await app.request('/api/v1/assistant/respond', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{nope' });
+    const res = await app.request('/api/v1/assistant/respond', { method: 'POST', headers: { ...sessionCookieHeader(token), ...CSRF_HEADERS, 'content-type': 'application/json' }, body: '{nope' });
     expect(res.status).toBe(400);
     expect(requests).toHaveLength(0);
   });
@@ -395,7 +395,7 @@ describe('conversation API: cancellation', () => {
     const pending = app.request(
       new Request('http://test/api/v1/assistant/respond', {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        headers: { ...sessionCookieHeader(token), ...CSRF_HEADERS, 'content-type': 'application/json' },
         body: JSON.stringify({ messages: [{ role: 'user', content: 'Take your time' }] }),
         signal: controller.signal,
       }),

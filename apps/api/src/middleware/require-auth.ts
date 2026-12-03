@@ -1,17 +1,25 @@
 import type { MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../app-env';
+import { clearedSessionCookie, readSessionToken } from '../auth/cookie';
 import { checkOwner } from '../auth/owner';
 import { resolveSession } from '../auth/sessions';
 import { AppError } from '../errors';
 import { nowOf, type Services } from '../services';
 
-/** Any valid, unexpired session whose key is still configured. Grants identity, not owner authority. */
+/**
+ * Any valid session whose key is still configured, presented ONLY as the HttpOnly session cookie (F2.2). There is no
+ * Authorization/bearer path: a token never has to exist where page script could read it. Grants identity, not owner
+ * authority. Absolute and idle expiry are enforced by resolveSession.
+ */
 export function requireAuth(services: Services): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
-    const match = /^Bearer\s+(\S+)$/i.exec(c.req.header('authorization') ?? '');
-    if (!match?.[1]) throw AppError.unauthorized();
-    const auth = await resolveSession(services.db, services.config.sessionKeys, match[1], nowOf(services));
-    if (!auth) throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    const token = readSessionToken(c.req.header('cookie'));
+    if (!token) throw AppError.unauthorized();
+    const auth = await resolveSession(services.db, services.config.sessionKeys, token, nowOf(services), services.config.session);
+    if (!auth) {
+      c.header('set-cookie', clearedSessionCookie()); // a dead cookie is removed from the browser
+      throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    }
     c.set('auth', auth);
     await next();
   };

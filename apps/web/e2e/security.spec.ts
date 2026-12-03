@@ -1,0 +1,385 @@
+import { DatabaseSync } from 'node:sqlite';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { APP_ORIGIN, BOOTSTRAP_TOKEN, DATABASE_PATH, OTHER_ORIGIN } from '../playwright.config';
+
+// F2.2 production-browser security tests: the production build, served with the production headers by the real Node
+// server, driven in Chromium. Synthetic owner only. The tests run in order and share one signed-in browser context.
+
+const OWNER = { email: 'owner@example.test', name: 'Owner', password: 'e2e synthetic passphrase 1' };
+const COOKIE = '__Host-pappu_session';
+const HTML_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; " +
+  "base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; require-trusted-types-for 'script'";
+const API_CSP = "default-src 'none'; frame-ancestors 'none'";
+const PERMISSIONS = 'microphone=(), camera=(), geolocation=(), display-capture=(), usb=(), serial=(), bluetooth=(), payment=(), interest-cohort=()';
+const COMMON: Record<string, string> = {
+  'strict-transport-security': 'max-age=63072000; includeSubDomains',
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'permissions-policy': PERMISSIONS,
+  'cross-origin-opener-policy': 'same-origin',
+  'cross-origin-resource-policy': 'same-origin',
+  'x-frame-options': 'DENY',
+};
+
+type Violation = { directive: string; blocked: string; sample: string; source: string };
+declare global {
+  interface Window { __csp: Violation[] }
+}
+
+/** Every document records every CSP violation from its first byte (the init script runs before page scripts). */
+const COLLECTOR = () => {
+  window.__csp = [];
+  document.addEventListener(
+    'securitypolicyviolation',
+    (e) => window.__csp.push({ directive: e.effectiveDirective, blocked: e.blockedURI, sample: e.sample, source: `${e.sourceFile}:${e.lineNumber}` }),
+    true,
+  );
+};
+
+let context: BrowserContext;
+let page: Page;
+const consoleProblems: string[] = [];
+const requests: string[] = [];
+
+async function violations(p: Page = page): Promise<Violation[]> {
+  return p.evaluate(() => window.__csp);
+}
+async function expectClean(label: string, p: Page = page) {
+  // Violations are dispatched asynchronously: give the event loop a moment before reading them.
+  await p.waitForTimeout(150);
+  expect(await violations(p), `${label}: CSP violations`).toEqual([]);
+  expect(consoleProblems, `${label}: CSP / Trusted Types console errors`).toEqual([]);
+}
+const sessionCookies = async (ctx: BrowserContext = context) => (await ctx.cookies(APP_ORIGIN)).filter((c) => c.name === COOKIE);
+
+test.describe.configure({ mode: 'serial' });
+
+test.beforeAll(async ({ browser }) => {
+  context = await browser.newContext({ baseURL: APP_ORIGIN });
+  await context.addInitScript(COLLECTOR);
+  page = await context.newPage();
+  page.on('console', (msg) => {
+    if (/Content Security Policy|Trusted Type|Refused to (load|execute|apply|connect|frame)/i.test(msg.text())) consoleProblems.push(msg.text());
+  });
+  page.on('request', (req) => requests.push(req.url()));
+});
+test.afterAll(async () => context.close());
+
+test('the sign-in page loads with the production headers and no CSP violation', async () => {
+  const res = await page.goto('/');
+  expect(res!.status()).toBe(200);
+  const h = res!.headers();
+  expect(h['content-security-policy']).toBe(HTML_CSP);
+  for (const [name, value] of Object.entries(COMMON)) expect(h[name], name).toBe(value);
+  await expect(page.getByRole('heading', { name: 'Sign in', level: 1 })).toBeVisible();
+  await expectClean('sign-in page');
+});
+
+test('control: the collector really catches violations from page code (eval, zod\'s probe, sinks, images)', async () => {
+  // Code sent through page.evaluate comes from DevTools, which Chromium exempts from CSP's eval check. A genuine control
+  // must run as a PAGE script: serve a probe from this origin and add its <script src> to the real HTML response,
+  // keeping the server's real headers (CSP included).
+  const control = await context.newPage();
+  await control.route(`${APP_ORIGIN}/e2e-probe.js`, (route) =>
+    route.fulfill({
+      contentType: 'text/javascript',
+      body: `
+        const out = [];
+        try { eval('1'); out.push('eval ran'); } catch (e) { out.push('eval blocked: ' + e.name); }
+        // zod's own feature probe, exactly: the throw is caught, but the browser still REPORTS a violation. This is
+        // why @assistant/shared enables jitless mode (zod then never makes this call).
+        try { const F = Function; new F(''); out.push('zod probe ran'); } catch (e) { out.push('zod probe blocked: ' + e.name); }
+        try { document.body.insertAdjacentHTML('beforeend', '<b>x</b>'); out.push('html sink ran'); } catch (e) { out.push('html sink blocked: ' + e.name); }
+        const img = document.createElement('img');
+        img.src = 'https://example.invalid/pixel.png';
+        document.body.append(img);
+        window.__probe = out;
+      `,
+    }),
+  );
+  await control.route(`${APP_ORIGIN}/control`, async (route) => {
+    const real = await route.fetch({ url: `${APP_ORIGIN}/` });
+    const html = (await real.text()).replace('</body>', '<script src="/e2e-probe.js" defer></script></body>');
+    await route.fulfill({ response: real, body: html });
+  });
+  const res = await control.goto('/control');
+  expect(res!.headers()['content-security-policy']).toBe(HTML_CSP);
+  await control.waitForFunction(() => Array.isArray((window as unknown as { __probe?: unknown }).__probe));
+  expect(await control.evaluate(() => (window as unknown as { __probe: string[] }).__probe)).toEqual([
+    'eval blocked: EvalError',
+    'zod probe blocked: EvalError',
+    'html sink blocked: TypeError',
+  ]);
+  await control.waitForTimeout(300);
+  // With Trusted Types enforced, Chromium reports eval and the Function constructor as Trusted Types sink violations
+  // (checked first); 'unsafe-eval' is absent as well, so either check alone refuses them.
+  const seen = (await violations(control)).map((v) => `${v.directive} ${v.blocked} ${v.sample.split('|')[0]}`);
+  expect(seen).toEqual([
+    'require-trusted-types-for trusted-types-sink eval',
+    'require-trusted-types-for trusted-types-sink Function',
+    'require-trusted-types-for trusted-types-sink Element insertAdjacentHTML',
+    'img-src https://example.invalid/pixel.png ',
+  ]);
+  // Every one came from the probe; the real app on the same page reported nothing.
+  expect((await violations(control)).filter((v) => v.directive !== 'img-src').every((v) => v.source.includes('/e2e-probe.js'))).toBe(true);
+  await control.close();
+});
+
+test('owner registration through the UI: the session is only an HttpOnly, Secure, SameSite=Strict, host-only cookie', async () => {
+  await page.getByRole('button', { name: /Create the owner account/ }).click();
+  await page.getByLabel('Email').fill(OWNER.email);
+  await page.getByLabel('Name').fill(OWNER.name);
+  await page.getByLabel('Password').fill(OWNER.password);
+  await page.getByLabel('Setup token').fill(BOOTSTRAP_TOKEN);
+  const registered = page.waitForResponse((r) => r.url().endsWith('/api/v1/auth/register'));
+  await page.getByRole('button', { name: 'Create account' }).click();
+  const res = await registered;
+  expect(res.status()).toBe(201);
+  expect(await res.text()).not.toMatch(/token/i);
+  await expect(page.getByRole('heading', { name: 'Conversation', level: 1 })).toBeVisible();
+
+  const cookies = await sessionCookies();
+  expect(cookies).toHaveLength(1);
+  const c = cookies[0]!;
+  expect(c).toMatchObject({ name: COOKIE, httpOnly: true, secure: true, sameSite: 'Strict', path: '/', domain: 'localhost' });
+  expect(c.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
+  expect(c.expires - Date.now() / 1000).toBeGreaterThan(29 * 24 * 3600); // persistent: the 30-day absolute lifetime
+
+  // Script on the page can find the session nowhere.
+  const visible = await page.evaluate(async () => ({
+    cookie: document.cookie,
+    local: Object.keys(localStorage).length,
+    session: Object.keys(sessionStorage).length,
+    dbs: (await indexedDB.databases()).length,
+    caches: 'caches' in window ? (await caches.keys()).length : 0,
+  }));
+  expect(visible).toEqual({ cookie: '', local: 0, session: 0, dbs: 0, caches: 0 });
+  const html = await page.content();
+  expect(html).not.toContain(c.value);
+  await expectClean('registration');
+});
+
+test('every route loads without a CSP violation, including the loading skeletons and deep links', async () => {
+  // Slow the API down so every loading state (with its React inline-style skeletons) actually renders.
+  await page.route('**/api/v1/**', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    await route.continue().catch(() => undefined); // the navigation may have cancelled this request meanwhile
+  });
+  for (const [path, heading] of [['/', 'Conversation'], ['/memory', 'Memory'], ['/tasks', 'Tasks'], ['/settings', 'Settings'], ['/no-such-page', 'Page not found']] as const) {
+    const res = await page.goto(path);
+    expect(res!.status(), path).toBe(200);
+    expect(res!.headers()['content-security-policy'], path).toBe(HTML_CSP);
+    await expect(page.getByRole('heading', { name: heading, level: 1 }), path).toBeVisible();
+    if (path === '/settings') {
+      await expect(page.getByText('This device')).toBeVisible();
+      await expect(page.getByText('Chrome on Windows')).toBeVisible();
+      await expect(page.getByText('Everything is working')).toBeVisible(); // signed-in detailed health
+    }
+    await expectClean(path);
+  }
+  // In-app navigation (no reload) too.
+  for (const name of ['Memory', 'Tasks', 'Settings', 'Conversation']) {
+    await page.getByRole('link', { name, exact: true }).first().click();
+    await expect(page.getByRole('heading', { name, level: 1 })).toBeVisible();
+  }
+  await expectClean('in-app navigation');
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+
+  // The loading skeletons use React inline-style props (StatePanel.tsx). Hold the device list until they have been
+  // checked on screen, with their widths really applied, and with no violation reported.
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route('**/api/v1/auth/sessions', async (route) => {
+    await held;
+    await route.continue().catch(() => undefined);
+  });
+  await page.goto('/settings');
+  const skeletons = page.locator('.loading .skeleton');
+  await expect(skeletons.first()).toBeVisible();
+  const widths = await skeletons.evaluateAll((els) => els.map((el) => (el as HTMLElement).style.width));
+  expect(widths).toEqual(['45%', '90%', '70%', '82%']);
+  const ratio = await skeletons.first().evaluate((el) => el.getBoundingClientRect().width / el.parentElement!.getBoundingClientRect().width);
+  expect(ratio).toBeGreaterThan(0.3);
+  expect(ratio).toBeLessThan(0.6);
+  await expectClean('loading skeletons');
+  release();
+  await expect(page.getByText('This device')).toBeVisible();
+  await page.unrouteAll({ behavior: 'ignoreErrors' });
+  await expectClean('after loading');
+});
+
+test('the page never contacts another origin', async () => {
+  const foreign = requests.filter((url) => !url.startsWith(`${APP_ORIGIN}/`) && !url.startsWith('data:') && url !== 'about:blank');
+  expect(foreign).toEqual([]);
+  expect(requests.some((u) => u.startsWith(`${APP_ORIGIN}/api/`))).toBe(true);
+});
+
+test('API, asset and error responses carry their header sets', async () => {
+  const script = await page.locator('script[type="module"]').getAttribute('src');
+  const checks: [string, string, number][] = [
+    ['/api/v1/auth/me', API_CSP, 200],
+    ['/api/v1/health', API_CSP, 200],
+    ['/api/v1/health/details', API_CSP, 200],
+    ['/api/v1/no-such-route', API_CSP, 404],
+    [script!, HTML_CSP, 200],
+    ['/manifest.webmanifest', HTML_CSP, 200],
+  ];
+  for (const [path, csp, status] of checks) {
+    const res = await page.request.get(path);
+    expect(res.status(), path).toBe(status);
+    const h = res.headers();
+    expect(h['content-security-policy'], path).toBe(csp);
+    for (const [name, value] of Object.entries(COMMON)) expect(h[name], `${path} ${name}`).toBe(value);
+    if (path.startsWith('/api/')) expect(h['cache-control'], path).toBe('no-store');
+    expect(h['access-control-allow-origin'], path).toBeUndefined();
+  }
+  expect(await (await page.request.get('/api/v1/health')).json()).toEqual({ status: 'ok' });
+});
+
+test('Permissions-Policy: microphone and camera are refused by the policy itself (with a positive control)', async () => {
+  // Fake devices are attached and permission is granted, so the ONLY thing that can refuse is the policy header.
+  await context.grantPermissions(['microphone', 'camera'], { origin: APP_ORIGIN });
+  const probe = (p: Page) =>
+    p.evaluate(async () => {
+      const out: Record<string, string> = {};
+      for (const [name, constraints] of [['microphone', { audio: true }], ['camera', { video: true }]] as const) {
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia(constraints);
+          stream.getTracks().forEach((t) => t.stop());
+          out[name] = 'granted';
+        } catch (e) {
+          out[name] = (e as Error).name;
+        }
+      }
+      const fp = (document as unknown as { featurePolicy?: { allowsFeature(f: string): boolean } }).featurePolicy;
+      for (const f of ['microphone', 'camera', 'geolocation', 'payment', 'usb']) out[`allows:${f}`] = fp ? String(fp.allowsFeature(f)) : 'n/a';
+      return out;
+    });
+
+  await page.goto('/settings');
+  expect(await probe(page)).toEqual({
+    microphone: 'NotAllowedError',
+    camera: 'NotAllowedError',
+    'allows:microphone': 'false',
+    'allows:camera': 'false',
+    'allows:geolocation': 'false',
+    'allows:payment': 'false',
+    'allows:usb': 'false',
+  });
+
+  // Positive control: the same page WITHOUT the Permissions-Policy header gets the (fake) microphone.
+  const control = await context.newPage();
+  await control.route(`${APP_ORIGIN}/media-control`, async (route) => {
+    const real = await route.fetch({ url: `${APP_ORIGIN}/` });
+    const headers = { ...real.headers() };
+    delete headers['permissions-policy'];
+    await route.fulfill({ response: real, headers });
+  });
+  await control.goto('/media-control');
+  const allowed = await probe(control);
+  expect(allowed.microphone).toBe('granted');
+  expect(allowed['allows:microphone']).toBe('true');
+  await control.close();
+  await context.clearPermissions();
+});
+
+test('CSRF: page script without the header is refused; another site cannot act with the cookie', async () => {
+  await page.goto('/settings');
+  const sameOrigin = await page.evaluate(async () => {
+    const bare = await fetch('/api/v1/auth/logout', { method: 'POST' });
+    const wrongMarker = await fetch('/api/v1/auth/logout', { method: 'POST', headers: { 'X-PAPPU-Request': '0' } });
+    return [bare.status, (await bare.json()).error.code, wrongMarker.status];
+  });
+  expect(sameOrigin).toEqual([403, 'csrf_rejected', 403]);
+
+  // The attacker: a plain page on another origin (and site), WITHOUT PAPPU's headers (a real attacker sets no CSP that
+  // would stop its own requests).
+  const attacker = await context.newPage();
+  await attacker.route(`${OTHER_ORIGIN}/attacker`, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>attacker</title><p>hi</p>' }));
+  await attacker.goto(`${OTHER_ORIGIN}/attacker`);
+  const target = `${APP_ORIGIN}/api/v1/auth/logout`;
+  const crossSite = await attacker.evaluate(async (url) => {
+    const out: string[] = [];
+    // 1) A "simple" request (no custom header): the browser sends it without the SameSite=Strict cookie and with a
+    //    foreign Origin, so the server refuses it (CSRF check); the browser then also withholds even the opaque response,
+    //    because of Cross-Origin-Resource-Policy: same-origin (a TypeError for the attacker).
+    try { const r = await fetch(url, { method: 'POST', mode: 'no-cors', credentials: 'include' }); out.push(`no-cors:${r.type}`); } catch (e) { out.push(`no-cors:${(e as Error).name}`); }
+    // 2) With the custom header: needs a CORS preflight, which PAPPU never answers, so the request is never sent.
+    try { await fetch(url, { method: 'POST', credentials: 'include', headers: { 'X-PAPPU-Request': '1' } }); out.push('preflight:sent'); } catch (e) { out.push(`preflight:${(e as Error).name}`); }
+    return out;
+  }, target);
+  expect(crossSite).toEqual(['no-cors:TypeError', 'preflight:TypeError']);
+  // 3) A cross-site form POST (top-level navigation).
+  await attacker.setContent(`<form method="POST" action="${target}"><button>go</button></form>`);
+  await attacker.locator('button').click().catch(() => undefined);
+  await attacker.waitForTimeout(300);
+  await attacker.close();
+
+  // The session survived every attempt, and the server never performed a logout.
+  expect((await page.request.get('/api/v1/auth/me')).status()).toBe(200);
+  expect(await sessionCookies()).toHaveLength(1);
+  const db = new DatabaseSync(DATABASE_PATH);
+  const logouts = db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE event = 'auth.logout'").get() as { n: number };
+  db.close();
+  expect(logouts.n).toBe(0);
+});
+
+test('re-authentication boundary in the UI: revoking another device asks for the password after 10 minutes', async ({ browser }) => {
+  // A second device signs in.
+  const other = await browser.newContext({ baseURL: APP_ORIGIN });
+  const otherPage = await other.newPage();
+  await otherPage.goto('/');
+  await otherPage.getByLabel('Email').fill(OWNER.email);
+  await otherPage.getByLabel('Password').fill(OWNER.password);
+  await otherPage.getByRole('button', { name: 'Sign in' }).click();
+  await expect(otherPage.getByRole('heading', { name: 'Conversation', level: 1 })).toBeVisible();
+
+  // Age this browser's password proof by 11 minutes, directly in the synthetic test database.
+  const ownToken = (await sessionCookies())[0]!.value;
+  const db = new DatabaseSync(DATABASE_PATH);
+  const old = new Date(Date.now() - 11 * 60_000).toISOString();
+  const changed = db.prepare("UPDATE sessions SET auth_time = ? WHERE rotated_from IS NULL AND id = (SELECT id FROM sessions ORDER BY created_at LIMIT 1)").run(old);
+  db.close();
+  expect(changed.changes).toBe(1);
+
+  await page.goto('/settings');
+  const items = page.locator('.session-item');
+  await expect(items).toHaveCount(2);
+  await page.getByRole('button', { name: 'Sign out Chrome on Windows' }).click();
+  const form = page.getByRole('form', { name: 'Confirm with your password' });
+  await expect(form).toBeVisible();
+  await form.getByLabel('Password').fill('not the password');
+  await form.getByRole('button', { name: 'Confirm' }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'The password is incorrect.' })).toBeVisible();
+  await form.getByLabel('Password').fill(OWNER.password);
+  await form.getByRole('button', { name: 'Confirm' }).click();
+  await expect(page.getByText('Chrome on Windows was signed out.')).toBeVisible();
+  await expect(items).toHaveCount(1);
+
+  // Re-authentication rotated this browser's cookie; the other device is signed out on its next request.
+  const rotated = (await sessionCookies())[0]!.value;
+  expect(rotated).not.toBe(ownToken);
+  expect((await otherPage.request.get('/api/v1/auth/me')).status()).toBe(401);
+  await otherPage.reload();
+  await expect(otherPage.getByRole('heading', { name: 'Sign in', level: 1 })).toBeVisible();
+  await other.close();
+  await expectClean('re-authentication');
+});
+
+test('signing out deletes the cookie, and the old token no longer works anywhere', async ({ playwright }) => {
+  const token = (await sessionCookies())[0]!.value;
+  await page.goto('/settings');
+  await page.locator('.panel').filter({ hasText: 'Signed in as' }).getByRole('button', { name: 'Sign out' }).click();
+  await expect(page.getByRole('heading', { name: 'Sign in', level: 1 })).toBeVisible();
+  expect(await sessionCookies()).toEqual([]);
+
+  // Replaying the captured token from a fresh client fails: the server revoked the session. (Sent as a raw Cookie
+  // header: the browser itself refuses to store a __Host-/Secure cookie for http:// even through DevTools.)
+  const replay = await playwright.request.newContext({ baseURL: APP_ORIGIN });
+  const res = await replay.get('/api/v1/auth/me', { headers: { cookie: `${COOKIE}=${token}` } });
+  expect(res.status()).toBe(401);
+  expect((await res.json()).error.code).toBe('invalid_session');
+  await replay.dispose();
+  await expectClean('sign-out');
+});

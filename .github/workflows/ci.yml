@@ -48,3 +48,25 @@ jobs:
         run: npm run build
       - name: Dependency audit (production dependencies, high severity and above)
         run: npm audit --omit=dev --audit-level=high
+
+  browser:
+    name: Production-browser security tests (Playwright, Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install from lockfile
+        run: npm ci
+      # Playwright is a development dependency only (pinned in apps/web); this installs the matching Chromium.
+      - name: Install Chromium for Playwright
+        run: npx playwright install --with-deps chromium
+      - name: Playwright is not a runtime dependency
+        run: "! npm ls --omit=dev --all 2>/dev/null | grep -i playwright"
+      # Builds the PWA (with the production asset check), then runs the suite against the real Node server serving
+      # the production build with the production headers. Synthetic data only; no network beyond loopback.
+      - name: Browser security tests
+        run: npm run test:browser

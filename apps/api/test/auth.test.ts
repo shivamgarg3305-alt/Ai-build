@@ -1,7 +1,7 @@
 import { authSessionResponseSchema, errorResponseSchema, meResponseSchema } from '@assistant/shared';
 import { describe, expect, it } from 'vitest';
 import { hashPassword, verifyPassword } from '../src/auth/password';
-import { BOOTSTRAP, PASSWORD, createTestApp, postJson } from './helpers';
+import { BOOTSTRAP, CSRF_HEADERS, PASSWORD, createTestApp, postJson, sessionCookieHeader, sessionTokenOf } from './helpers';
 
 const register = { email: 'Owner@Example.test', displayName: 'Owner', password: PASSWORD, bootstrapToken: BOOTSTRAP };
 
@@ -28,15 +28,19 @@ describe('auth API', () => {
     const body = authSessionResponseSchema.parse(await res.json());
     expect(body.user.email).toBe('owner@example.test');
     expect(JSON.stringify(body)).not.toContain('pbkdf2');
+    // F2.2: the session travels only in the HttpOnly cookie, never in the body.
+    const token = sessionTokenOf(res)!;
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(JSON.stringify(body)).not.toContain(token);
 
-    const me = await app.request('/api/v1/auth/me', { headers: { authorization: `Bearer ${body.token}` } });
+    const me = await app.request('/api/v1/auth/me', { headers: sessionCookieHeader(token) });
     expect(me.status).toBe(200);
     expect(meResponseSchema.parse(await me.json()).user.id).toBe(body.user.id);
 
     // The raw token is never stored.
     const stored = await db.all<{ token_hash: string }>('SELECT token_hash FROM sessions');
     expect(stored).toHaveLength(1);
-    expect(stored[0]!.token_hash).not.toContain(body.token);
+    expect(stored[0]!.token_hash).not.toContain(token);
   });
 
   it('closes registration after the first owner', async () => {
@@ -74,26 +78,31 @@ describe('auth API', () => {
     expect(a.message).toBe(b.message);
   });
 
-  it('rejects missing, malformed and unknown tokens', async () => {
+  it('rejects missing, malformed and unknown tokens, and no longer accepts a bearer token at all', async () => {
     const { app } = createTestApp();
+    const reg = await app.request(postJson('/api/v1/auth/register', register));
+    const valid = sessionTokenOf(reg)!;
     expect((await app.request('/api/v1/auth/me')).status).toBe(401);
     expect((await app.request('/api/v1/auth/me', { headers: { authorization: 'Basic abc' } })).status).toBe(401);
-    expect((await app.request('/api/v1/auth/me', { headers: { authorization: 'Bearer not-a-real-token' } })).status).toBe(401);
+    expect((await app.request('/api/v1/auth/me', { headers: sessionCookieHeader('not-a-real-token') })).status).toBe(401);
+    expect((await app.request('/api/v1/auth/me', { headers: sessionCookieHeader('A'.repeat(43)) })).status).toBe(401);
+    // F2.2: a VALID token sent the old way (Authorization: Bearer) is refused; only the cookie authenticates.
+    expect((await app.request('/api/v1/auth/me', { headers: { authorization: `Bearer ${valid}` } })).status).toBe(401);
+    expect((await app.request('/api/v1/auth/me', { headers: sessionCookieHeader(valid) })).status).toBe(200);
   });
 
   it('rejects expired sessions', async () => {
     const { app, db } = createTestApp();
     const res = await app.request(postJson('/api/v1/auth/register', register));
-    const { token } = authSessionResponseSchema.parse(await res.json());
+    const token = sessionTokenOf(res)!;
     await db.run("UPDATE sessions SET expires_at = '2000-01-01T00:00:00.000Z'");
-    expect((await app.request('/api/v1/auth/me', { headers: { authorization: `Bearer ${token}` } })).status).toBe(401);
+    expect((await app.request('/api/v1/auth/me', { headers: sessionCookieHeader(token) })).status).toBe(401);
   });
 
   it('logs out, invalidating the token', async () => {
     const { app } = createTestApp();
     const res = await app.request(postJson('/api/v1/auth/register', register));
-    const { token } = authSessionResponseSchema.parse(await res.json());
-    const headers = { authorization: `Bearer ${token}` };
+    const headers = sessionCookieHeader(sessionTokenOf(res)!);
     expect((await app.request(postJson('/api/v1/auth/logout', {}, headers))).status).toBe(204);
     expect((await app.request('/api/v1/auth/me', { headers })).status).toBe(401);
   });
@@ -101,15 +110,15 @@ describe('auth API', () => {
   it('writes audit records for auth events without storing credentials', async () => {
     const { app, db } = createTestApp();
     const res = await app.request(postJson('/api/v1/auth/register', register));
-    const { token } = authSessionResponseSchema.parse(await res.json());
+    const token = sessionTokenOf(res)!;
     await app.request(postJson('/api/v1/auth/login', { email: 'owner@example.test', password: 'wrong-password-1' }));
     await app.request(postJson('/api/v1/auth/login', { email: 'owner@example.test', password: PASSWORD }));
-    await app.request(postJson('/api/v1/auth/logout', {}, { authorization: `Bearer ${token}` }));
+    await app.request(postJson('/api/v1/auth/logout', {}, sessionCookieHeader(token)));
     const rows = await db.all<{ event: string; metadata: string }>('SELECT event, metadata FROM audit_logs ORDER BY rowid');
     // F2.1: individual failures go to logs only; audit rows record state transitions, and the successful sign-in
     // records how many failures preceded it.
     expect(rows.map((r) => r.event)).toEqual(['auth.register', 'auth.login', 'auth.logout']);
-    expect(JSON.parse(rows[1]!.metadata)).toEqual({ priorFailures: 1 });
+    expect(JSON.parse(rows[1]!.metadata)).toEqual({ priorFailures: 1, rotated: false });
     expect(JSON.stringify(rows)).not.toContain('wrong-password-1');
   });
 
@@ -121,7 +130,7 @@ describe('auth API', () => {
     expect(err.code).toBe('validation_error');
     expect((err.details as { path: string }[]).map((d) => d.path).sort()).toEqual(['bootstrapToken', 'displayName', 'email', 'password']);
 
-    const notJson = await app.request('/api/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{oops' });
+    const notJson = await app.request('/api/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json', ...CSRF_HEADERS }, body: '{oops' });
     expect(notJson.status).toBe(400);
     expect(errorResponseSchema.parse(await notJson.json()).error.code).toBe('invalid_json');
   });

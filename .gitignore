@@ -49,6 +49,11 @@ exports/
 coverage/
 .vitest/
 *.lcov
+# Playwright (browser tests): results, reports and caches
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
 
 # Logs and temporary files
 logs/

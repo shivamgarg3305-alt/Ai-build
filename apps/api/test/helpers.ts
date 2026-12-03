@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { CSRF_HEADER, CSRF_HEADER_VALUE, SESSION_COOKIE } from '@assistant/shared';
 import { AiProviderRegistry } from '../src/ai/registry';
 import type { AiGenerateRequest, AiGenerateResult, AiProvider } from '../src/ai/types';
 import { createApp } from '../src/app';
@@ -19,6 +20,21 @@ export const TEST_ITERATIONS = '600000';
 export const TEST_IP = '198.51.100.7';
 /** Synthetic throttle key (not a real credential), configured like production rather than the ephemeral fallback. */
 export const THROTTLE_SECRET = 'test-throttle-key-'.padEnd(48, 't');
+/** The app origin in tests (the development default). */
+export const APP_ORIGIN = 'http://localhost:5173';
+/** What the PAPPU web client sends on every state-changing request (F2.2 CSRF defence). */
+export const CSRF_HEADERS: Record<string, string> = { origin: APP_ORIGIN, [CSRF_HEADER]: CSRF_HEADER_VALUE };
+
+/** The session token from a response's Set-Cookie header (null when the response set no session cookie). */
+export function sessionTokenOf(res: Response): string | null {
+  for (const cookie of res.headers.getSetCookie()) {
+    if (cookie.startsWith(`${SESSION_COOKIE}=`)) return cookie.slice(SESSION_COOKIE.length + 1).split(';')[0] || null;
+  }
+  return null;
+}
+
+/** The Cookie request header that carries a session token. */
+export const sessionCookieHeader = (token: string): Record<string, string> => ({ cookie: `${SESSION_COOKIE}=${token}` });
 
 export function createTestApp(options: { migrate?: boolean; dbPath?: string; env?: Record<string, string>; provider?: AiProvider; overrides?: Partial<Services> } = {}) {
   const db = SqliteDatabase.open(options.dbPath ?? ':memory:');
@@ -27,7 +43,7 @@ export function createTestApp(options: { migrate?: boolean; dbPath?: string; env
   const ai = new AiProviderRegistry();
   if (options.provider) ai.register(options.provider);
   const services: Services = {
-    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, CORS_ORIGINS: 'http://localhost:5173', ...options.env }),
+    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, APP_ORIGIN, ...options.env }),
     logger,
     db,
     ai,
@@ -39,41 +55,52 @@ export function createTestApp(options: { migrate?: boolean; dbPath?: string; env
   return { app: createApp(services), db, services };
 }
 
-export function postJson(path: string, body: unknown, headers: Record<string, string> = {}) {
+/** A POST as the PAPPU web client sends it (with the CSRF headers). Pass `csrf: false` to send it without them. */
+export function postJson(path: string, body: unknown, headers: Record<string, string> = {}, options: { csrf?: boolean } = {}) {
   return new Request(`http://test${path}`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json', ...(options.csrf === false ? {} : CSRF_HEADERS), ...headers },
     body: JSON.stringify(body),
   });
 }
 
 type Requester = { request: (input: string, init?: RequestInit) => Response | Promise<Response> };
 
-/** Registers the owner account on a fresh app and returns its bearer token. */
+function requireToken(res: Response): string {
+  const token = sessionTokenOf(res);
+  if (!token) throw new Error(`expected a session cookie (status ${res.status})`);
+  return token;
+}
+
+/** Registers the owner account on a fresh app and returns its session token (from the HttpOnly cookie). */
 export async function registerOwner(app: Requester): Promise<string> {
   const res = await app.request('/api/v1/auth/register', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...CSRF_HEADERS },
     body: JSON.stringify({ email: 'owner@example.test', displayName: 'Owner', password: PASSWORD, bootstrapToken: BOOTSTRAP }),
   });
-  return ((await res.json()) as { token: string }).token;
+  return requireToken(res);
 }
 
 export async function loginOwner(app: Requester): Promise<string> {
   const res = await app.request('/api/v1/auth/login', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...CSRF_HEADERS },
     body: JSON.stringify({ email: 'owner@example.test', password: PASSWORD }),
   });
-  return ((await res.json()) as { token: string }).token;
+  return requireToken(res);
 }
 
-/** A small authenticated API caller: call('POST', '/assistant/preferences', { text }). */
+/** A small authenticated API caller, sending the session cookie and the CSRF headers like the web client. */
 export function client(app: Requester, token: string) {
   return (method: string, path: string, body?: unknown) =>
     app.request(`/api/v1${path}`, {
       method,
-      headers: { authorization: `Bearer ${token}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+      headers: {
+        ...sessionCookieHeader(token),
+        ...(method === 'GET' || method === 'HEAD' ? {} : CSRF_HEADERS),
+        ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+      },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
 }

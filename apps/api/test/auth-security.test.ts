@@ -11,7 +11,7 @@ import { SqliteDatabase } from '../src/db/sqlite';
 import type { Database } from '../src/db/types';
 import { loadConfig } from '../src/env';
 import { createLogger } from '../src/logger';
-import { BOOTSTRAP, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson } from './helpers';
+import { BOOTSTRAP, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson, sessionTokenOf } from './helpers';
 
 // F2.1 security acceptance tests. Everything runs against the real routes, real SQLite and real WebCrypto; time
 // moves through the injected clock, client addresses through the test-only x-test-ip header.
@@ -45,7 +45,7 @@ const register = (app: App, body: Record<string, unknown> = {}, ip = '203.0.113.
   app.request(postJson('/api/v1/auth/register', { email: OWNER, displayName: 'Owner', password: PASSWORD, bootstrapToken: BOOTSTRAP, ...body }, { 'x-test-ip': ip }));
 const login = (app: App, email: string, password: string, ip = '203.0.113.1') =>
   app.request(postJson('/api/v1/auth/login', { email, password }, { 'x-test-ip': ip }));
-const tokenOf = async (res: Response) => ((await res.json()) as { token: string }).token;
+const tokenOf = async (res: Response) => sessionTokenOf(res)!;
 const errorOf = async (res: Response) => errorResponseSchema.parse(await res.json()).error;
 const comparable = (e: { code: string; message: string; details?: unknown }) => ({ code: e.code, message: e.message, details: e.details });
 
@@ -110,7 +110,7 @@ describe('bootstrap registration and owner binding', () => {
     const { app, db, services, clock } = setup();
     const ownerToken = await tokenOf(await register(app));
     await db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('intruder', 'intruder@example.test', 'I', 'x')");
-    const { token: other } = await createSession(db, services.config.sessionKeys, 'intruder', 24, clock.now());
+    const { token: other } = await createSession(db, services.config.sessionKeys, 'intruder', services.config.session, clock.now(), { deviceLabel: 'Test' });
 
     expect((await client(app, ownerToken)('GET', '/assistant/preferences')).status).toBe(200);
     for (const [method, path, body] of [['GET', '/assistant/preferences'], ['POST', '/assistant/preferences', { text: 'Be brief.' }], ['GET', '/assistant/identity'], ['POST', '/auth/password', { currentPassword: 'x', newPassword: 'another long passphrase' }]] as const) {
@@ -143,6 +143,7 @@ describe('migration 0004 owner backfill', () => {
   });
 
   it('fails closed for every account when the binding is ambiguous, and keeps pre-F2.1 sessions valid as key v1', async () => {
+    const legacyToken = 'legacy-token-'.padEnd(43, 'L'); // generateToken() has always produced 43 base64url characters
     const db = SqliteDatabase.open(':memory:');
     const dir = mkdtempSync(join(tmpdir(), 'pappu-0004-'));
     temps.push(dir);
@@ -150,13 +151,18 @@ describe('migration 0004 owner backfill', () => {
     migrateSqlite(db, dir);
     await db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('a', 'a@example.test', 'A', 'x'), ('b', 'b@example.test', 'B', 'x')");
     // A session created before F2.1 (no key_version column yet), hashed with the legacy SESSION_SECRET.
-    await db.run("INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES ('s1', 'a', ?, '2999-01-01T00:00:00.000Z')", [await hashToken(SECRET, 'legacy-token')]);
+    await db.run("INSERT INTO sessions (id, user_id, token_hash, expires_at) VALUES ('s1', 'a', ?, '2999-01-01T00:00:00.000Z')", [await hashToken(SECRET, legacyToken)]);
     copyFileSync(join(MIGRATIONS_DIR, '0004_auth_core.sql'), join(dir, '0004_auth_core.sql'));
     migrateSqlite(db, dir);
     expect(await db.all('SELECT key_version FROM sessions')).toEqual([{ key_version: 'v1' }]);
+    // F2.2 (0005): the idle clock and auth_time of a pre-existing session start at its creation.
+    copyFileSync(join(MIGRATIONS_DIR, '0005_sessions.sql'), join(dir, '0005_sessions.sql'));
+    migrateSqlite(db, dir);
+    const migrated = await db.first<{ created_at: string; last_seen_at: string; auth_time: string; device_label: string | null }>('SELECT created_at, last_seen_at, auth_time, device_label FROM sessions');
+    expect(migrated).toEqual({ created_at: migrated!.created_at, last_seen_at: migrated!.created_at, auth_time: migrated!.created_at, device_label: null });
     const { app } = createTestApp({ migrate: false, overrides: { db } });
-    expect((await client(app, 'legacy-token')('GET', '/auth/me')).status).toBe(200);
-    const res = await client(app, 'legacy-token')('GET', '/assistant/preferences');
+    expect((await client(app, legacyToken)('GET', '/auth/me')).status).toBe(200);
+    const res = await client(app, legacyToken)('GET', '/assistant/preferences');
     expect(res.status).toBe(403);
     expect((await errorOf(res)).code).toBe('owner_required');
   });
@@ -411,8 +417,14 @@ describe('password change', () => {
     expect(same.status).toBe(400);
     const weak = await client(app, current)('POST', '/auth/password', { currentPassword: PASSWORD, newPassword: 'short' });
     expect(weak.status).toBe(400);
-    expect((await client(app, current)('POST', '/auth/password', { currentPassword: PASSWORD, newPassword: 'a brand new passphrase' })).status).toBe(204);
-    expect((await client(app, current)('GET', '/auth/me')).status).toBe(200);
+    const changed = await client(app, current)('POST', '/auth/password', { currentPassword: PASSWORD, newPassword: 'a brand new passphrase' });
+    expect(changed.status).toBe(204);
+    // F2.2: this session continues, under a ROTATED token (privilege change); the old token is dead.
+    const rotated = sessionTokenOf(changed)!;
+    expect(rotated).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(rotated).not.toBe(current);
+    expect((await client(app, rotated)('GET', '/auth/me')).status).toBe(200);
+    expect((await client(app, current)('GET', '/auth/me')).status).toBe(401);
     for (const t of [other1, other2]) expect((await client(app, t)('GET', '/auth/me')).status).toBe(401);
     expect((await login(app, OWNER, PASSWORD)).status).toBe(401);
     expect((await login(app, OWNER, 'a brand new passphrase')).status).toBe(200);
@@ -561,7 +573,7 @@ describe('throttle-key lifecycle (THROTTLE_KEYS, independent of session keys)', 
     expect(test.throttleKeys).toHaveLength(1);
     // Explicit keys work everywhere and are never ephemeral.
     for (const env of ['production', 'development', 'test']) {
-      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}` });
+      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, APP_ORIGIN: 'https://pappu.example.test' });
       expect(c.throttleKeysEphemeral).toBe(false);
       expect(c.throttleKeys).toEqual([{ id: 't1', secret: THROTTLE_SECRET }]);
     }

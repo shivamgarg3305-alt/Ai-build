@@ -1,6 +1,7 @@
+import type { SessionInfo } from '@assistant/shared';
 import type { Database } from '../db/types';
 import type { AuthContext } from '../app-env';
-import type { SessionKey } from '../env';
+import type { SessionKey, SessionPolicy } from '../env';
 
 const encoder = new TextEncoder();
 
@@ -8,9 +9,13 @@ function toBase64Url(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+/** 32 random bytes, base64url: always 43 characters from [A-Za-z0-9_-]. */
 export function generateToken(): string {
   return toBase64Url(crypto.getRandomValues(new Uint8Array(32)));
 }
+
+/** The exact shape generateToken() produces. Anything else is refused before any hashing or database work. */
+export const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
 
 /** HMAC-SHA256 of the token under one session key. Only this digest is stored, never the token or the key. */
 export async function hashToken(secret: string, token: string): Promise<string> {
@@ -19,55 +24,184 @@ export async function hashToken(secret: string, token: string): Promise<string> 
   return Array.from(signature, (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
-/** New sessions always use the CURRENT key (index 0) and record its id. */
+/**
+ * A coarse, self-reported device label from the User-Agent ("Firefox on Android"). Display only: it is never used for
+ * a security decision, and the raw User-Agent is not stored (data minimisation).
+ */
+export function deviceLabel(userAgent: string | null | undefined): string {
+  const ua = userAgent ?? '';
+  const browser = /Edg\//.test(ua)
+    ? 'Edge'
+    : /OPR\/|Opera/.test(ua)
+      ? 'Opera'
+      : /Firefox\//.test(ua)
+        ? 'Firefox'
+        : /Chrome\/|CriOS\//.test(ua)
+          ? 'Chrome'
+          : /Safari\//.test(ua)
+            ? 'Safari'
+            : null;
+  const os = /Android/.test(ua)
+    ? 'Android'
+    : /iPhone|iPad|iPod/.test(ua)
+      ? 'iOS'
+      : /Windows/.test(ua)
+        ? 'Windows'
+        : /Mac OS X|Macintosh/.test(ua)
+          ? 'macOS'
+          : /CrOS/.test(ua)
+            ? 'ChromeOS'
+            : /Linux/.test(ua)
+              ? 'Linux'
+              : null;
+  if (browser && os) return `${browser} on ${os}`;
+  return browser ?? os ?? 'Unknown device';
+}
+
+export interface NewSession {
+  token: string;
+  sessionId: string;
+  expiresAt: string;
+}
+
+/** New sessions always use the CURRENT key (index 0) and record its id. auth_time is the moment of the password proof. */
 export async function createSession(
   db: Database,
   keys: readonly SessionKey[],
   userId: string,
-  ttlHours: number,
+  policy: SessionPolicy,
   now: Date,
-): Promise<{ token: string; expiresAt: string }> {
+  options: { deviceLabel: string; rotatedFrom?: string | null },
+): Promise<NewSession> {
   const current = keys[0];
   if (!current) throw new Error('no session key configured');
   const token = generateToken();
-  const expiresAt = new Date(now.getTime() + ttlHours * 3_600_000).toISOString();
-  await db.run('INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version) VALUES (?, ?, ?, ?, ?, ?)', [
-    crypto.randomUUID(),
-    userId,
-    await hashToken(current.secret, token),
-    expiresAt,
-    now.toISOString(),
-    current.id,
-  ]);
-  return { token, expiresAt };
+  const sessionId = crypto.randomUUID();
+  const ts = now.toISOString();
+  const expiresAt = new Date(now.getTime() + policy.absoluteMs).toISOString();
+  await db.run(
+    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null],
+  );
+  return { token, sessionId, expiresAt };
 }
+
+interface SessionRow {
+  id: string;
+  user_id: string;
+  expires_at: string;
+  created_at: string;
+  key_version: string;
+  token_hash: string;
+  last_seen_at: string | null;
+  auth_time: string | null;
+}
+
+/** Idle clock: last authenticated use, or creation for a session that predates last_seen_at. */
+const lastSeenMs = (row: { last_seen_at: string | null; created_at: string }) => Date.parse(row.last_seen_at ?? row.created_at);
 
 /**
  * Resolves a presented token. The token is hashed under every configured key; a stored session is accepted only if
  * its hash matched under the key named by its OWN key_version. A session whose key has been retired from the
  * configuration (or whose key_version names a key that is not configured) therefore never resolves: fail closed.
+ *
+ * Lifecycle: a session past its absolute expiry, or idle for longer than the idle timeout, is deleted and refused.
+ * Otherwise last_seen_at is advanced (at most once per touch interval, so ordinary use does not write on every request).
  */
 export async function resolveSession(
   db: Database,
   keys: readonly SessionKey[],
   token: string,
   now: Date,
+  policy: SessionPolicy,
 ): Promise<AuthContext | null> {
-  if (keys.length === 0) return null;
+  if (keys.length === 0 || !TOKEN_PATTERN.test(token)) return null;
   const hashes = await Promise.all(keys.map(async (key) => ({ id: key.id, hash: await hashToken(key.secret, token) })));
-  const rows = await db.all<{ id: string; user_id: string; expires_at: string; key_version: string; token_hash: string }>(
-    `SELECT id, user_id, expires_at, key_version, token_hash FROM sessions WHERE token_hash IN (${hashes.map(() => '?').join(', ')})`,
+  const rows = await db.all<SessionRow>(
+    `SELECT id, user_id, expires_at, created_at, key_version, token_hash, last_seen_at, auth_time FROM sessions
+     WHERE token_hash IN (${hashes.map(() => '?').join(', ')})`,
     hashes.map((h) => h.hash),
   );
   const row = rows.find((r) => hashes.some((h) => h.id === r.key_version && h.hash === r.token_hash));
   if (!row) return null;
-  if (Date.parse(row.expires_at) <= now.getTime()) {
+  const t = now.getTime();
+  if (Date.parse(row.expires_at) <= t || lastSeenMs(row) + policy.idleMs <= t) {
     await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
     return null;
   }
-  return { sessionId: row.id, userId: row.user_id };
+  if (t - lastSeenMs(row) >= policy.touchIntervalMs) {
+    // Never moves the idle clock backwards (concurrent requests may carry different clocks in tests).
+    await db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)', [now.toISOString(), row.id, now.toISOString()]);
+  }
+  // A missing auth_time (a row written outside the normal paths) counts as "never re-authenticated": fail closed.
+  const authTime = row.auth_time ? Date.parse(row.auth_time) : 0;
+  return { sessionId: row.id, userId: row.user_id, authTime: Number.isFinite(authTime) ? authTime : 0, expiresAt: row.expires_at };
+}
+
+/**
+ * Replaces a session's token after a fresh password proof (re-authentication, password change): a new row with a new
+ * token and auth_time = now, rotated_from = the old id, the SAME absolute expiry and device label; the old row is
+ * deleted in the same atomic batch. If the old session was revoked concurrently, nothing is created (returns null).
+ */
+export async function rotateSession(
+  db: Database,
+  keys: readonly SessionKey[],
+  old: { sessionId: string; userId: string },
+  now: Date,
+): Promise<NewSession | null> {
+  const current = keys[0];
+  if (!current) throw new Error('no session key configured');
+  const token = generateToken();
+  const sessionId = crypto.randomUUID();
+  const ts = now.toISOString();
+  await db.batch([
+    {
+      sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
+            SELECT ?, user_id, ?, expires_at, ?, ?, ?, ?, device_label, id FROM sessions WHERE id = ? AND user_id = ?`,
+      params: [sessionId, await hashToken(current.secret, token), ts, current.id, ts, ts, old.sessionId, old.userId],
+    },
+    { sql: 'DELETE FROM sessions WHERE id = ? AND user_id = ?', params: [old.sessionId, old.userId] },
+  ]);
+  const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
+  return row ? { token, sessionId, expiresAt: row.expires_at } : null;
+}
+
+/** The owner's active sessions (expired or idle ones are not listed), newest use first. */
+export async function listSessions(db: Database, userId: string, currentSessionId: string, now: Date, policy: SessionPolicy): Promise<SessionInfo[]> {
+  const rows = await db.all<{ id: string; created_at: string; last_seen_at: string | null; expires_at: string; device_label: string | null }>(
+    'SELECT id, created_at, last_seen_at, expires_at, device_label FROM sessions WHERE user_id = ?',
+    [userId],
+  );
+  const t = now.getTime();
+  return rows
+    .filter((r) => Date.parse(r.expires_at) > t && lastSeenMs(r) + policy.idleMs > t)
+    .map((r) => ({
+      id: r.id,
+      deviceLabel: r.device_label ?? 'Unknown device',
+      createdAt: r.created_at,
+      lastSeenAt: r.last_seen_at ?? r.created_at,
+      expiresAt: r.expires_at,
+      current: r.id === currentSessionId,
+    }))
+    .sort((a, b) => (a.current === b.current ? Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt) : a.current ? -1 : 1));
 }
 
 export async function revokeSession(db: Database, sessionId: string): Promise<void> {
   await db.run('DELETE FROM sessions WHERE id = ?', [sessionId]);
+}
+
+/** Revokes one session of this user. Returns false when no such session exists for this user. */
+export async function revokeUserSession(db: Database, userId: string, sessionId: string): Promise<boolean> {
+  const { changes } = await db.run('DELETE FROM sessions WHERE id = ? AND user_id = ?', [sessionId, userId]);
+  return changes === 1;
+}
+
+/** Revokes every session of this user, or every session except `exceptSessionId`. Returns how many were revoked. */
+export async function revokeUserSessions(db: Database, userId: string, exceptSessionId: string | null): Promise<number> {
+  const { changes } =
+    exceptSessionId === null
+      ? await db.run('DELETE FROM sessions WHERE user_id = ?', [userId])
+      : await db.run('DELETE FROM sessions WHERE user_id = ? AND id <> ?', [userId, exceptSessionId]);
+  return changes;
 }
