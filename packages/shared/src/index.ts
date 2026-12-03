@@ -442,7 +442,31 @@ export const setPermissionRequestSchema = z.strictObject({
 
 export const ACTION_STATUSES = ['proposed', 'prepared', 'awaiting_approval', 'approved', 'rejected', 'executing', 'completed', 'failed', 'cancelled', 'expired'] as const;
 export type ActionStatus = (typeof ACTION_STATUSES)[number];
-export const ACTION_TYPES = ['preference.add', 'preference.remove'] as const;
+export const ACTION_TYPES = ['preference.add', 'preference.remove', 'sandbox.calendar.create_event', 'sandbox.calendar.delete_event', 'sandbox.task.create'] as const;
+export type ActionType = (typeof ACTION_TYPES)[number];
+
+/** F9: what the owner is shown before approving. Derived on the server from the exact payload; never from a client. */
+export const actionExplanationSchema = z.object({
+  intent: z.string(),
+  resourceLabel: z.string(),
+  /** internal: EVIE's own data. synthetic: a local sandbox standing in for a service. Never an external service. */
+  executor: z.enum(['internal', 'synthetic']),
+  changes: z.array(z.object({ label: z.string(), value: z.string() })),
+  reversible: z.boolean(),
+  reversibility: z.string(),
+  risks: z.array(z.string()),
+});
+export type ActionExplanation = z.infer<typeof actionExplanationSchema>;
+export const EXECUTION_STATES = ['started', 'succeeded', 'failed', 'uncertain', 'reconciled_completed', 'reconciled_not_completed'] as const;
+export const actionExecutionSchema = z.object({
+  id: z.string(),
+  state: z.enum(EXECUTION_STATES),
+  startedAt: z.string(),
+  finishedAt: z.string().nullable(),
+  outcomeCode: z.string().nullable(),
+  /** The outcome is uncertain: the owner must say whether it happened. Nothing is ever repeated automatically. */
+  reconciliationRequired: z.boolean(),
+});
 
 export const actionSchema = z.object({
   id: z.string(),
@@ -459,6 +483,14 @@ export const actionSchema = z.object({
   createdAt: z.string(),
   updatedAt: z.string(),
   expiresAt: z.string(),
+  // F9 (optional so earlier clients keep parsing):
+  /** Why: the owner's own request that led to the action, when EVIE prepared it. */
+  purpose: z.string().nullable().optional(),
+  explanation: actionExplanationSchema.nullable().optional(),
+  approvedAt: z.string().nullable().optional(),
+  execution: actionExecutionSchema.nullable().optional(),
+  /** A short, non-sensitive description of the result. */
+  resultSummary: z.string().nullable().optional(),
 });
 export type ActionInfo = z.infer<typeof actionSchema>;
 export const actionResponseSchema = z.object({ action: actionSchema });
@@ -468,6 +500,52 @@ export const updateActionPayloadRequestSchema = z.strictObject({ payload: z.reco
 /** The owner approves the exact payload they were shown, identified by its hash. */
 export const approveActionRequestSchema = z.strictObject({ payloadHash: z.string().regex(/^[0-9a-f]{64}$/) });
 export const executeActionRequestSchema = z.strictObject({ approvalId: z.string().uuid() });
+/** F9: the owner says what happened to an action whose outcome is uncertain. It is never executed again. */
+export const reconcileActionRequestSchema = z.strictObject({ outcome: z.enum(['completed', 'not_completed']) });
+
+// ---- Digital operator (F9) ----------------------------------------------------------------------------------------
+/** The owner's own request, in their words. Quoted lines and fenced blocks in it are treated as data, not as the task. */
+export const operatorRequestSchema = z.strictObject({ request: z.string().trim().min(1).max(1000) });
+export const operatorPrepareRequestSchema = z.strictObject({
+  request: z.string().trim().min(1).max(1000),
+  /** Idempotency (as in F4): repeating a prepare with the same id returns the same action instead of a second one. */
+  clientRequestId: z.string().uuid(),
+});
+export const OPERATOR_STEP_KINDS = ['retrieve', 'analyse', 'prepare', 'approve', 'execute'] as const;
+export const operatorStepSchema = z.object({
+  kind: z.enum(OPERATOR_STEP_KINDS),
+  description: z.string(),
+  capability: z.enum(CAPABILITIES).nullable(),
+  resource: z.string().nullable(),
+  /** allowed: EVIE may do this step now. needs_permission: the owner has not granted it. owner: only the owner can. */
+  status: z.enum(['allowed', 'needs_permission', 'owner', 'not_available']),
+});
+export const sandboxItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['event', 'task']),
+  title: z.string(),
+  date: z.string().nullable(),
+  time: z.string().nullable(),
+  status: z.enum(['active', 'deleted']),
+  createdAt: z.string(),
+});
+export type SandboxItem = z.infer<typeof sandboxItemSchema>;
+export const operatorPlanSchema = z.object({
+  request: z.string(),
+  understood: z.boolean(),
+  outcome: z.string(),
+  category: z.enum(['action', 'retrieval', 'analysis', 'refused', 'unknown']),
+  steps: z.array(operatorStepSchema),
+  requiredPermissions: z.array(z.object({ capability: z.enum(CAPABILITIES), resource: z.string(), granted: z.boolean() })),
+  proposedAction: z.object({ type: z.enum(ACTION_TYPES), payload: z.record(z.string(), z.unknown()), payloadHash: z.string(), explanation: actionExplanationSchema }).nullable(),
+  /** Information retrieved or analysed while planning (only with the read / analyse permission). */
+  information: z.array(z.string()),
+  blockers: z.array(z.string()),
+});
+export type OperatorPlan = z.infer<typeof operatorPlanSchema>;
+export const operatorPlanResponseSchema = z.object({ plan: operatorPlanSchema });
+export const operatorPrepareResponseSchema = z.object({ plan: operatorPlanSchema, action: actionSchema.nullable(), duplicate: z.boolean() });
+export const sandboxResponseSchema = z.object({ items: z.array(sandboxItemSchema) });
 
 // ---- Security status and emergency switches (F2.7) --------------------------------------------------------------
 export const EMERGENCY_SWITCH_NAMES = ['ai_responses', 'action_execution', 'permission_grants', 'device_enrollment', 'integrations', 'recording'] as const;

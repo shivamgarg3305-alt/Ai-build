@@ -3,6 +3,7 @@ import {
   approveActionRequestSchema,
   executeActionRequestSchema,
   proposeActionRequestSchema,
+  reconcileActionRequestSchema,
   setPermissionRequestSchema,
   updateActionPayloadRequestSchema,
   type PermissionsResponse,
@@ -15,6 +16,7 @@ import {
   getAction,
   listActions,
   proposeAction,
+  reconcileAction,
   rejectAction,
   submitAction,
   updateActionPayload,
@@ -77,7 +79,9 @@ export function actionRoutes(services: Services) {
 
   routes.get('/', requireOwner(services), async (c) => {
     c.header('cache-control', 'no-store');
-    return c.json({ actions: await listActions(ctx(c)) });
+    const limit = c.req.query('limit');
+    if (limit !== undefined && !/^\d{1,3}$/.test(limit)) throw AppError.validation([{ path: 'limit', message: 'A number up to 200.' }]);
+    return c.json({ actions: await listActions(ctx(c), limit ? Number(limit) : 50) });
   });
   routes.get('/:id', requireOwner(services), async (c) => reply(c, await getAction(ctx(c), c.req.param('id'))));
 
@@ -100,6 +104,18 @@ export function actionRoutes(services: Services) {
   routes.post('/:id/execute', requireOwner(services), async (c) => {
     const { approvalId } = await parseJson(c, executeActionRequestSchema);
     return reply(c, await executeAction(ctx(c), c.req.param('id'), { approvalId, sessionLineage: authOf(c).lineageId }));
+  });
+
+  // F9: the owner says what happened to an action whose outcome is uncertain. Never re-executes anything.
+  routes.post('/:id/reconcile', requireRecentAuth(services), async (c) => {
+    const { outcome } = await parseJson(c, reconcileActionRequestSchema);
+    return reply(c, await reconcileAction(ctx(c), c.req.param('id'), outcome));
+  });
+
+  // F9: the owner says what happened to an action whose outcome is uncertain. Never re-executes anything.
+  routes.post('/:id/reconcile', requireRecentAuth(services), async (c) => {
+    const { outcome } = await parseJson(c, reconcileActionRequestSchema);
+    return reply(c, await reconcileAction(ctx(c), c.req.param('id'), outcome));
   });
 
   return routes;

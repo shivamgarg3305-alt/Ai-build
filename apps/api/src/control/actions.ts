@@ -13,77 +13,28 @@
 //     approved version; so a revocation, an expiry or a concurrent execution always wins over execution;
 //   * every transition is a compare-and-swap on `revision`, written in one batch with its audit-chain entry.
 //
-// F2.6 has NO external integrations: the only executors are internal (the owner's own preferences). Messages, files,
-// e-mail and web content are data: nothing they contain can reach this module as an approval or a permission.
-import { PREFERENCE_MAX_COUNT, PREFERENCE_MAX_CHARS, type ActionInfo, type Capability, type PermissionResource } from '@assistant/shared';
-import { z } from 'zod';
-import { screenInstruction } from '../assistant/guard';
-import { addPreference, countPreferences, removePreference } from '../assistant/store';
+// F2.6 had NO external integrations: the only executors were internal (the owner's own preferences). F9 adds SYNTHETIC
+// executors that act on a local sandbox, and an at-most-once execution record (action_executions) with an idempotency
+// key, a lease, and reconciliation of uncertain outcomes; still no external executor (executors.ts). Messages, files,
+// e-mail, imported records, memories and web content are data: nothing they contain can reach this module as an
+// approval or a permission.
+import type { ActionInfo, Capability } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
-import { requireActive, sqlActive } from '../security/switches';
+import { isActive, requireActive, sqlActive } from '../security/switches';
 import { AppError } from '../errors';
+import { ActionFailure, REGISTRY, type ActionDefinition, type EffectState } from './executors';
 import { findEnabledPermission, permissionDenied, requirePermission, type PermissionRef } from './permissions';
 
-// ---- registry ------------------------------------------------------------------------------------------------------
-
-interface ExecContext {
-  db: Database;
-  userId: string;
-  now: Date;
-}
-
-interface ActionDefinition {
-  type: string;
-  resource: PermissionResource;
-  /** Deletes the owner's data: execution also needs the 'delete' capability. */
-  destructive: boolean;
-  payload: z.ZodType<Record<string, unknown>>;
-  summarize(payload: Record<string, unknown>): string;
-  /** Internal effect only (F2.6). Throws ActionFailure for an expected failure. */
-  execute(ctx: ExecContext, payload: Record<string, unknown>): Promise<Record<string, unknown>>;
-}
-
-class ActionFailure extends Error {
-  constructor(readonly code: string) {
-    super(code);
-  }
-}
-
-const REGISTRY: Record<string, ActionDefinition> = {
-  'preference.add': {
-    type: 'preference.add',
-    resource: 'preferences',
-    destructive: false,
-    payload: z.strictObject({ text: z.string().trim().min(1).max(PREFERENCE_MAX_CHARS) }),
-    summarize: (p) => `Add the preference: "${String(p['text'])}"`,
-    async execute({ db, userId, now }, p) {
-      const text = String(p['text']);
-      if (!screenInstruction(text).ok) throw new ActionFailure('instruction_conflict');
-      if ((await countPreferences(db, userId)) >= PREFERENCE_MAX_COUNT) throw new ActionFailure('preference_limit_reached');
-      const preference = await addPreference(db, userId, text, now);
-      return { preferenceId: preference.id };
-    },
-  },
-  'preference.remove': {
-    type: 'preference.remove',
-    resource: 'preferences',
-    destructive: true,
-    payload: z.strictObject({ preferenceId: z.string().uuid() }),
-    summarize: (p) => `Remove the preference ${String(p['preferenceId'])}`,
-    async execute({ db, userId }, p) {
-      if (!(await removePreference(db, userId, String(p['preferenceId'])))) throw new ActionFailure('not_found');
-      return { removed: true };
-    },
-  },
-};
-
 const definitionOf = (type: string): ActionDefinition => {
-  const def = REGISTRY[type];
+  const def = (REGISTRY as Record<string, ActionDefinition | undefined>)[type];
   if (!def) throw new AppError(400, 'unknown_action_type', 'This action type does not exist.');
   return def;
 };
+
+/** How long an execution may run before an unfinished one is treated as interrupted (its outcome then reconciled). */
+export const EXECUTION_LEASE_MS = 2 * 60_000;
 
 /** The capabilities execution needs. Proposing, changing and submitting need 'prepare'. */
 export const executionCapabilities = (def: { destructive: boolean }): Capability[] => (def.destructive ? ['execute', 'delete'] : ['execute']);
@@ -130,7 +81,23 @@ interface ActionRow {
   created_at: string;
   updated_at: string;
   expires_at: string;
+  purpose: string | null;
+  result: string | null;
 }
+
+interface ExecutionRow {
+  id: string;
+  action_id: string;
+  approval_id: string;
+  idempotency_key: string;
+  executor: 'internal' | 'synthetic';
+  state: 'started' | 'succeeded' | 'failed' | 'uncertain' | 'reconciled_completed' | 'reconciled_not_completed';
+  outcome_code: string | null;
+  started_at: string;
+  lease_until: string;
+  finished_at: string | null;
+}
+const EXECUTION_COLUMNS = 'id, action_id, approval_id, idempotency_key, executor, state, outcome_code, started_at, lease_until, finished_at';
 
 interface ApprovalRow {
   id: string;
@@ -142,11 +109,26 @@ interface ApprovalRow {
   consumed_at: string | null;
 }
 
-const ACTION_COLUMNS = 'id, user_id, type, resource, origin, status, payload, payload_hash, summary, approval_id, error_code, revision, created_at, updated_at, expires_at';
+const ACTION_COLUMNS = 'id, user_id, type, resource, origin, status, payload, payload_hash, summary, approval_id, error_code, revision, created_at, updated_at, expires_at, purpose, result';
 
 async function infoOf(db: Database, row: ActionRow): Promise<ActionInfo> {
-  const approval = row.approval_id ? await db.first<{ id: string; expires_at: string }>('SELECT id, expires_at FROM action_approvals WHERE id = ?', [row.approval_id]) : null;
-  const def = REGISTRY[row.type];
+  const approval = row.approval_id ? await db.first<{ id: string; expires_at: string; created_at: string }>('SELECT id, expires_at, created_at FROM action_approvals WHERE id = ?', [row.approval_id]) : null;
+  const def = (REGISTRY as Record<string, ActionDefinition | undefined>)[row.type];
+  const execution = await db.first<ExecutionRow>(`SELECT ${EXECUTION_COLUMNS} FROM action_executions WHERE action_id = ?`, [row.id]);
+  let explanation: ActionInfo['explanation'] = null;
+  try {
+    explanation = def ? def.explain(JSON.parse(row.payload) as Record<string, unknown>) : null;
+  } catch {
+    explanation = null;
+  }
+  let resultSummary: string | null = null;
+  if (row.status === 'completed' && def) {
+    try {
+      resultSummary = def.executor.describe(JSON.parse(row.result ?? '{}') as Record<string, unknown>);
+    } catch {
+      resultSummary = null;
+    }
+  }
   return {
     id: row.id,
     type: row.type,
@@ -161,6 +143,20 @@ async function infoOf(db: Database, row: ActionRow): Promise<ActionInfo> {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     expiresAt: row.expires_at,
+    purpose: row.purpose,
+    explanation,
+    approvedAt: execution ? (await db.first<{ created_at: string }>('SELECT created_at FROM action_approvals WHERE id = ?', [execution.approval_id]))?.created_at ?? null : (approval?.created_at ?? null),
+    execution: execution
+      ? {
+          id: execution.id,
+          state: execution.state,
+          startedAt: execution.started_at,
+          finishedAt: execution.finished_at,
+          outcomeCode: execution.outcome_code,
+          reconciliationRequired: execution.state === 'uncertain',
+        }
+      : null,
+    resultSummary,
   };
 }
 
@@ -185,27 +181,59 @@ function gatedPermissionCondition(refs: PermissionRef[], userId: string): { sql:
 }
 
 const notFound = () => AppError.notFound('Action not found.');
+const permissionChanged = () => new AppError(403, 'permission_changed', 'A permission this action needed was changed or revoked after approval. The action was cancelled.');
 const conflict = (message = 'The action changed while this request was being handled. Reload and try again.') => new AppError(409, 'action_conflict', message);
 const PRE_EXECUTION = ['proposed', 'prepared', 'awaiting_approval', 'approved'] as const;
 const isPreExecution = (status: string) => (PRE_EXECUTION as readonly string[]).includes(status);
 
-/** The owner's action, expiring it first if its time is up. Another owner's action reads exactly like a missing one. */
+/**
+ * The owner's action, brought up to date first. Another owner's action reads exactly like a missing one.
+ *   - a pre-execution action whose time is up is expired;
+ *   - F9: an approved action whose approval relied on a permission that has since changed or been revoked is
+ *     cancelled at once (the approval is no longer valid, whether or not anyone tries to use it);
+ *   - F9: an execution whose lease ran out without an outcome (the process was interrupted) is reconciled.
+ */
 async function load(ctx: ActionContext, id: string): Promise<ActionRow> {
-  const row = await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]);
+  const read = () => ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]);
+  const row = await read();
   if (!row) throw notFound();
   if (isPreExecution(row.status) && Date.parse(row.expires_at) <= ctx.now.getTime()) {
     await transition(ctx, row, { status: 'expired', error_code: 'action_expired' }, 'action.expired', {});
-    return (await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ?`, [id]))!;
+    return (await read())!;
+  }
+  if (row.status === 'approved' && row.approval_id) {
+    const approval = await ctx.db.first<{ permissions: string }>('SELECT permissions FROM action_approvals WHERE id = ?', [row.approval_id]);
+    const changed = approval ? await changedPermission(ctx, JSON.parse(approval.permissions) as PermissionRef[]) : null;
+    if (changed) {
+      await transition(ctx, row, { status: 'cancelled', error_code: 'permission_changed' }, 'action.cancelled', { reason: 'permission_changed', capability: changed.capability });
+      return (await read())!;
+    }
+  }
+  if (row.status === 'executing') {
+    const execution = await ctx.db.first<ExecutionRow>(`SELECT ${EXECUTION_COLUMNS} FROM action_executions WHERE action_id = ?`, [id]);
+    if (execution?.state === 'started' && Date.parse(execution.lease_until) <= ctx.now.getTime()) {
+      await resolveUncertain(ctx, row, execution, 'interrupted');
+      return (await read())!;
+    }
   }
   return row;
+}
+
+/** The first permission an approval relied on that is no longer enabled at the same version, or null. */
+async function changedPermission(ctx: ActionContext, refs: PermissionRef[]): Promise<PermissionRef | null> {
+  for (const ref of refs) {
+    const now = await ctx.db.first<{ state: string; version: number }>('SELECT state, version FROM owner_permissions WHERE id = ? AND user_id = ?', [ref.id, ctx.userId]);
+    if (!now || now.state !== 'enabled' || now.version !== ref.version) return ref;
+  }
+  return null;
 }
 
 export async function getAction(ctx: ActionContext, id: string): Promise<ActionInfo> {
   return infoOf(ctx.db, await load(ctx, id));
 }
 
-export async function listActions(ctx: ActionContext): Promise<ActionInfo[]> {
-  const rows = await ctx.db.all<{ id: string }>('SELECT id FROM action_requests WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 50', [ctx.userId]);
+export async function listActions(ctx: ActionContext, limit = 50): Promise<ActionInfo[]> {
+  const rows = await ctx.db.all<{ id: string }>('SELECT id FROM action_requests WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?', [ctx.userId, Math.min(Math.max(limit, 1), 200)]);
   return Promise.all(rows.map((r) => getAction(ctx, r.id)));
 }
 
@@ -271,28 +299,47 @@ function refusedByDatabase(error: unknown): never {
  * Proposes and prepares an action: validates the payload, computes its canonical hash and a plain summary. Needs the
  * 'prepare' permission on the action's resource. Never executes anything.
  */
-export async function proposeAction(ctx: ActionContext, input: { type: string; payload: unknown }, origin: 'owner' | 'assistant'): Promise<ActionInfo> {
+export async function proposeAction(
+  ctx: ActionContext,
+  input: { type: string; payload: unknown },
+  origin: 'owner' | 'assistant',
+  options: { purpose?: string | null; clientRequestId?: string | null } = {},
+): Promise<ActionInfo & { duplicate?: boolean }> {
   const def = definitionOf(input.type);
   await requirePermission(ctx.db, ctx.userId, 'prepare', def.resource);
   const payload = parsePayload(def, input.payload);
   const hash = await payloadHash(def.type, def.resource, payload);
+  // F9 idempotency (as in F4): the same client request id returns the action it already created, never a second one.
+  if (options.clientRequestId) {
+    const existing = await ctx.db.first<{ id: string }>('SELECT id FROM action_requests WHERE user_id = ? AND client_request_id = ?', [ctx.userId, options.clientRequestId]);
+    if (existing) return { ...(await getAction(ctx, existing.id)), duplicate: true };
+  }
   const id = crypto.randomUUID();
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + ctx.policy.actionTtlMs).toISOString();
-  await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
-    const audit = await link.insert({ userId: ctx.userId, event: 'action.proposed', entityType: 'action', entityId: id, metadata: { type: def.type, origin, payloadHash: hash } }, ctx.now);
-    return {
-      statements: [
-        {
-          sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at)
-                VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, 1, ?, ?, ?)`,
-          params: [id, ctx.userId, def.type, def.resource, origin, JSON.stringify(payload), hash, def.summarize(payload), ts, ts, expires],
-        },
-        audit.statement,
-      ],
-      result: undefined,
-    };
-  }).catch(refusedByDatabase);
+  try {
+    await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
+      const audit = await link.insert({ userId: ctx.userId, event: 'action.proposed', entityType: 'action', entityId: id, metadata: { type: def.type, origin, payloadHash: hash } }, ctx.now);
+      return {
+        statements: [
+          {
+            sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id)
+                  VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
+            params: [id, ctx.userId, def.type, def.resource, origin, JSON.stringify(payload), hash, def.summarize(payload), ts, ts, expires, options.purpose ?? null, options.clientRequestId ?? null],
+          },
+          audit.statement,
+        ],
+        result: undefined,
+      };
+    });
+  } catch (error) {
+    // A concurrent duplicate of the same client request: the unique index let exactly one in (checked just below).
+    if (!(options.clientRequestId && /UNIQUE constraint failed/.test(error instanceof Error ? error.message : String(error)))) refusedByDatabase(error);
+  }
+  if (options.clientRequestId) {
+    const winner = (await ctx.db.first<{ id: string }>('SELECT id FROM action_requests WHERE user_id = ? AND client_request_id = ?', [ctx.userId, options.clientRequestId]))!;
+    if (winner.id !== id) return { ...(await getAction(ctx, winner.id)), duplicate: true };
+  }
   const row = await load(ctx, id);
   if (!(await transition(ctx, row, { status: 'prepared' }, 'action.prepared', {}))) throw conflict();
   return getAction(ctx, id);
@@ -386,16 +433,39 @@ export async function cancelAction(ctx: ActionContext, id: string): Promise<Acti
   return getAction(ctx, id);
 }
 
+/** The idempotency key handed to the executor: derived from the action and its single-use approval. */
+async function idempotencyKey(actionId: string, approvalId: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`evie.action-execution.v1\n${actionId}\n${approvalId}`)));
+  return Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 /**
- * Executes an approved action exactly once. The approval is consumed in the same atomic batch that moves the action to
- * 'executing', under every check (unconsumed, unexpired, same session lineage, same payload, permissions still enabled
- * at the approved versions). Only the request whose claim committed runs the executor.
+ * Executes an approved action at most once. Before anything runs, in this order:
+ *   1. the action_execution emergency switch (F2.7);
+ *   2. the approval: this action's, unconsumed, unexpired, for the current payload, from this session lineage;
+ *   3. every permission execution needs, still enabled at the version approved (a change cancels the action);
+ *   4. the CLAIM, one atomic batch that re-checks all of the above in SQL (plus the switch, and that the approving
+ *      session lineage still has a live session), consumes the approval, moves the action to `executing` and creates the
+ *      execution record with its idempotency key and lease. Only the request whose claim committed continues;
+ *   5. the switch once more, immediately before the executor runs (switched off in between: nothing runs, and the
+ *      action fails as "stopped before execution", which is certain because nothing was attempted).
+ * Then the executor runs once, under the idempotency key:
+ *   - success: completed; an expected failure (ActionFailure, certainly no effect): failed;
+ *   - anything else: the outcome is UNKNOWN. The executor is asked what happened under the key; applied or not applied
+ *     settles it, otherwise the action waits for the owner to reconcile it. It is never run again.
  */
 export async function executeAction(ctx: ActionContext, id: string, input: { approvalId: string; sessionLineage: string }): Promise<ActionInfo> {
+  await claimExecution(ctx, id, input);
+  return runClaimed(ctx, id);
+}
+
+/** Steps 1 to 4 above: everything up to and including the atomic claim. Nothing has run when this returns. */
+export async function claimExecution(ctx: ActionContext, id: string, input: { approvalId: string; sessionLineage: string }): Promise<void> {
   // F2.7: frozen means nothing runs. The action and its approval are left exactly as they are.
   await requireActive(ctx.db, ctx.forcedOff ?? [], 'action_execution');
   const row = await load(ctx, id);
   const def = definitionOf(row.type);
+  if (row.status === 'cancelled' && row.error_code === 'permission_changed' && row.approval_id === input.approvalId) throw permissionChanged();
   if (row.status !== 'approved' || row.approval_id !== input.approvalId) {
     throw new AppError(409, 'action_not_executable', 'This approval cannot be used: the action is not approved with it (already used, changed, or never approved).');
   }
@@ -412,24 +482,26 @@ export async function executeAction(ctx: ActionContext, id: string, input: { app
     throw new AppError(409, 'approval_expired', 'The approval has expired. Review and approve the action again.');
   }
   const refs = JSON.parse(approval.permissions) as PermissionRef[];
-  for (const ref of refs) {
-    const now = await ctx.db.first<{ state: string; version: number }>('SELECT state, version FROM owner_permissions WHERE id = ? AND user_id = ?', [ref.id, ctx.userId]);
-    if (!now || now.state !== 'enabled' || now.version !== ref.version) {
-      await transition(ctx, row, { status: 'cancelled', error_code: 'permission_changed' }, 'action.cancelled', { reason: 'permission_changed', capability: ref.capability });
-      throw new AppError(403, 'permission_changed', 'A permission this action needed was changed or revoked after approval. The action was cancelled.');
-    }
+  const changed = await changedPermission(ctx, refs);
+  if (changed) {
+    await transition(ctx, row, { status: 'cancelled', error_code: 'permission_changed' }, 'action.cancelled', { reason: 'permission_changed', capability: changed.capability });
+    throw permissionChanged();
   }
 
-  // The claim: consume the approval and start execution in ONE batch, re-checking everything in SQL.
+  // The claim: consume the approval, start execution and record it, in ONE batch that re-checks everything in SQL.
   const ts = ctx.now.toISOString();
   const perms = gatedPermissionCondition(refs, ctx.userId); // permissions AND the action_execution switch, atomically
+  const liveSession = 'SELECT 1 FROM sessions WHERE user_id = ? AND lineage_id = ? AND expires_at > ?';
+  const session = { sql: `EXISTS (${liveSession})`, params: [ctx.userId, input.sessionLineage, ts] as SqlValue[] };
+  const key = await idempotencyKey(id, approval.id);
+  const executionId = crypto.randomUUID();
   let claimed = '';
   const started = await transition(
     ctx,
     row,
     { status: 'executing' },
     'action.execution_started',
-    { approvalId: approval.id },
+    { approvalId: approval.id, executionId, executor: def.executor.kind },
     (claim) => {
       claimed = claim;
       return [
@@ -437,29 +509,129 @@ export async function executeAction(ctx: ActionContext, id: string, input: { app
           sql: `UPDATE action_approvals SET consumed_at = ?, consumed_claim = ?
                 WHERE id = ? AND action_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ? AND session_lineage = ?
                 AND payload_hash = (SELECT payload_hash FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
-                AND ${perms.sql}`,
-          params: [ts, claim, approval.id, id, ctx.userId, ts, input.sessionLineage, id, approval.id, row.revision, ...perms.params],
+                AND ${perms.sql} AND ${session.sql}`,
+          params: [ts, claim, approval.id, id, ctx.userId, ts, input.sessionLineage, id, approval.id, row.revision, ...perms.params, ...session.params],
+        },
+        {
+          sql: `INSERT INTO action_executions (id, action_id, approval_id, user_id, idempotency_key, executor, state, started_at, lease_until, updated_at)
+                SELECT ?, ?, ?, ?, ?, ?, 'started', ?, ?, ? WHERE EXISTS (SELECT 1 FROM action_approvals WHERE id = ? AND consumed_claim = ?)`,
+          params: [executionId, id, approval.id, ctx.userId, key, def.executor.kind, ts, new Date(ctx.now.getTime() + EXECUTION_LEASE_MS).toISOString(), ts, approval.id, claim],
         },
       ];
     },
     (claim) => ({ sql: 'EXISTS (SELECT 1 FROM action_approvals WHERE id = ? AND consumed_claim = ?)', params: [approval.id, claim] }),
   );
   if (!started || !(await ctx.db.first('SELECT id FROM action_approvals WHERE id = ? AND consumed_claim = ?', [approval.id, claimed]))) {
+    if (!(await ctx.db.first(liveSession, session.params))) {
+      throw new AppError(401, 'invalid_session', 'Your session ended before the action could run. Sign in, then approve it again.');
+    }
     throw new AppError(409, 'action_not_executable', 'This approval was already used or is no longer valid.');
   }
+}
 
-  // Exactly one request reaches this point for a given approval.
-  const executing = (await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ?`, [id]))!;
+/** Step 5 and the execution: runs the executor for a claimed action at most once. */
+export async function runClaimed(ctx: ActionContext, id: string): Promise<ActionInfo> {
+  const executing = (await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]))!;
+  const execution = (await ctx.db.first<ExecutionRow>(`SELECT ${EXECUTION_COLUMNS} FROM action_executions WHERE action_id = ?`, [id]))!;
+  if (executing.status !== 'executing' || execution.state !== 'started') return getAction(ctx, id);
+  const def = definitionOf(executing.type);
+
+  // Immediately before the effect: the emergency switch once more.
+  if (!(await isActive(ctx.db, ctx.forcedOff ?? [], 'action_execution'))) {
+    await finish(ctx, executing, execution, 'failed', { status: 'failed', error_code: 'stopped_before_execution' }, 'action.execution_failed', { errorCode: 'stopped_before_execution' });
+    return getAction(ctx, id);
+  }
+
+  const payload = JSON.parse(executing.payload) as Record<string, unknown>;
   let result: Record<string, unknown> | undefined;
   let failure: string | undefined;
+  let unknown = false;
   try {
-    result = await def.execute({ db: ctx.db, userId: ctx.userId, now: ctx.now }, JSON.parse(executing.payload) as Record<string, unknown>);
+    result = await def.executor.perform({ db: ctx.db, userId: ctx.userId, now: ctx.now }, execution.idempotency_key, payload);
   } catch (error) {
-    failure = error instanceof ActionFailure ? error.code : 'execution_error';
+    if (error instanceof ActionFailure) failure = error.code;
+    else unknown = true;
+  }
+  if (unknown) {
+    await resolveUncertain(ctx, executing, execution, 'executor_error');
+    return getAction(ctx, id);
   }
   const done = failure
-    ? await transition(ctx, executing, { status: 'failed', error_code: failure }, 'action.execution_failed', { errorCode: failure })
-    : await transition(ctx, executing, { status: 'completed', result: JSON.stringify(result ?? {}) }, 'action.execution_succeeded', {});
+    ? await finish(ctx, executing, execution, 'failed', { status: 'failed', error_code: failure }, 'action.execution_failed', { errorCode: failure })
+    : await finish(ctx, executing, execution, 'succeeded', { status: 'completed', result: JSON.stringify(result ?? {}) }, 'action.execution_succeeded', {});
   if (!done) throw conflict();
+  return getAction(ctx, id);
+}
+
+/** Ends an execution: the action's final transition and the execution record, in one batch. */
+function finish(
+  ctx: ActionContext,
+  row: ActionRow,
+  execution: ExecutionRow,
+  state: ExecutionRow['state'],
+  changes: Changes,
+  event: string,
+  metadata: Record<string, unknown>,
+): Promise<boolean> {
+  const ts = ctx.now.toISOString();
+  return transition(ctx, row, changes, event, { executionId: execution.id, ...metadata }, () => [
+    {
+      sql: `UPDATE action_executions SET state = ?, outcome_code = ?, finished_at = ?, updated_at = ?
+            WHERE id = ? AND state = ? AND EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND revision = ? AND status = 'executing')`,
+      params: [state, changes.error_code ?? (state === 'reconciled_completed' ? 'reconciled_applied' : null), ts, ts, execution.id, execution.state, row.id, row.revision],
+    },
+  ]);
+}
+
+/**
+ * The outcome of an execution is unknown (interrupted, or the executor failed in an unknown way). Ask the executor what
+ * happened under the idempotency key: applied -> completed, not applied -> failed; unknown -> the owner must reconcile.
+ * Nothing is ever executed again.
+ */
+async function resolveUncertain(ctx: ActionContext, row: ActionRow, execution: ExecutionRow, cause: 'interrupted' | 'executor_error'): Promise<void> {
+  const def = definitionOf(row.type);
+  let effect: EffectState = 'unknown';
+  try {
+    effect = await def.executor.lookup({ db: ctx.db, userId: ctx.userId, now: ctx.now }, execution.idempotency_key, JSON.parse(row.payload) as Record<string, unknown>);
+  } catch {
+    effect = 'unknown';
+  }
+  if (effect === 'applied') {
+    await finish(ctx, row, execution, 'reconciled_completed', { status: 'completed', result: JSON.stringify({ reconciled: true }) }, 'action.reconciled', { cause, outcome: 'applied', by: 'executor_lookup' });
+  } else if (effect === 'not_applied') {
+    await finish(ctx, row, execution, 'reconciled_not_completed', { status: 'failed', error_code: `${cause}_not_applied` }, 'action.reconciled', { cause, outcome: 'not_applied', by: 'executor_lookup' });
+  } else {
+    // The action stays `executing`; the record says why, and the owner decides. Audited once.
+    const ts = ctx.now.toISOString();
+    await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
+      const audit = await link.insert(
+        { userId: ctx.userId, event: 'action.reconciliation_required', entityType: 'action', entityId: row.id, metadata: { type: row.type, executionId: execution.id, cause } },
+        ctx.now,
+        { condition: { sql: "EXISTS (SELECT 1 FROM action_executions WHERE id = ? AND state = 'uncertain' AND outcome_code = ?)", params: [execution.id, cause] } },
+      );
+      return {
+        statements: [
+          { sql: "UPDATE action_executions SET state = 'uncertain', outcome_code = ?, updated_at = ? WHERE id = ? AND state = 'started'", params: [cause, ts, execution.id] },
+          audit.statement,
+        ],
+        result: undefined,
+      };
+    });
+  }
+}
+
+/**
+ * The owner settles an uncertain outcome (the route requires a re-authenticated owner): it happened (completed) or it
+ * did not (failed). Recorded, audited, and never executed again; to try again, the owner approves a new action.
+ */
+export async function reconcileAction(ctx: ActionContext, id: string, outcome: 'completed' | 'not_completed'): Promise<ActionInfo> {
+  const row = await load(ctx, id);
+  const execution = await ctx.db.first<ExecutionRow>(`SELECT ${EXECUTION_COLUMNS} FROM action_executions WHERE action_id = ?`, [id]);
+  if (row.status !== 'executing' || execution?.state !== 'uncertain') throw new AppError(409, 'not_reconcilable', 'This action does not need reconciliation.');
+  const ok =
+    outcome === 'completed'
+      ? await finish(ctx, row, execution, 'reconciled_completed', { status: 'completed', result: JSON.stringify({ reconciled: true }) }, 'action.reconciled', { outcome: 'applied', by: 'owner' })
+      : await finish(ctx, row, execution, 'reconciled_not_completed', { status: 'failed', error_code: 'reconciled_not_completed' }, 'action.reconciled', { outcome: 'not_applied', by: 'owner' });
+  if (!ok) throw conflict();
   return getAction(ctx, id);
 }

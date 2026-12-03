@@ -4,11 +4,11 @@ import { SqliteDatabase } from '../src/db/sqlite';
 import { MIGRATIONS_DIR } from './helpers';
 
 const EXPECTED_TABLES = [
-  'action_approvals', 'action_requests', 'actions', 'ai_usage', 'attachments', 'audit_chain_head', 'audit_logs', 'auth_throttle', 'conversations', 'emergency_switches', 'exchange_requests', 'instruction_revisions', 'integration_connections', 'integration_mock_credentials', 'integration_records', 'life_entities', 'life_entity_versions', 'life_links', 'memories', 'memory_versions',
-  'messages', 'notification_preferences', 'notifications', 'owner_binding', 'owner_permissions', 'permissions', 'personality_settings', 'projects', 'recovery_batches', 'recovery_codes',
+  'action_approvals', 'action_executions', 'action_requests', 'actions', 'ai_usage', 'attachments', 'audit_chain_head', 'audit_logs', 'auth_throttle', 'conversations', 'emergency_switches', 'exchange_requests', 'instruction_revisions', 'integration_connections', 'integration_mock_credentials', 'integration_records', 'life_entities', 'life_entity_versions', 'life_links', 'memories', 'memory_versions',
+  'messages', 'notification_preferences', 'notifications', 'operator_sandbox_items', 'owner_binding', 'owner_permissions', 'permissions', 'personality_settings', 'projects', 'recovery_batches', 'recovery_codes',
   'sessions', 'tasks', 'trusted_devices', 'user_preferences', 'users',
 ];
-const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql', '0009_ownership.sql', '0010_audit_chain.sql', '0011_permissions_actions.sql', '0012_emergency_switches.sql', '0013_conversation_sync.sql', '0014_memory_vault.sql', '0015_life_graph.sql', '0016_integrations_notifications.sql'];
+const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql', '0009_ownership.sql', '0010_audit_chain.sql', '0011_permissions_actions.sql', '0012_emergency_switches.sql', '0013_conversation_sync.sql', '0014_memory_vault.sql', '0015_life_graph.sql', '0016_integrations_notifications.sql', '0017_digital_operator.sql'];
 
 describe('migrations', () => {
   it('create every table and are idempotent', async () => {
