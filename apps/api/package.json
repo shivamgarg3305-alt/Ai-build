@@ -12,7 +12,8 @@
     "build": "tsc --noEmit && esbuild src/node.ts --bundle --platform=node --format=esm --target=node22 --external:node:sqlite --outfile=dist/node.js",
     "assistant:lock": "tsx scripts/lock-instructions.ts",
     "security:keys": "tsx src/security/keys-cli.ts",
-    "eval": "tsx evals/cli.ts"
+    "eval": "tsx evals/cli.ts",
+    "security:recovery-key": "tsx src/security/recovery-key-cli.ts"
   },
   "dependencies": {
     "@assistant/shared": "*",

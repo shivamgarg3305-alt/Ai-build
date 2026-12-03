@@ -73,6 +73,18 @@ export function SecurityCard() {
         <div><dt>Trusted browsers</dt><dd>{status.devices.active}</dd></div>
         <div><dt>Permissions on</dt><dd>{status.permissions.enabled}</dd></div>
         <div><dt>Actions waiting</dt><dd>{status.actions.awaitingApproval + status.actions.approved}</dd></div>
+        {status.encryption ? (
+          <div>
+            <dt>Encryption keys</dt>
+            <dd>
+              {!status.encryption.initialised
+                ? 'Not set up (set up on the server: npm run security:recovery-key -- setup)'
+                : status.encryption.healthy
+                  ? `Healthy, ${status.encryption.keyVersions} key versions. Recovery key last checked ${status.encryption.lastRecoveryCheckAt ? new Date(status.encryption.lastRecoveryCheckAt).toLocaleDateString() : 'never'}.`
+                  : `NOT healthy (${status.encryption.problem})`}
+            </dd>
+          </div>
+        ) : null}
         {status.keys.map((k) => (
           <div key={k.name}>
             <dt>{k.name}</dt>

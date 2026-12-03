@@ -89,6 +89,7 @@ interface VersionRow {
   recovery_copy: string;
   kcv: string;
   created_at: string;
+  recovery_generation: number;
 }
 interface CopyRow {
   key_id: string;
@@ -101,7 +102,9 @@ interface HierarchyRow {
   recovery_kcv: string;
   canary: string;
   canary_mac: string;
+  recovery_generation: number;
 }
+const HIERARCHY_COLUMNS = 'user_id, recovery_kcv, canary, canary_mac, recovery_generation';
 
 const CANARY_PURPOSE = 'key_canary.v1';
 const canaryContext = (ownerId: string): FieldContext => ({ table: 'content_key_hierarchy', column: 'canary', rowId: ownerId, ownerId, recordVersion: null });
@@ -129,8 +132,8 @@ function refused(error: unknown): never {
 // ---- reading ------------------------------------------------------------------------------------------------------
 
 async function readRecords(db: Database, userId: string): Promise<{ hierarchy: HierarchyRow | null; versions: VersionRow[]; copies: CopyRow[] }> {
-  const hierarchy = await db.first<HierarchyRow>('SELECT user_id, recovery_kcv, canary, canary_mac FROM content_key_hierarchy WHERE user_id = ?', [userId]);
-  const versions = await db.all<VersionRow>('SELECT id, purpose, version, seq, recovery_copy, kcv, created_at FROM content_key_versions WHERE user_id = ? ORDER BY purpose, seq', [userId]);
+  const hierarchy = await db.first<HierarchyRow>(`SELECT ${HIERARCHY_COLUMNS} FROM content_key_hierarchy WHERE user_id = ?`, [userId]);
+  const versions = await db.all<VersionRow>('SELECT id, purpose, version, seq, recovery_copy, kcv, created_at, recovery_generation FROM content_key_versions WHERE user_id = ? ORDER BY purpose, seq', [userId]);
   const copies = await db.all<CopyRow>(
     'SELECT c.key_id, c.wrapper_id, c.wrapped, c.retired_at FROM content_key_server_copies c JOIN content_key_versions v ON v.id = c.key_id WHERE v.user_id = ?',
     [userId],
@@ -138,8 +141,12 @@ async function readRecords(db: Database, userId: string): Promise<{ hierarchy: H
   return { hierarchy, versions, copies };
 }
 
-/** Structural checks: every purpose present, numbered 1..n without gaps, with its recovery copy. */
-function checkStructure(versions: VersionRow[]): void {
+/**
+ * Structural checks: every purpose present, numbered 1..n without gaps, with its recovery copy, and (F10.3) every
+ * recovery copy from the hierarchy's current recovery-key generation (never a mix of two recovery keys).
+ */
+function checkStructure(versions: VersionRow[], generation: number): void {
+  if (versions.some((v) => v.recovery_generation !== generation)) throw new CryptoError('inconsistent_key_records');
   for (const purpose of KEY_PURPOSES) {
     const mine = versions.filter((v) => v.purpose === purpose);
     if (mine.length === 0) throw new CryptoError('inconsistent_key_records');
@@ -193,7 +200,7 @@ export async function loadKeyHierarchy(ctx: Pick<KeyStoreContext, 'db' | 'userId
     if (versions.length > 0 || copies.length > 0) throw new CryptoError('inconsistent_key_records');
     throw new CryptoError('not_initialised');
   }
-  checkStructure(versions);
+  checkStructure(versions, hierarchy.recovery_generation);
   const raws = new Map<string, Uint8Array>();
   try {
     for (const v of versions) {
@@ -232,9 +239,9 @@ export async function keyHierarchyStatus(ctx: Pick<KeyStoreContext, 'db' | 'user
 
 // ---- writing ------------------------------------------------------------------------------------------------------
 
-const versionInsert = (id: string, userId: string, record: WrappedKeyRecord, seq: number, ts: string): SqlStatement => ({
-  sql: 'INSERT INTO content_key_versions (id, user_id, purpose, version, seq, recovery_copy, kcv, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-  params: [id, userId, record.purpose, record.version, seq, record.recoveryCopy, record.kcv, ts],
+const versionInsert = (id: string, userId: string, record: WrappedKeyRecord, seq: number, generation: number, ts: string): SqlStatement => ({
+  sql: 'INSERT INTO content_key_versions (id, user_id, purpose, version, seq, recovery_copy, kcv, created_at, recovery_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  params: [id, userId, record.purpose, record.version, seq, record.recoveryCopy, record.kcv, ts, generation],
 });
 const copyInsert = (keyId: string, wrapperId: string, wrapped: string, ts: string): SqlStatement => ({
   sql: 'INSERT INTO content_key_server_copies (key_id, wrapper_id, wrapped, created_at) VALUES (?, ?, ?, ?)',
@@ -254,7 +261,7 @@ async function commit(ctx: KeyStoreContext, event: string, metadata: Record<stri
  * the caller (a future host-side ceremony), shown to the owner once, and never stored here. Returns the loaded,
  * verified hierarchy.
  */
-export async function initialiseKeyHierarchy(ctx: KeyStoreContext, recoveryKey: Uint8Array): Promise<KeyHierarchy> {
+export async function initialiseKeyHierarchy(ctx: KeyStoreContext, recoveryKey: Uint8Array, options: { ceremony?: 'retyped_confirmation' } = {}): Promise<KeyHierarchy> {
   const wk = requireWrapKey(ctx);
   await requireBoundOwner(ctx.db, ctx.userId);
   if (await ctx.db.first('SELECT 1 FROM content_key_hierarchy WHERE user_id = ?', [ctx.userId])) throw new CryptoError('already_initialised');
@@ -276,13 +283,13 @@ export async function initialiseKeyHierarchy(ctx: KeyStoreContext, recoveryKey: 
     const ik = indexKeyRing([{ version: 'ik1', key: await importIndexKey(raws.get('ik')!) }], 'ik1');
     const canaryValue = toBase64Url(randomKeyBytes());
     statements.push({
-      sql: 'INSERT INTO content_key_hierarchy (user_id, format, recovery_kcv, canary, canary_mac, created_at) VALUES (?, 1, ?, ?, ?, ?)',
+      sql: 'INSERT INTO content_key_hierarchy (user_id, format, recovery_kcv, canary, canary_mac, created_at, recovery_generation) VALUES (?, 1, ?, ?, ?, ?, 1)',
       params: [ctx.userId, await keyCheckValue(recoveryKey, 'rk', 'rk'), await encryptField(dk, canaryContext(ctx.userId), canaryValue), await keyedHash(ik, CANARY_PURPOSE, ctx.userId, canaryValue), ts],
     });
     records.forEach((record, i) => {
-      statements.push(versionInsert(versionIds[i]!, ctx.userId, record, 1, ts), copyInsert(versionIds[i]!, wk.id, record.serverCopies[wk.id]!, ts));
+      statements.push(versionInsert(versionIds[i]!, ctx.userId, record, 1, 1, ts), copyInsert(versionIds[i]!, wk.id, record.serverCopies[wk.id]!, ts));
     });
-    await commit(ctx, 'encryption.initialised', { versions: records.map((r) => r.version), wrapper: wk.id, recoveryCopies: records.length }, statements);
+    await commit(ctx, 'encryption.initialised', { versions: records.map((r) => r.version), wrapper: wk.id, recoveryCopies: records.length, recoveryGeneration: 1, ...(options.ceremony ? { ceremony: options.ceremony } : {}) }, statements);
   } finally {
     wipe(raws.values());
   }
@@ -297,7 +304,7 @@ export async function initialiseKeyHierarchy(ctx: KeyStoreContext, recoveryKey: 
 export async function addKeyVersion(ctx: KeyStoreContext, purpose: KeyPurpose, recoveryKey: Uint8Array): Promise<{ version: string }> {
   const wk = requireWrapKey(ctx);
   await loadKeyHierarchy(ctx); // the existing hierarchy must be complete and healthy first
-  const hierarchy = (await ctx.db.first<HierarchyRow>('SELECT user_id, recovery_kcv, canary, canary_mac FROM content_key_hierarchy WHERE user_id = ?', [ctx.userId]))!;
+  const hierarchy = (await ctx.db.first<HierarchyRow>(`SELECT ${HIERARCHY_COLUMNS} FROM content_key_hierarchy WHERE user_id = ?`, [ctx.userId]))!;
   await verifyRecoveryKey(recoveryKey, hierarchy.recovery_kcv);
   const last = (await ctx.db.first<{ seq: number }>('SELECT MAX(seq) AS seq FROM content_key_versions WHERE user_id = ? AND purpose = ?', [ctx.userId, purpose]))!.seq;
   const seq = last + 1;
@@ -306,7 +313,7 @@ export async function addKeyVersion(ctx: KeyStoreContext, purpose: KeyPurpose, r
     const record = await createWrappedKeyRecord(raw, { purpose, ownerId: ctx.userId, version: `${purpose}${seq}` }, wk, await importRecoveryWrappingKey(recoveryKey));
     const id = crypto.randomUUID();
     const ts = ctx.now.toISOString();
-    await commit(ctx, 'encryption.key_version_added', { purpose, version: record.version, wrapper: wk.id }, [versionInsert(id, ctx.userId, record, seq, ts), copyInsert(id, wk.id, record.serverCopies[wk.id]!, ts)]);
+    await commit(ctx, 'encryption.key_version_added', { purpose, version: record.version, wrapper: wk.id }, [versionInsert(id, ctx.userId, record, seq, hierarchy.recovery_generation, ts), copyInsert(id, wk.id, record.serverCopies[wk.id]!, ts)]);
     return { version: record.version };
   } finally {
     raw.fill(0);
@@ -377,7 +384,7 @@ export async function recoverWithRecoveryKey(ctx: KeyStoreContext, recoveryKey: 
   const wk = requireWrapKey(ctx);
   const { hierarchy, versions, copies } = await readRecords(ctx.db, ctx.userId);
   if (!hierarchy) throw new CryptoError('not_initialised');
-  checkStructure(versions);
+  checkStructure(versions, hierarchy.recovery_generation);
   await verifyRecoveryKey(recoveryKey, hierarchy.recovery_kcv);
   const rk = await importRecoveryWrappingKey(recoveryKey);
   const raws = new Map<string, Uint8Array>();
@@ -403,4 +410,98 @@ export async function recoverWithRecoveryKey(ctx: KeyStoreContext, recoveryKey: 
   }
   await loadKeyHierarchy(ctx); // the hierarchy must now load with the replacement key alone
   return { versions: versions.length };
+}
+
+// ---- F10.3: recovery-key verification and replacement -------------------------------------------------------------
+
+/**
+ * Unwraps every version from its recovery copy and verifies its key-check value and the canary, after checking the
+ * recovery key against its own key-check value. Writes nothing. Returns the unwrapped raw keys (caller wipes them).
+ */
+async function unwrapAllWithRecoveryKey(ctx: Pick<KeyStoreContext, 'db' | 'userId'>, recoveryKey: Uint8Array): Promise<{ hierarchy: HierarchyRow; versions: VersionRow[]; raws: Map<string, Uint8Array> }> {
+  const { hierarchy, versions, copies } = await readRecords(ctx.db, ctx.userId);
+  if (!hierarchy) throw new CryptoError('not_initialised');
+  checkStructure(versions, hierarchy.recovery_generation);
+  await verifyRecoveryKey(recoveryKey, hierarchy.recovery_kcv);
+  const rk = await importRecoveryWrappingKey(recoveryKey);
+  const raws = new Map<string, Uint8Array>();
+  try {
+    for (const v of versions) raws.set(v.id, await unwrapWithRecoveryKey(recordOf(ctx.userId, v, copies), rk));
+    await verifyCanary(hierarchy, await ringsFrom(ctx.userId, versions, raws));
+    return { hierarchy, versions, raws };
+  } catch (error) {
+    wipe(raws.values());
+    throw error;
+  }
+}
+
+/**
+ * The owner's recovery-key check (the yearly drill): verifies the recovery key and, through it, EVERY key version and
+ * the canary. Changes no key and no data. One metadata-only audit entry records the outcome (counts and a failure
+ * code; never key material). Throws the failure after recording it.
+ */
+export async function verifyWithRecoveryKey(ctx: KeyStoreContext, recoveryKey: Uint8Array): Promise<{ versions: number; generation: number }> {
+  try {
+    const { hierarchy, versions, raws } = await unwrapAllWithRecoveryKey(ctx, recoveryKey);
+    wipe(raws.values());
+    await commit(ctx, 'encryption.recovery_key_verified', { versionsVerified: versions.length, recoveryGeneration: hierarchy.recovery_generation }, []);
+    return { versions: versions.length, generation: hierarchy.recovery_generation };
+  } catch (error) {
+    const reason = error instanceof CryptoError ? error.code : 'error';
+    await commit(ctx, 'encryption.recovery_key_verification_failed', { reason }, []).catch(() => undefined);
+    throw error;
+  }
+}
+
+/**
+ * Replaces the offline recovery key, given the CURRENT one (a lost recovery key is never replaced here). In order:
+ * the hierarchy must load with the server wrapping key; the current recovery key must verify every version and the
+ * canary; every version is wrapped under the new key and those copies are verified; then ONE atomic batch moves the
+ * hierarchy and every version to the next recovery generation, with the audit entry. The data and index keys are
+ * unchanged. Any failure, including a concurrent replacement, writes nothing and leaves the current recovery key valid.
+ */
+export async function replaceRecoveryKey(ctx: KeyStoreContext, currentRecoveryKey: Uint8Array, newRecoveryKey: Uint8Array): Promise<{ versions: number; generation: number }> {
+  await loadKeyHierarchy(ctx);
+  const { hierarchy, versions, raws } = await unwrapAllWithRecoveryKey(ctx, currentRecoveryKey);
+  try {
+    const newRk = await importRecoveryWrappingKey(newRecoveryKey);
+    const newKcv = await keyCheckValue(newRecoveryKey, 'rk', 'rk');
+    if (newKcv === hierarchy.recovery_kcv) throw new CryptoError('key_conflict'); // the "new" key is the current one
+    const generation = hierarchy.recovery_generation + 1;
+    const newCopies = new Map<string, string>();
+    for (const v of versions) {
+      const meta = { purpose: v.purpose, ownerId: ctx.userId, version: v.version };
+      const copy = await wrapKey(raws.get(v.id)!, meta, newRk);
+      // Verified before anything is written: the new copy must unwrap to the same key (same key-check value).
+      (await unwrapWithRecoveryKey({ ...meta, serverCopies: {}, recoveryCopy: copy, kcv: v.kcv }, newRk)).fill(0);
+      newCopies.set(v.id, copy);
+    }
+    const statements: SqlStatement[] = [
+      {
+        sql: 'UPDATE content_key_hierarchy SET recovery_kcv = ?, recovery_generation = ? WHERE user_id = ? AND recovery_generation = ? AND recovery_kcv = ?',
+        params: [newKcv, generation, ctx.userId, hierarchy.recovery_generation, hierarchy.recovery_kcv],
+      },
+      ...versions.map((v) => ({
+        sql: 'UPDATE content_key_versions SET recovery_copy = ?, recovery_generation = ? WHERE id = ? AND user_id = ? AND recovery_generation = ?',
+        params: [newCopies.get(v.id)!, generation, v.id, ctx.userId, hierarchy.recovery_generation],
+      })),
+    ];
+    const auditId = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
+      // Recorded only if THIS replacement took effect (the new key-check value is unique to this attempt).
+      const audit = await link.insert(
+        { userId: ctx.userId, event: 'encryption.recovery_key_replaced', entityType: 'encryption_keys', entityId: ctx.userId, metadata: { recoveryGeneration: generation, versionsRewrapped: versions.length } },
+        ctx.now,
+        { condition: { sql: 'EXISTS (SELECT 1 FROM content_key_hierarchy WHERE user_id = ? AND recovery_kcv = ? AND recovery_generation = ?)', params: [ctx.userId, newKcv, generation] } },
+      );
+      return { statements: [...statements, audit.statement], result: audit.id };
+    }).catch(refused);
+    if (!(await ctx.db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId]))) throw new CryptoError('key_conflict');
+  } finally {
+    wipe(raws.values());
+  }
+  // The new recovery key must now verify everything on its own; the server path must still load.
+  const after = await unwrapAllWithRecoveryKey(ctx, newRecoveryKey);
+  wipe(after.raws.values());
+  await loadKeyHierarchy(ctx);
+  return { versions: after.versions.length, generation: after.hierarchy.recovery_generation };
 }

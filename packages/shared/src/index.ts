@@ -589,6 +589,21 @@ export const securityStatusSchema = z.object({
   actions: z.object({ awaitingApproval: z.number().int().nonnegative(), approved: z.number().int().nonnegative(), executing: z.number().int().nonnegative() }),
   switches: z.array(switchStateSchema),
   warnings: z.array(securityWarningSchema),
+  /**
+   * F10.3: encryption key status. Counts, codes and dates only: never key material. The recovery-key ceremonies run on
+   * the host (`npm run security:recovery-key`), never in the web app.
+   */
+  encryption: z
+    .object({
+      initialised: z.boolean(),
+      healthy: z.boolean(),
+      problem: z.string().nullable(),
+      keyVersions: z.number().int().nonnegative(),
+      wrappingKeyConfigured: z.boolean(),
+      recoveryGeneration: z.number().int().positive().nullable(),
+      lastRecoveryCheckAt: z.string().nullable(),
+    })
+    .optional(),
 });
 export type SecurityStatus = z.infer<typeof securityStatusSchema>;
 

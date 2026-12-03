@@ -27,9 +27,34 @@
 
 Tests: `apps/api/test/f10-key-store.test.ts`.
 
+**F10.3 (implemented):** the recovery-key ceremonies, **host-side only** (owner's decision, consistent with section 10). They are run with `npm run security:recovery-key -w @assistant/api -- <setup | verify | replace | status>`:
+
+- in an interactive terminal on the server (redirected input or output is refused);
+- with the owner's **account password**;
+- with hidden input for the password and the key.
+
+| Command | What it does |
+|---|---|
+| **setup** | Shows a fresh key **once**, then requires the acknowledgement phrase. Clears the screen, then requires the key to be **typed back from the paper**. Only then is the hierarchy initialised. Any failure or interruption stores nothing, and the shown key becomes useless. There is no way to show a key again. |
+| **verify** | Checks the yearly drill: the recovery key against its key-check value, **every** version and the canary. Changes nothing, and writes one metadata-only audit entry (`encryption.recovery_key_verified`, or `…_verification_failed` with a reason code). |
+| **replace** | Needs the **current** recovery key, fully verified first. Then it shows a new key once, with the same acknowledgement, clear and type-back steps, and replaces it in **one atomic batch**. |
+
+**How replacement works.** Migration `0019_recovery_key_generation.sql` adds a recovery-key **generation** (the database allows it to advance only by one, together with a new key-check value and every version's recovery copy). Data and index keys and server copies are unchanged. A failure, an interruption or a concurrent replacement leaves the current key valid. A hierarchy mixing two generations does not load.
+
+The security status (web) shows only:
+
+- whether keys are set up and healthy;
+- the number of key versions;
+- the recovery generation and the date of the last check;
+- a yearly "check your recovery key" reminder.
+
+**No web route handles a recovery key.**
+
+**Not implemented: replacing a LOST recovery key** (re-wrapping under a new recovery key with the server wrapping key alone, section 10, scenario 2). The F10.3 brief requires the current recovery key, so a lost key is never replaced silently. The lost-key procedure needs its own decision and stage. Until then, a lost recovery key means: keep the server wrapping key safe, and plan the procedure.
+
 **Still not done:**
 
-- no host-side ceremony command (generating and showing the recovery key to the owner), and nothing calls the key store;
+- nothing in the application uses the keys;
 - **no column is encrypted** and no data is migrated;
 - the application behaves exactly as before.
 

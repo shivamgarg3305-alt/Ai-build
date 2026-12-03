@@ -69,6 +69,19 @@ Run `npm run security:keys -w @assistant/api` **[host]** before and after to con
 - Integrations (F8) are local mock providers only and off by default. To cut a connection completely, **[app]** Settings → Connections → Disconnect: this revokes every permission for it and withdraws its credential, and works even while the switch is off.
 - Recording does not exist; its switch is permanently off (RECORDING.md).
 
+## 5a. Encryption recovery key (F10.3, host-side only)
+
+All of these run **on the server**, in an interactive terminal: `npm run security:recovery-key -w @assistant/api -- <command>`. They ask for your EVIE account password. Keys are typed hidden. The recovery key is never shown in, or typed into, the web app.
+
+| Command | When | What happens |
+|---|---|---|
+| `status` **[host]** | Any time | Shows whether the keys are set up and healthy. No password needed; shows no key material. |
+| `setup` **[host]** | Once, before EVIE holds real data (encryption is not in use yet) | Needs `CONTENT_WRAP_KEYS` configured first. The key is shown **once**: write it on paper, twice, and keep the copies apart. Type the acknowledgement phrase, then type the key back from the paper. If anything fails or is interrupted, nothing is stored: destroy that paper and run `setup` again (it shows a new key). |
+| `verify` **[host]** | Once a year (Settings → Security reminds you), and after moving the paper copies | Type the key. It checks every key version and changes nothing. |
+| `replace` **[host]** | If a paper copy may have been seen by someone, or as routine | Needs the **current** key. The new key is shown once and must be typed back. Then destroy the old paper. Backups made earlier still open with the old key. |
+
+**If the recovery key is lost:** EVIE cannot replace a lost recovery key yet (ENCRYPTION.md, F10.3 status). Keep the server wrapping key and its offline backup safe. If **both** are lost, the encrypted archive cannot be recovered.
+
 ## 6a. An action needs reconciliation (F9)
 
 Tasks shows "Needs your check" when EVIE cannot tell whether an action happened (it was interrupted, or the executor failed in an unknown way). EVIE never runs it again by itself.

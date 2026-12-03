@@ -6,6 +6,32 @@ import { verifyAuditChain } from '../auth/audit';
 import type { Database } from '../db/types';
 import type { AppConfig, SessionKey } from '../env';
 import { SWITCH_LABELS, listSwitches } from './switches';
+import { keyHierarchyStatus } from '../crypto/key-store';
+import { loadServerWrappingKeys } from '../crypto/key-wrapping';
+
+/** F10.3: the encryption key hierarchy's state, without any key material. */
+async function encryptionStatus(db: Database, config: AppConfig, ownerId: string): Promise<NonNullable<SecurityStatus['encryption']>> {
+  let wrapKeys: Awaited<ReturnType<typeof loadServerWrappingKeys>> = [];
+  try {
+    wrapKeys = await loadServerWrappingKeys(config.contentWrapKeys);
+  } catch {
+    wrapKeys = [];
+  }
+  const status = await keyHierarchyStatus({ db, userId: ownerId, wrapKeys });
+  const generation = await db.first<{ g: number }>('SELECT recovery_generation AS g FROM content_key_hierarchy WHERE user_id = ?', [ownerId]).catch(() => null);
+  const checked = await db
+    .first<{ at: string | null }>("SELECT MAX(created_at) AS at FROM audit_logs WHERE user_id = ? AND event IN ('encryption.recovery_key_verified', 'encryption.initialised', 'encryption.recovery_key_replaced')", [ownerId])
+    .catch(() => null);
+  return {
+    initialised: status.initialised,
+    healthy: status.healthy,
+    problem: status.initialised ? status.problem : null,
+    keyVersions: status.versions.length,
+    wrappingKeyConfigured: config.contentWrapKeys.length > 0,
+    recoveryGeneration: generation?.g ?? null,
+    lastRecoveryCheckAt: status.initialised ? (checked?.at ?? null) : null,
+  };
+}
 
 type KeyStatus = SecurityStatus['keys'][number];
 type Warning = SecurityStatus['warnings'][number];
@@ -102,6 +128,18 @@ export async function securityStatus(db: Database, config: AppConfig, ownerId: s
     else if (!s.active && s.name !== 'integrations') warn('info', 'switch_off', `${s.label} is switched off.`);
   }
 
+  let encryption: NonNullable<SecurityStatus['encryption']> | undefined;
+  try {
+    encryption = await encryptionStatus(db, config, ownerId);
+  } catch {
+    encryption = undefined; // tables not migrated: nothing to report
+  }
+  if (encryption?.initialised && !encryption.healthy) {
+    warn('critical', 'encryption_keys_unhealthy', `The encryption keys do not load (${encryption.problem}). Follow the encryption recovery runbook; do not re-create keys.`);
+  } else if (encryption?.initialised && (!encryption.lastRecoveryCheckAt || now.getTime() - Date.parse(encryption.lastRecoveryCheckAt) > 365 * 24 * 60 * 60 * 1000)) {
+    warn('info', 'recovery_key_check_due', 'Check your offline recovery key on the server: npm run security:recovery-key -- verify.');
+  }
+
   return {
     generatedAt: now.toISOString(),
     audit,
@@ -112,5 +150,6 @@ export async function securityStatus(db: Database, config: AppConfig, ownerId: s
     actions,
     switches,
     warnings,
+    ...(encryption ? { encryption } : {}),
   };
 }
