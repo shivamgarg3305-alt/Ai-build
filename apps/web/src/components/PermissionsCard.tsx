@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { CAPABILITIES, PERMISSION_RESOURCES, type ActionInfo, type Permission } from '@assistant/shared';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 import { ApiError, approveAction, executeAction, fetchActions, fetchPermissions, rejectAction, setPermissionState } from '../lib/api';
+import { ApprovalView } from './ActionExplanation';
 import { LoadingPanel, StatePanel } from './StatePanel';
 
 const CAPABILITY_LABEL: Record<(typeof CAPABILITIES)[number], string> = {
@@ -133,8 +134,9 @@ export function PendingActionsCard() {
         {actions.map((a) => (
           <li key={a.id} className="session-item">
             <div>
-              <strong>{a.summary}</strong>
-              {a.origin === 'assistant' ? <span className="session-tag">Suggested by EVIE</span> : null}
+              {/* F9: the full explanation (what, why, where, changes, reversibility, permissions, risks) when present. */}
+              {a.explanation ? <ApprovalView action={a} /> : <strong>{a.summary}</strong>}
+              {!a.explanation && a.origin === 'assistant' ? <span className="session-tag">Suggested by EVIE</span> : null}
               <p className="session-meta">
                 Needs: {a.requires.join(', ')}. {a.status === 'approved' && a.approval ? `Approved until ${new Date(a.approval.expiresAt).toLocaleTimeString()}.` : 'Waiting for your approval.'}
               </p>

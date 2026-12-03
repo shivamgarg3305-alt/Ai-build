@@ -26,16 +26,17 @@ test('F8: the owner turns integrations on, connects the mock calendar, grants re
   await page.goto('/settings');
 
   await expect(page.getByText(/Integrations are switched off/)).toBeVisible();
-  await expect(page.getByRole('button', { name: 'Connect' }).first()).toBeDisabled();
+  // The connection's own entry (notifications about it mention its name too).
+  const calendar = page.getByRole('listitem').filter({ hasText: 'A local stand-in for a calendar service' });
+  // A disabled button's accessible name also carries the "Unavailable" marker drawn by the stylesheet.
+  await expect(calendar.getByRole('button', { name: /^Connect/ })).toBeDisabled();
 
   await page.getByRole('button', { name: 'Switch on: Integrations (local mock providers only)' }).click();
   await confirmPasswordIfAsked(page);
   await expect(page.getByText('Integrations (local mock providers only) is now on.')).toBeVisible();
   await page.reload();
 
-  // The connection's own entry (notifications about it mention its name too).
-  const calendar = page.getByRole('listitem').filter({ hasText: 'A local stand-in for a calendar service' });
-  await calendar.getByRole('button', { name: 'Connect' }).click();
+  await calendar.getByRole('button', { name: 'Connect', exact: true }).click();
   await confirmPasswordIfAsked(page);
   await expect(page.getByText('Mock calendar (synthetic) connected. It has no permissions yet.')).toBeVisible();
   await expect(calendar.getByRole('button', { name: /^Execute/ })).toHaveCount(0);

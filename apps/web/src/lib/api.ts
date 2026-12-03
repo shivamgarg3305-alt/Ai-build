@@ -49,6 +49,11 @@ import {
   type IntegrationsResponse,
   type NotificationInfo,
   type NotificationPreferences,
+  operatorPlanResponseSchema,
+  operatorPrepareResponseSchema,
+  sandboxResponseSchema,
+  type OperatorPlan,
+  type SandboxItem,
   type ActionInfo,
   type Permission,
   respondResponseSchema,
@@ -465,3 +470,16 @@ export const snoozeNotification = (id: string, minutes: number): Promise<void> =
 export const dismissNotification = (id: string): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
 export const fetchNotificationPreferences = (signal?: AbortSignal) => apiRequest('/notifications/preferences', { schema: notificationPreferencesResponseSchema, signal });
 export const saveNotificationPreferences = (preferences: NotificationPreferences): Promise<void> => apiRequest<void>('/notifications/preferences', { method: 'PUT', body: preferences });
+
+// ---- digital operator (F9: local synthetic executors only) -------------------------------------------------------
+export const planTask = async (request: string): Promise<OperatorPlan> =>
+  (await apiRequest('/operator/plan', { method: 'POST', body: { request }, schema: operatorPlanResponseSchema })).plan;
+export const prepareTask = (request: string, clientRequestId: string) =>
+  apiRequest('/operator/prepare', { method: 'POST', body: { request, clientRequestId }, schema: operatorPrepareResponseSchema });
+export const fetchActionHistory = async (signal?: AbortSignal): Promise<ActionInfo[]> =>
+  (await apiRequest('/actions?limit=100', { schema: actionsResponseSchema, signal })).actions;
+export const cancelAction = async (id: string): Promise<ActionInfo> =>
+  (await apiRequest(`/actions/${encodeURIComponent(id)}/cancel`, { method: 'POST', schema: actionResponseSchema })).action;
+export const reconcileAction = async (id: string, outcome: 'completed' | 'not_completed'): Promise<ActionInfo> =>
+  (await apiRequest(`/actions/${encodeURIComponent(id)}/reconcile`, { method: 'POST', body: { outcome }, schema: actionResponseSchema })).action;
+export const fetchSandbox = async (signal?: AbortSignal): Promise<SandboxItem[]> => (await apiRequest('/operator/sandbox', { schema: sandboxResponseSchema, signal })).items;
