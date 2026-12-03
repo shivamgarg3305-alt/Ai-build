@@ -114,3 +114,22 @@ Recommendation: **(b)** while the vault is small, moving to (a) if size requires
 | 3. Key recovery | offline printed key / key wrapped by recovery codes / both | none: losing the key means losing everything. Wrapped by recovery codes: anyone with your email and a code can unwrap it. |
 | 4. Search under encryption | (a) / (b) / (c) above | leakage versus speed versus memory exposure |
 | 5. Deletion journal location | separate small store / with the offline key backup | needed so deletions survive a restore |
+
+## F6 additions: the life timeline and knowledge graph
+
+Still **not implemented**: the decisions above remain open, so EVIE stays on synthetic data.
+
+F6 adds these columns to the encryption boundary:
+
+| Encrypt (personal content) | Keep in the clear (structure) |
+|---|---|
+| `life_entities.title`, `search_text` (replaced by the keyed index of decision 4) | ids, owner id, type, status, version numbers, `excluded` |
+| `life_entity_versions.title`, `details`, `note`, `source_ref` | evidence kind and confidence, source type, basis ids, effective time and precision, record time, change kind, erased flag |
+| `life_links.note`, `source_ref` | ends (kind and id), relation, status, evidence kind and confidence, `supersedes` |
+
+Two further points:
+
+- **Effective times are in the clear,** because timeline ordering and range filters need them. Whether dates are too personal to leave in the clear is part of decision 1.
+- **The relation graph itself is in the clear:** which records are linked, and how. It reveals structure, not content. Hiding it too would need decrypt-then-traverse (decision 4, option b).
+
+The life export (`evie-life-export`) is **plaintext JSON**, like the memory export, and would use the same passphrase-encrypted wrapper. The deletion journal (decision 5) must also cover deleted life records and relationships.

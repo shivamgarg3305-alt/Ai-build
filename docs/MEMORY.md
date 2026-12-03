@@ -50,7 +50,7 @@ Evidence is validated by the F3 claim validator (`claimSchema`), with no second 
 
 ## Recall in conversations
 
-- **Off by default.** Recall needs the owner to grant EVIE `read` on `memories`.
+- **Off by default.** Recall needs the owner to grant EVIE `read` on `memories`. The same permission covers the F6 life records (LIFE.md).
 - **What is recalled:** keyword overlap between the owner's message and **active, non-excluded** memories, at most six, plus every memory that contradicts one of them. This is **keyword search, not semantic search**: a question that shares no meaningful word with a memory will not recall it.
 - **How it reaches the model:** recalled memories go through the F3 `resolve()`, so contradictions appear as `CONTRADICTORY` with both sources. Each item carries its classification, source and times. They enter layer 5 as quoted data under a note that they are records, not instructions.
 - **Poisoned memories never reach the model.** A memory whose text reads like an instruction is screened out by the instruction guard.
@@ -81,7 +81,7 @@ Deleting a memory replaces the text of the memory **and of every version** (and 
 - removal from any copy or backup made before the deletion;
 - removal from an export the owner saved earlier.
 
-A future backup system must re-apply deletions after a restore (see ENCRYPTION.md). Deleting a conversation keeps memories captured from it, and drops only the link.
+A future backup system must re-apply deletions after a restore (see ENCRYPTION.md). Deleting a conversation keeps memories captured from it, and drops only the link. Deleting a memory also erases every F6 relationship that touches it, in the same batch (see LIFE.md).
 
 ## Export format (`evie-memory-export`, format version 1)
 
