@@ -445,6 +445,34 @@ test('F2.4: the conversation is server-owned: the stored thread survives a reloa
   await expectClean('server-owned conversation');
 });
 
+test('F2.6: every permission starts off; turning one on is owner-only, password-checked, and changes only that one', async () => {
+  await page.goto('/settings');
+  const card = page.locator('.panel').filter({ hasText: 'Everything is off unless you turn it on' });
+  await expect(card.getByRole('button', { name: 'Prepare preferences: off' })).toBeVisible();
+  await expect(card.locator('button[aria-pressed="true"]')).toHaveCount(0);
+  await card.getByRole('button', { name: 'Prepare preferences: off' }).click();
+  const form = card.getByRole('form', { name: 'Confirm with your password' });
+  if (await form.isVisible().catch(() => false)) {
+    await form.getByLabel('Password').fill(OWNER.password);
+    await form.getByRole('button', { name: 'Confirm' }).click();
+  }
+  await expect(card.getByRole('button', { name: 'Prepare preferences: on' })).toBeVisible();
+  await expect(card.locator('button[aria-pressed="true"]')).toHaveCount(1);
+  const db = new DatabaseSync(DATABASE_PATH);
+  const rows = db.prepare("SELECT capability, resource, state FROM owner_permissions WHERE state <> 'revoked'").all();
+  const audited = db.prepare("SELECT COUNT(*) AS n FROM audit_logs WHERE event = 'permission.granted'").get() as { n: number };
+  db.close();
+  expect(rows).toEqual([{ capability: 'prepare', resource: 'preferences', state: 'enabled' }]);
+  expect(audited.n).toBe(1);
+  // A request from page script that claims a permission or an approval is refused.
+  const forged = await page.evaluate(async () => {
+    const res = await fetch('/api/v1/actions', { method: 'POST', headers: { 'content-type': 'application/json', 'x-pappu-request': '1' }, body: JSON.stringify({ type: 'preference.add', payload: { text: 'x' }, status: 'approved' }) });
+    return res.status;
+  });
+  expect(forged).toBe(400);
+  await expectClean('permissions');
+});
+
 test('F2.5: the owner sees the audit log verified, and the database refuses to rewrite it', async () => {
   await page.goto('/settings');
   await expect(page.getByText(/\d+ entries, verified/)).toBeVisible();

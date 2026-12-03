@@ -252,6 +252,7 @@ export async function withAuditChain<T>(
       head = await checkedHead(db, keys);
     }
     const { statements, result } = await build(new AuditLink(head, key));
+    if (statements.length === 0) return result; // nothing to write (for example an unchanged setting)
     try {
       await db.batch(statements);
       return result;

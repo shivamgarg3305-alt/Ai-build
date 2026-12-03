@@ -58,6 +58,12 @@ const envSchema = z.object({
     .min(1)
     .max(24 * 30, 'must be at most 720 (the approved 30-day absolute session lifetime)')
     .default(24 * 30),
+  // F2.6 action policy. An owner approval is valid for this long (and only from the session lineage that gave it);
+  // bounded so it can be shortened, never made open-ended. Approving always needs a password proof within the
+  // re-authentication window, whatever these values are.
+  ACTION_APPROVAL_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(600),
+  // How long a proposed action may wait before it expires unexecuted.
+  ACTION_TTL_HOURS: z.coerce.number().int().min(1).max(24 * 30).default(24 * 7),
 
   // ---- AI provider (Phase 3). Everything is off until the owner turns it on. ----
   AI_ENABLED: flag,
@@ -241,6 +247,8 @@ export interface AppConfig {
   bootstrapToken: string | undefined;
   password: PasswordPolicy;
   authThrottle: AuthThrottleConfig;
+  /** F2.6: approval and action lifetimes. */
+  actions: { approvalTtlMs: number; actionTtlMs: number };
   ai: AiConfig;
   version: string;
 }
@@ -308,6 +316,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     bootstrapToken: e.BOOTSTRAP_TOKEN,
     password,
     authThrottle: structuredClone(AUTH_THROTTLE_DEFAULTS),
+    actions: { approvalTtlMs: e.ACTION_APPROVAL_TTL_SECONDS * 1000, actionTtlMs: e.ACTION_TTL_HOURS * 3_600_000 },
     ai: {
       provider: e.AI_PROVIDER,
       activation,

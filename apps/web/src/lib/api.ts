@@ -8,6 +8,11 @@ import {
   healthResponseSchema,
   meResponseSchema,
   conversationResponseSchema,
+  actionResponseSchema,
+  actionsResponseSchema,
+  permissionsResponseSchema,
+  type ActionInfo,
+  type Permission,
   respondResponseSchema,
   devicesResponseSchema,
   recoveryCodesResponseSchema,
@@ -257,3 +262,23 @@ export const sendMessage = (message: string, conversationId: string | null, sign
 /** The owner's most recent stored conversation (empty when there is none). */
 export const fetchCurrentConversation = (signal?: AbortSignal): Promise<ConversationResponse> =>
   apiRequest('/assistant/conversations/current', { schema: conversationResponseSchema, signal });
+
+// ---- permissions and actions (F2.6) -----------------------------------------------------------------------------
+export const fetchPermissions = async (signal?: AbortSignal): Promise<Permission[]> =>
+  (await apiRequest('/permissions', { schema: permissionsResponseSchema, signal })).permissions;
+
+/** Sensitive: may fail with reauth_required (403). */
+export const setPermissionState = (capability: string, resource: string, state: 'enabled' | 'disabled'): Promise<void> =>
+  apiRequest<void>('/permissions', { method: 'PUT', body: { capability, resource, state } });
+
+export const fetchActions = async (signal?: AbortSignal): Promise<ActionInfo[]> => (await apiRequest('/actions', { schema: actionsResponseSchema, signal })).actions;
+
+/** Sensitive: may fail with reauth_required (403). Approves exactly the payload the owner was shown (its hash). */
+export const approveAction = async (id: string, payloadHash: string): Promise<ActionInfo> =>
+  (await apiRequest(`/actions/${encodeURIComponent(id)}/approve`, { method: 'POST', body: { payloadHash }, schema: actionResponseSchema })).action;
+
+export const rejectAction = async (id: string): Promise<ActionInfo> =>
+  (await apiRequest(`/actions/${encodeURIComponent(id)}/reject`, { method: 'POST', schema: actionResponseSchema })).action;
+
+export const executeAction = async (id: string, approvalId: string): Promise<ActionInfo> =>
+  (await apiRequest(`/actions/${encodeURIComponent(id)}/execute`, { method: 'POST', body: { approvalId }, schema: actionResponseSchema })).action;

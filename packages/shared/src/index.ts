@@ -367,3 +367,61 @@ export const aiStatusSchema = z.object({
   dataNotice: z.string().nullable(),
 });
 export type AiStatus = z.infer<typeof aiStatusSchema>;
+
+// ---- Permissions and actions (F2.6) -----------------------------------------------------------------------------
+/**
+ * What the owner allows EVIE to do, per resource. Capabilities are independent: none implies another. Absent means
+ * denied. Every request schema below is strict: a status, owner, approval or permission claim sent by a client is
+ * rejected, never trusted.
+ */
+export const CAPABILITIES = ['read', 'analyse', 'prepare', 'execute', 'delete'] as const;
+export type Capability = (typeof CAPABILITIES)[number];
+/** Explicit resources only: there is no wildcard. Resources without an executor today can be granted but do nothing. */
+export const PERMISSION_RESOURCES = ['conversations', 'preferences', 'memories', 'tasks', 'files', 'email', 'calendar', 'web'] as const;
+export type PermissionResource = (typeof PERMISSION_RESOURCES)[number];
+
+export const permissionSchema = z.object({
+  id: z.string(),
+  capability: z.enum(CAPABILITIES),
+  resource: z.enum(PERMISSION_RESOURCES),
+  state: z.enum(['enabled', 'disabled']),
+  version: z.number().int().positive(),
+  updatedAt: z.string(),
+});
+export type Permission = z.infer<typeof permissionSchema>;
+export const permissionsResponseSchema = z.object({ permissions: z.array(permissionSchema) });
+export type PermissionsResponse = z.infer<typeof permissionsResponseSchema>;
+export const setPermissionRequestSchema = z.strictObject({
+  capability: z.enum(CAPABILITIES),
+  resource: z.enum(PERMISSION_RESOURCES),
+  state: z.enum(['enabled', 'disabled']),
+});
+
+export const ACTION_STATUSES = ['proposed', 'prepared', 'awaiting_approval', 'approved', 'rejected', 'executing', 'completed', 'failed', 'cancelled', 'expired'] as const;
+export type ActionStatus = (typeof ACTION_STATUSES)[number];
+export const ACTION_TYPES = ['preference.add', 'preference.remove'] as const;
+
+export const actionSchema = z.object({
+  id: z.string(),
+  type: z.string(),
+  resource: z.string(),
+  origin: z.enum(['owner', 'assistant']),
+  status: z.enum(ACTION_STATUSES),
+  summary: z.string(),
+  payloadHash: z.string(),
+  /** Capabilities execution will need, each re-checked immediately before acting. */
+  requires: z.array(z.enum(CAPABILITIES)),
+  approval: z.object({ id: z.string(), expiresAt: z.string() }).nullable(),
+  errorCode: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  expiresAt: z.string(),
+});
+export type ActionInfo = z.infer<typeof actionSchema>;
+export const actionResponseSchema = z.object({ action: actionSchema });
+export const actionsResponseSchema = z.object({ actions: z.array(actionSchema) });
+export const proposeActionRequestSchema = z.strictObject({ type: z.enum(ACTION_TYPES), payload: z.record(z.string(), z.unknown()) });
+export const updateActionPayloadRequestSchema = z.strictObject({ payload: z.record(z.string(), z.unknown()) });
+/** The owner approves the exact payload they were shown, identified by its hash. */
+export const approveActionRequestSchema = z.strictObject({ payloadHash: z.string().regex(/^[0-9a-f]{64}$/) });
+export const executeActionRequestSchema = z.strictObject({ approvalId: z.string().uuid() });
