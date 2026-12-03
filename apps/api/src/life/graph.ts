@@ -400,12 +400,18 @@ export interface VersionInput {
   /** undefined: unknown for a life change; for a correction, keep the corrected state's time. null: unknown. */
   effectiveTime?: LifeTime | null | undefined;
   evidence: LifeEvidence;
+  /** F7: the version the owner was looking at. A record that has moved on since is refused (409 stale_version). */
+  expectedVersion?: number | undefined;
 }
 
 /** A new version: a correction of the record, or a change that happened in life. Earlier versions are kept. */
 export async function addVersion(ctx: LifeContext, id: string, input: VersionInput): Promise<LifeEntityDetail> {
   const row = await loadEntity(ctx.db, ctx.userId, id);
   if (!LIVE.includes(row.status)) throw new AppError(409, 'life_final', 'This record was deleted and can no longer change.');
+  // F7: never overwrite a newer change made on another device. The UPDATE is also conditional on row.version.
+  if (input.expectedVersion !== undefined && input.expectedVersion !== row.version) {
+    throw new AppError(409, 'stale_version', 'This record was changed on another device since you opened it. Your change was not saved. Review the current version and try again.');
+  }
   const versions = await versionsOf(ctx.db, ctx.userId, id);
   const current = versions.find((v) => v.version === row.version);
   if (!current) throw conflictError();

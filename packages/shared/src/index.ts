@@ -374,7 +374,14 @@ export const messagesDeltaResponseSchema = z.object({
 });
 export type MessagesDelta = z.infer<typeof messagesDeltaResponseSchema>;
 
-export const renameConversationRequestSchema = z.strictObject({ title: z.string().trim().min(1).max(80) });
+/** F7 stale-write protection: a version number the client saw. When given and the record has moved on (another device
+ *  changed it), the write is refused with 409 `stale_version` instead of silently overwriting the newer change. */
+export const expectedVersionSchema = z.number().int().min(1).max(1_000_000);
+export const renameConversationRequestSchema = z.strictObject({
+  title: z.string().trim().min(1).max(80),
+  /** F7: the title this device showed (null: untitled). A different current title is refused with 409 stale_version. */
+  expectedTitle: z.string().max(200).nullable().optional(),
+});
 
 export const conversationResponseSchema = z.object({
   conversation: z.object({ id: z.string(), title: z.string().nullable(), createdAt: z.string(), updatedAt: z.string() }).nullable(),
@@ -581,6 +588,7 @@ export const correctMemoryRequestSchema = z.strictObject({
   content: z.string().trim().min(1).max(2000),
   reason: z.string().trim().min(1).max(500).optional(),
   eventTime: eventTimeSchema.optional(),
+  expectedVersion: expectedVersionSchema.optional(),
 });
 export const memoryStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
 export const memoryRetrievalRequestSchema = z.strictObject({ excluded: z.boolean() });
@@ -803,6 +811,7 @@ export const lifeVersionRequestSchema = z.strictObject({
   /** When this change happened. Omitted: unknown (a correction keeps the corrected state's time unless given). */
   effectiveTime: lifeTimeSchema.nullable().optional(),
   evidence: lifeEvidenceSchema.optional(),
+  expectedVersion: expectedVersionSchema.optional(),
 });
 export const lifeStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
 export const lifeRetrievalRequestSchema = z.strictObject({ excluded: z.boolean() });

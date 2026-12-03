@@ -134,6 +134,7 @@ export function lifeRoutes(services: Services) {
       note: input.note ?? null,
       effectiveTime: input.effectiveTime,
       evidence: evidenceFromRequest(input.evidence, input.change === 'corrected' ? 'corrected by the owner in EVIE' : 'stated by the owner in EVIE'),
+      expectedVersion: input.expectedVersion,
     });
     return c.json({ entity });
   });

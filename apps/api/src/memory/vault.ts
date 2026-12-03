@@ -216,9 +216,12 @@ export async function createMemory(ctx: VaultContext, input: CreateInput): Promi
 }
 
 /** A correction: a new version with the new content and its own evidence; the previous version is kept. */
-export async function correctMemory(ctx: VaultContext, id: string, input: { content: string; reason: string | null; evidence: EvidenceInput; eventTime?: CreateInput['eventTime'] }): Promise<CreateResult> {
+export async function correctMemory(ctx: VaultContext, id: string, input: { content: string; reason: string | null; evidence: EvidenceInput; eventTime?: CreateInput['eventTime']; expectedVersion?: number | undefined }): Promise<CreateResult> {
   const row = await load(ctx.db, ctx.userId, id);
   if (!LIVE.includes(row.status)) throw new AppError(409, 'memory_final', 'This memory was deleted or rejected and can no longer change.');
+  // F7: the correction was written against an older version (changed on another device). The UPDATE below is also
+  // conditional on row.version, so a change landing between this check and the write is refused too.
+  if (input.expectedVersion !== undefined && input.expectedVersion !== row.version) throw staleError();
   const content = input.content.trim();
   if (content.length === 0 || content.length > MEMORY_MAX_CHARS) throw AppError.validation([{ path: 'content', message: `1 to ${MEMORY_MAX_CHARS} characters.` }]);
   const ts = ctx.now.toISOString();
@@ -239,6 +242,8 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   if (!ok) throw conflictError();
   return { memory: await getMemory(ctx, id), conflicts };
 }
+
+const staleError = () => new AppError(409, 'stale_version', 'This memory was changed on another device since you opened it. Your correction was not saved. Review the current version and try again.');
 
 async function changeStatus(ctx: VaultContext, id: string, from: readonly MemoryStatus[], to: MemoryStatus, event: string): Promise<MemoryDetail> {
   const row = await load(ctx.db, ctx.userId, id);

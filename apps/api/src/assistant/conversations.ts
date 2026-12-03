@@ -199,9 +199,18 @@ export async function appendExchange(db: Database, userId: string, exchange: Exc
 }
 
 /** Renames the owner's conversation (its activity order is unchanged). False when it is not the owner's (or absent). */
-export async function renameConversation(db: Database, userId: string, id: string, title: string): Promise<boolean> {
-  const { changes } = await db.run('UPDATE conversations SET title = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL', [title, id, userId]);
-  return changes > 0;
+/**
+ * Renames the owner's conversation. With `expectedTitle` (F7), only if the title is still the one the device showed
+ * (null: untitled), in the same statement, so a rename made meanwhile on another device is never silently overwritten.
+ * Returns 'renamed', 'stale' (exists, title changed) or 'not_found'.
+ */
+export async function renameConversation(db: Database, userId: string, id: string, title: string, expectedTitle?: string | null): Promise<'renamed' | 'stale' | 'not_found'> {
+  const guard = expectedTitle === undefined ? '' : ' AND title IS ?';
+  const { changes } = await db.run(`UPDATE conversations SET title = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard}`, [title, id, userId, ...(expectedTitle === undefined ? [] : [expectedTitle])]);
+  if (changes > 0) return 'renamed';
+  if (expectedTitle === undefined) return 'not_found';
+  const exists = await db.first('SELECT id FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL', [id, userId]);
+  return exists ? 'stale' : 'not_found';
 }
 
 /** Deletes the owner's conversation and, by cascade, its messages. False when it is not the owner's (or absent). */

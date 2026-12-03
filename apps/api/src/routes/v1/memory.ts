@@ -124,6 +124,7 @@ export function memoryRoutes(services: Services) {
       reason: input.reason ?? null,
       eventTime: input.eventTime ?? null,
       evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'corrected by the owner in EVIE' } },
+      expectedVersion: input.expectedVersion,
     });
     return c.json(result);
   });

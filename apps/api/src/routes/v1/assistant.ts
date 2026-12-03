@@ -218,9 +218,11 @@ export function assistantRoutes(services: Services) {
 
   routes.patch('/conversations/:id', async (c) => {
     const userId = userIdOf(c);
-    const { title } = await parseJson(c, renameConversationRequestSchema);
+    const { title, expectedTitle } = await parseJson(c, renameConversationRequestSchema);
     const id = c.req.param('id');
-    if (!(await renameConversation(db, userId, id, title))) throw AppError.notFound('Conversation not found.');
+    const result = await renameConversation(db, userId, id, title, expectedTitle);
+    if (result === 'not_found') throw AppError.notFound('Conversation not found.');
+    if (result === 'stale') throw new AppError(409, 'stale_version', 'This conversation was renamed on another device. Your new name was not saved.');
     // The title itself is personal content: the audit entry records the event, not the text.
     await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.conversation_renamed', entityType: 'conversation', entityId: id }, new Date());
     return c.body(null, 204);
