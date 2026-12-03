@@ -20,3 +20,12 @@ export function getCoreLayers(): Promise<CoreLayerInfo[]> {
   ]);
   return cached;
 }
+
+/** F3: the exact canonical text of each permanent layer (what is hashed), for the version archive. */
+export function getCoreCanonicals(): { id: PermanentLayerId; version: string; canonical: string }[] {
+  return [
+    { id: 'identity', version: IDENTITY_VERSION, canonical: identityCanonical() },
+    { id: 'constitution', version: CONSTITUTION_VERSION, canonical: constitutionCanonical() },
+    { id: 'personality', version: PERSONALITY_VERSION, canonical: personalityCanonical() },
+  ];
+}

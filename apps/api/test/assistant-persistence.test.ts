@@ -99,7 +99,7 @@ describe('ledger integrity', () => {
     await db.run("INSERT INTO instruction_revisions (id, layer, version, content_hash, recorded_at) VALUES ('old', 'identity', '0.9.0', 'oldhash', '2020-01-01T00:00:00.000Z')");
     await expect(ensureInstructionRevisions(db)).resolves.toBeUndefined();
     const rows = await db.all<{ version: string }>("SELECT version FROM instruction_revisions WHERE layer = 'identity' ORDER BY recorded_at");
-    expect(rows.map((r) => r.version)).toEqual(['0.9.0', '1.0.0']);
+    expect(rows.map((r) => r.version)).toEqual(['0.9.0', '2.0.0']);
     await db.close();
   });
 

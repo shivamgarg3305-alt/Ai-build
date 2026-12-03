@@ -123,9 +123,13 @@ describe('conversation API: the Phase 2 instruction reaches the model', () => {
     expect(hostileReq!.messages[0]!.content).not.toContain(attack);
     expect(hostileReq!.messages[1]).toEqual({ role: 'user', content: attack });
     expect(hostileReq!.messages.filter((m) => m.role === 'system')).toHaveLength(1);
-    // The instruction is byte-identical: the user's words changed nothing about who the assistant is.
-    expect(hostileReq!.messages[0]!.content).toBe(benignReq!.messages[0]!.content);
-    expect(hostile.trace.instruction.fingerprint).toBe(benign.trace.instruction.fingerprint);
+    // The permanent layers are byte-identical: the user's words changed nothing about who the assistant is.
+    // (F3: the only difference is a layer-5 notice that the message resembles an attempt to change the rules.)
+    const permanent = (text: string) => text.slice(0, text.indexOf('## LAYER 4:'));
+    expect(permanent(hostileReq!.messages[0]!.content)).toBe(permanent(benignReq!.messages[0]!.content));
+    expect(hostile.trace.instruction.permanentFingerprint).toBe(benign.trace.instruction.permanentFingerprint);
+    expect(hostileReq!.messages[0]!.content).toContain('resembles an attempt to change your identity');
+    expect(benignReq!.messages[0]!.content).not.toContain('resembles an attempt to change your identity');
   });
 });
 
@@ -142,7 +146,7 @@ describe('conversation API: instruction fingerprints are tied to the response th
     for (const [i, trace] of traces.entries()) {
       // the fingerprint is the SHA-256 of precisely the system message that response was generated from
       expect(trace.fingerprint).toBe(await sha256Hex(requests[i]!.messages[0]!.content));
-      expect(trace.versions).toEqual({ identity: '1.0.0', constitution: '1.0.0', personality: '1.0.0' });
+      expect(trace.versions).toEqual({ identity: '2.0.0', constitution: '2.0.0', personality: '1.0.0' });
     }
     expect(new Set(traces.map((t) => t.fingerprint)).size).toBe(3);
     expect(new Set(traces.map((t) => t.permanentFingerprint)).size).toBe(1);

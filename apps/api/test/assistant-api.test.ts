@@ -41,11 +41,11 @@ describe('GET /assistant/identity', () => {
     expect(res.status).toBe(200);
     const body = assistantIdentityResponseSchema.parse(await res.json());
     expect(body.identity.declaration).toBe(IDENTITY_DECLARATION);
-    expect(body.constitution.principles).toHaveLength(14);
+    expect(body.constitution.principles).toHaveLength(18); // 14 + 4 (constitution 2.0.0, F3)
     expect(body.personality.addressTerm).toBe('Sir');
     expect(body.layerOrder).toHaveLength(6);
     expect(body.revisions.map((r) => r.layer).sort()).toEqual(['constitution', 'identity', 'personality']);
-    expect(body.revisions.every((r) => r.version === '1.0.0')).toBe(true);
+    expect(body.revisions.map((r) => `${r.layer} ${r.version}`).sort()).toEqual(['constitution 2.0.0', 'identity 2.0.0', 'personality 1.0.0']);
   });
 
   it('offers no way to modify the identity or constitution', async () => {
@@ -186,6 +186,6 @@ describe('health reports instruction integrity', () => {
     const { app } = createTestApp();
     const token = await registerOwner(app);
     const body = (await (await app.request('/api/v1/health/details', { headers: sessionCookieHeader(token) })).json()) as { checks: { instructions: unknown } };
-    expect(body.checks.instructions).toEqual({ status: 'ok', identityVersion: '1.0.0', constitutionVersion: '1.0.0', personalityVersion: '1.0.0' });
+    expect(body.checks.instructions).toEqual({ status: 'ok', identityVersion: '2.0.0', constitutionVersion: '2.0.0', personalityVersion: '1.0.0' });
   });
 });

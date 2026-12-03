@@ -58,7 +58,7 @@ From the approved F2 design ("granting a permission; approving an action" are se
 | Approve an action | owner session + **re-authentication within the window** |
 | Execute an approved action | owner session of the approving lineage (the approval itself was re-authenticated) |
 | Propose, change, submit, reject, cancel, list | owner session |
-| Direct owner edits through existing screens (for example removing one preference) | unchanged from earlier stages |
+| Deleting a conversation or a preference (F3, the F2.8 finding) | owner session + **re-authentication within the window** |
 
 Configurable, within bounds (never open-ended):
 

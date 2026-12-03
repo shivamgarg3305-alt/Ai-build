@@ -6,7 +6,7 @@ import {
   PREFERENCE_MAX_COUNT,
   type PersonalitySettings,
 } from '@assistant/shared';
-import { BEHAVIOR_RULES, CONSTITUTION_VERSION, PRECEDENCE_RULES, PRINCIPLES } from './constitution';
+import { BEHAVIOR_RULES, CONSTITUTION_VERSION, CONVERSATION_RULES, EVIDENCE_RULES, PRECEDENCE_RULES, PRINCIPLES } from './constitution';
 import { getCoreLayers } from './core';
 import { sanitizeInstruction, screenInstruction } from './guard';
 import { IDENTITY_DECLARATION, IDENTITY_VERSION } from './identity';
@@ -79,6 +79,12 @@ const constitutionSection = (): string =>
     '',
     'Behavioral rules:',
     ...BEHAVIOR_RULES.map((rule) => `- ${rule.statement}`),
+    '',
+    'Evidence and knowledge rules:',
+    ...EVIDENCE_RULES.map((rule) => `- ${rule.statement}`),
+    '',
+    'Conversation rules:',
+    ...CONVERSATION_RULES.map((rule) => `- ${rule.statement}`),
   ].join('\n');
 
 const personalityStatic = (): string =>

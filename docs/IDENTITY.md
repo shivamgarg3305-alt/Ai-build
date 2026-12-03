@@ -1,5 +1,7 @@
 # How the assistant's identity is maintained
 
+> **Current versions (F3):** identity **2.0.0** (the assistant is named **EVIE**; one identity across conversations and devices), constitution **2.0.0** (18 principles, 8 behavioural rules, 8 evidence and knowledge rules, 4 conversation rules, 6 precedence rules, and a ten-area map), personality **1.0.0** (unchanged; it addresses the owner as "Sir"). The transition is recorded in [IDENTITY_TRANSITION_F3.md](IDENTITY_TRANSITION_F3.md), and the reasoning contract in [EVIDENCE.md](EVIDENCE.md). Earlier versions are archived word for word in `apps/api/src/assistant/history/`.
+
 Phase 2 gives the assistant one permanent identity, personality and constitution, assembled into a single instruction through six layers. This document explains where each piece lives, why, how it is protected, how to change it deliberately, and exactly what is and is not verified.
 
 > **Read this first.** An instruction is a request to a model, not a guarantee. Everything in this phase makes the instruction **consistent, persistent, tamper-evident and hard to overwrite by accident or by a casual request**. None of it can *guarantee* that a model will obey it. No model is connected yet, so model behavior is **untested**; see [What is and is not verified](#what-is-and-is-not-verified).
@@ -11,7 +13,7 @@ Listed from highest to lowest authority. A lower layer can adjust style, focus a
 | # | Layer | Where it lives | Who or what can change it | Persistence |
 | --- | --- | --- | --- | --- |
 | 1 | Permanent identity | `apps/api/src/assistant/identity.ts` (versioned code) | A deliberate code change: edit, bump version, re-lock, deploy | Source control + hash ledger in the database |
-| 2 | Permanent constitution (14 principles, 8 behavioral rules, precedence rules) | `constitution.ts` | Same as layer 1 | Same |
+| 2 | Permanent constitution (2.0.0: 18 principles, behavioural, evidence and conversation rules, precedence rules including the security boundary) | `constitution.ts` | Same as layer 1 | Same |
 | 3 | Personality: permanent profile (traits, communication rules, the address term "Sir") | `personality.ts` | Same as layer 1 | Same |
 | 3 | Personality: one adjustable setting, `proactivity` (`reserved`, `balanced`, `active`) | Database table `personality_settings` | `PUT /api/v1/assistant/personality` (authenticated, validated, audited) | Database, with a revision counter |
 | 4 | User preferences | Database table `user_preferences` | `POST` and `DELETE /api/v1/assistant/preferences` (authenticated, screened by the guard, audited) | Database |
@@ -49,12 +51,13 @@ Three mechanisms make a change visible and intentional:
 - **Lock file** (`assistant/instruction-lock.json`): the version and SHA-256 of each permanent layer. A test fails when code and lock disagree.
 - **Ledger** (`instruction_revisions` table): an append-only record of each `(layer, version, content hash)` a deployment has used. At startup and first use, a layer whose content differs from the hash recorded **for the same version** is rejected: `node.ts` refuses to start (exit code 1), `/health` reports `degraded`, and the assistant routes return an error.
 - **Version bump requirement**: `npm run assistant:lock` refuses to record changed content under an unchanged version.
+- **Version history and archive (F3)**: `assistant/instruction-history.json` is an append-only list of every locked `(layer, version, sha256, note)`, and `assistant/history/<layer>-<version>.txt` holds the exact text of each version. The lock tool appends to it and refuses to change an existing entry or archive. A test checks that every archive hashes to its recorded value, so earlier versions and their provenance are preserved, not overwritten.
 
 ### Procedure
 
 1. Edit the layer's file (`identity.ts`, `constitution.ts` or `personality.ts`).
 2. Bump that file's version constant (for example `IDENTITY_VERSION = '1.1.0'`).
-3. Run `npm run assistant:lock -w @assistant/api`. It prints which layers changed and writes the lock file.
+3. Write down the transition first (what changes, what stays, why; see IDENTITY_TRANSITION_F3.md for the format), then run `LOCK_NOTE="<why>" npm run assistant:lock -w @assistant/api`. It prints which layers changed, writes the lock file, appends the history and archives the new text. Never reuse a version number.
 4. Update the tests that pin the old wording or version. `assistant-layers.test.ts` holds the declaration word for word, independently of the source, so an accidental edit cannot pass; a few other tests assert version `1.0.0`. These failures are intended: they force you to look at what you are changing.
 5. Run `npm run check`.
 6. Review the diff, commit, deploy. The new version is recorded in the ledger on first use, and earlier rows are kept as history.

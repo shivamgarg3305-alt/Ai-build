@@ -14,7 +14,7 @@ import {
 } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { recordAudit } from '../../auth/audit';
-import { BEHAVIOR_RULES, CONSTITUTION_VERSION, PRECEDENCE_RULES, PRINCIPLES } from '../../assistant/constitution';
+import { BEHAVIOR_RULES, CONSTITUTION_VERSION, CONVERSATION_RULES, EVIDENCE_RULES, PRECEDENCE_RULES, PRINCIPLES } from '../../assistant/constitution';
 import { getCoreLayers } from '../../assistant/core';
 import { screenInstruction } from '../../assistant/guard';
 import { IDENTITY_DECLARATION, IDENTITY_VERSION } from '../../assistant/identity';
@@ -34,6 +34,7 @@ import {
 } from '../../assistant/store';
 import { AppError } from '../../errors';
 import { requireOwner } from '../../middleware/require-auth';
+import { requireRecentAuth } from '../../middleware/reauth';
 import { requireActive } from '../../security/switches';
 import { parseJson } from '../../middleware/validate';
 import type { Services } from '../../services';
@@ -67,7 +68,8 @@ export function assistantRoutes(services: Services) {
         version: CONSTITUTION_VERSION,
         sha256: hashOf('constitution'),
         principles: PRINCIPLES,
-        behaviorRules: BEHAVIOR_RULES,
+        // F3: the evidence and conversation rules are behavioral rules too (same shape, distinct ids).
+        behaviorRules: [...BEHAVIOR_RULES, ...EVIDENCE_RULES, ...CONVERSATION_RULES],
         precedence: PRECEDENCE_RULES,
       },
       personality: {
@@ -123,7 +125,9 @@ export function assistantRoutes(services: Services) {
     return c.json({ preference }, 201);
   });
 
-  routes.delete('/preferences/:id', async (c) => {
+  // F3 (F2.8 finding): deleting personal data is a sensitive operation: a password proof within the re-authentication
+  // window is required (403 reauth_required otherwise), as the approved F2 design specifies.
+  routes.delete('/preferences/:id', requireRecentAuth(services), async (c) => {
     const userId = userIdOf(c);
     const id = c.req.param('id');
     if (!(await removePreference(db, userId, id))) throw AppError.notFound('Preference not found.');
@@ -185,7 +189,7 @@ export function assistantRoutes(services: Services) {
     return c.json(await conversationBody(userId, conversation));
   });
 
-  routes.delete('/conversations/:id', async (c) => {
+  routes.delete('/conversations/:id', requireRecentAuth(services), async (c) => {
     const userId = userIdOf(c);
     const id = c.req.param('id');
     if (!(await deleteConversation(db, userId, id))) throw AppError.notFound('Conversation not found.');

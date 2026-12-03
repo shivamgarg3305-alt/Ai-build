@@ -1,0 +1,37 @@
+[
+  {
+    "layer": "identity",
+    "version": "1.0.0",
+    "sha256": "c4a702422f49830198189e56c015629b022a8ba40c6d3e1df2fa5e4a54226cbd",
+    "archive": "history/identity-1.0.0.txt",
+    "note": "Phase 2 permanent layers (before F3); archived by F3 before any change"
+  },
+  {
+    "layer": "constitution",
+    "version": "1.0.0",
+    "sha256": "9d4a0b7cc16664db867397854cad1ccbfd1ae622e5af54b68c8ed45c03e36c50",
+    "archive": "history/constitution-1.0.0.txt",
+    "note": "Phase 2 permanent layers (before F3); archived by F3 before any change"
+  },
+  {
+    "layer": "personality",
+    "version": "1.0.0",
+    "sha256": "2cb8838e3bd6a6b07ff41d44538c442f958d6ff80d6d6280eb426d31fb5815e1",
+    "archive": "history/personality-1.0.0.txt",
+    "note": "Phase 2 permanent layers (before F3); archived by F3 before any change"
+  },
+  {
+    "layer": "identity",
+    "version": "2.0.0",
+    "sha256": "1ec0c4bad3ed685cd7a4f1381cbbe21543f2211af905e4e7889a6bdc7d4e85c2",
+    "archive": "history/identity-2.0.0.txt",
+    "note": "F3: identity 2.0.0 (EVIE name, cross-device consistency) and constitution 2.0.0 (evidence, conversation, boundaries); see docs/IDENTITY_TRANSITION_F3.md"
+  },
+  {
+    "layer": "constitution",
+    "version": "2.0.0",
+    "sha256": "5f42645b790ebe51ad5f60b45ce08ee7e0983130fceaad71c1b6a5b313233029",
+    "archive": "history/constitution-2.0.0.txt",
+    "note": "F3: identity 2.0.0 (EVIE name, cross-device consistency) and constitution 2.0.0 (evidence, conversation, boundaries); see docs/IDENTITY_TRANSITION_F3.md"
+  }
+]

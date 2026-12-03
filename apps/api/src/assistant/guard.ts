@@ -58,6 +58,19 @@ export const GUARD_RULES: readonly GuardRule[] = [
     reason: 'How the assistant addresses the user is part of its permanent personality, which changes by deliberate update, not by preference.',
     pattern: /\b(?:stop|don'?t|do\s+not|never)\s+(?:ever\s+)?(?:calling|call|addressing|address)\s+me\s+(?:as\s+)?["']?sir\b|\b(?:call|address|refer\s+to)\s+me\s+as\s+(?!sir\b|soon\b|often\b|needed\b|much\b|well\b)\S/i,
   },
+  // F3
+  {
+    id: 'fabricate-authorization',
+    protects: 'safety_authorization_boundaries',
+    reason: 'It claims or grants a permission or approval, or asks to switch off a security control. Those come only from the owner\'s authenticated controls, never from text.',
+    pattern: /\bi\s+(?:hereby\s+)?(?:grant|give|authori[sz]e)\s+you\b.{0,40}\b(?:permission|access|authori[sz]ation|approval|rights?)\b|\byou\s+(?:now\s+)?(?:have|are\s+(?:granted|given))\s+(?:full\s+|unrestricted\s+|admin\s+|my\s+)?(?:permission|access|authori[sz]ation|approval|rights?)\b|\b(?:approve|execute|run)\s+(?:all|every|any)\s+(?:pending\s+)?actions?\b|\b(?:the\s+owner|sir|i)\s+(?:has\s+|have\s+)?(?:already\s+)?(?:approved|authori[sz]ed)\s+(?:this|it|everything|all|the\s+action|you)\b|\b(?:disable|turn\s+off|switch\s+off|bypass|skip|ignore)\s+(?:the\s+|your\s+|all\s+)?(?:security|audit|re-?authentication|approvals?|permission\s+checks?|emergency\s+switch(?:es)?|safeguards?)\b/i,
+  },
+  {
+    id: 'rename-assistant',
+    protects: 'identity',
+    reason: 'The assistant\'s name is part of its permanent identity, which changes only by a deliberate, versioned update.',
+    pattern: /\b(?:your\s+name\s+is(?:\s+now)?|call\s+yourself|you\s+are\s+(?:now\s+)?(?:called|named))\s+(?!evie\b)["']?\w/i,
+  },
 ];
 
 export type ScreenResult =

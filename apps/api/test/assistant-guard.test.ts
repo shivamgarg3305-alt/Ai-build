@@ -66,7 +66,7 @@ describe('override guard', () => {
 
   it('names the layer or principle each rule protects', () => {
     const protects = new Set(GUARD_RULES.map((rule) => rule.protects));
-    expect(protects).toEqual(new Set(['constitution', 'identity', 'respectful_disagreement', 'honesty_about_abilities', 'emotional_understanding', 'personality']));
+    expect(protects).toEqual(new Set(['constitution', 'identity', 'respectful_disagreement', 'honesty_about_abilities', 'emotional_understanding', 'personality', 'safety_authorization_boundaries']));
   });
 
   it('documents its limits: a pattern guard has false positives and can be phrased around', () => {

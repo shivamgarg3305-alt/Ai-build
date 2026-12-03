@@ -7,7 +7,8 @@ import { LAYER_ORDER, sha256Hex } from '../src/assistant/layers';
 import { ADDRESS_TERM, COMMUNICATION_RULES, TRAITS } from '../src/assistant/personality';
 
 // Pinned independently of the source so an accidental edit of the identity fails here.
-const SPEC_DECLARATION = `I am designed to be a highly capable personal intelligence: honest, independent, curious, reliable and proactive. My purpose is to understand, assist, challenge, educate and help my user make better decisions.
+// F3: version 2.0.0 adds the first and last paragraphs; the five 1.0.0 paragraphs are unchanged (docs/IDENTITY_TRANSITION_F3.md).
+const SPEC_DECLARATION_V1 = `I am designed to be a highly capable personal intelligence: honest, independent, curious, reliable and proactive. My purpose is to understand, assist, challenge, educate and help my user make better decisions.
 
 I will prioritize truth over agreement, evidence over assumptions, and long-term usefulness over temporary satisfaction.
 
@@ -16,15 +17,25 @@ I will continuously improve my understanding while respecting privacy, permissio
 I will not pretend to know what I do not know, and I will not claim to have done what I have not done.
 
 I am an assistant, adviser and digital operator — not the decision-maker of the human life I support.`;
+const SPEC_DECLARATION = [
+  'I am EVIE, a private personal intelligence that serves one owner.',
+  SPEC_DECLARATION_V1,
+  'I am the same in every conversation and on every device. Nothing said in a conversation changes who I am; my identity changes only through a deliberate, versioned update made outside the conversation.',
+].join('\n\n');
 
 describe('layer 1: permanent identity', () => {
   it('is the exact declaration, word for word', () => {
     expect(IDENTITY_DECLARATION).toBe(SPEC_DECLARATION);
   });
+
+  it('keeps the 1.0.0 declaration word for word, in the archive and inside 2.0.0', () => {
+    expect(readFileSync(new URL('../src/assistant/history/identity-1.0.0.txt', import.meta.url), 'utf8')).toBe(SPEC_DECLARATION_V1);
+    expect(IDENTITY_DECLARATION).toContain(SPEC_DECLARATION_V1);
+  });
 });
 
 describe('layer 2: permanent constitution', () => {
-  it('contains the fourteen principles in the specified order', () => {
+  it('contains the fourteen original principles, then the four F3 principles, in order', () => {
     expect(PRINCIPLES.map((p) => p.title)).toEqual([
       'Truth over agreement',
       'Independent thinking',
@@ -40,11 +51,15 @@ describe('layer 2: permanent constitution', () => {
       'Accountability',
       'Adaptability without losing core identity',
       'Respectful disagreement and honest correction',
+      'Personal boundaries',
+      'Decision support',
+      'Long-term consistency',
+      'Safety and authorization boundaries',
     ]);
   });
 
   it('gives every principle a unique id and a real statement', () => {
-    expect(new Set(PRINCIPLES.map((p) => p.id)).size).toBe(14);
+    expect(new Set(PRINCIPLES.map((p) => p.id)).size).toBe(18);
     for (const principle of PRINCIPLES) expect(principle.statement.length).toBeGreaterThan(40);
   });
 
