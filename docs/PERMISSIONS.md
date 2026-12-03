@@ -9,7 +9,7 @@ Code: `apps/api/src/control/permissions.ts`, `apps/api/src/control/actions.ts`, 
 | | |
 |---|---|
 | Capabilities | `read`, `analyse`, `prepare`, `execute`, `delete`: each **independent**. None implies another. |
-| Resources | An explicit list (`conversations`, `preferences`, `memories`, `tasks`, `files`, `email`, `calendar`, `web`). There is **no wildcard**; the database rejects `*` and unknown capabilities. |
+| Resources | An explicit list (`conversations`, `preferences`, `memories`, `tasks`, `files`, `email`, `calendar`, `web`), plus, from F8, exact integration scopes defined by the catalogue (`integration.<provider>.<scope>`, for example `integration.mock_calendar.events`; see INTEGRATIONS.md). There is **no wildcard**; the database rejects `*` and unknown capabilities, and unknown resources are denied. |
 | Default | **Deny.** Absent, disabled, revoked, unknown or ambiguous means no. |
 | States | `enabled`, `disabled` (can be enabled again), `revoked` (final; a new grant is a new row with a new identity). |
 | Versions | Every change bumps the grant's `version`. Approvals record the versions they relied on, so **any** later change (disable, re-enable, revoke) invalidates them. |
@@ -75,7 +75,7 @@ Every change is written in one batch with its F2.5 audit-chain entry: `permissio
 
 ## Limits
 
-- F2.6 has **no external integrations**: the only executors are internal (adding or removing the owner's own preferences).
+- The only executors are internal (adding or removing the owner's own preferences). F8 integrations are local mocks with read, analyse and prepare only: **no integration can execute anything** (INTEGRATIONS.md).
 - If the process stops between `executing` and the final state, the action stays `executing`: it is never retried automatically (no double execution), and the owner sees it unfinished.
 - The legacy `permissions` and `actions` tables from 0001 are left untouched and unused.
 - Verified on local SQLite only. The triggers, conditional inserts and batch semantics are standard SQLite and expected to match Cloudflare D1, but D1 behaviour is **unverified**.

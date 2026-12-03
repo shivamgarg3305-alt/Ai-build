@@ -63,10 +63,11 @@ Run `npm run security:keys -w @assistant/api` **[host]** before and after to con
 
 ## 6. Disabling dangerous capabilities
 
-- **[app]** Settings → Security → Emergency switches: AI replies, approving and running actions, granting permissions, registering new trusted browsers. This needs your password within 10 minutes and takes effect on the next request.
-- **[host]** `EMERGENCY_DISABLE=ai_responses,action_execution,permission_grants,device_enrollment` plus a restart. This cannot be undone from the app, so use it when the account itself may be compromised.
+- **[app]** Settings → Security → Emergency switches: AI replies, approving and running actions, granting permissions, registering new trusted browsers, integrations. This needs your password within 10 minutes and takes effect on the next request.
+- **[host]** `EMERGENCY_DISABLE=ai_responses,action_execution,permission_grants,device_enrollment,integrations` plus a restart. This cannot be undone from the app, so use it when the account itself may be compromised.
 - **[host]** `AI_ENABLED=false` turns live AI off entirely at the configuration level.
-- Integrations and recording do not exist; their switches are permanently off.
+- Integrations (F8) are local mock providers only and off by default. To cut a connection completely, **[app]** Settings → Connections → Disconnect: this revokes every permission for it and withdraws its credential, and works even while the switch is off.
+- Recording does not exist; its switch is permanently off (RECORDING.md).
 
 ## 7. Recovering from an accidental configuration change
 

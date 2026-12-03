@@ -119,7 +119,7 @@ Integrity rules, enforced by the server:
 - **No completion without evidence.** Completing a goal or reaching a milestone needs a note and owner or source evidence. This also applies when a goal is created as already completed.
 - **Separate change kinds.** A state change is only recorded as a `state` change, and must actually change the state.
 - **History.** Earlier states (paused, then completed) stay as history.
-- **Reminders are not implemented.** Notifications do not exist yet, and reminders need the owner's authorisation when they do.
+- **Reminders are not implemented.** In-app notifications exist from F8 (NOTIFICATIONS.md), but no reminders: they need the owner's authorisation first. Imported calendar items never create life records (INTEGRATIONS.md).
 
 ## Decision records
 

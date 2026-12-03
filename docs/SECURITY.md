@@ -68,8 +68,8 @@ Kill switches for capabilities that exist, or are planned and not yet built. Def
 | `action_execution` | no action can be **approved** or **executed** | Prepared, awaiting and approved actions are left exactly as they are: nothing is executed, cancelled or consumed. Approvals keep expiring on their own clock, and switching back on does **not** revive an expired approval. The owner can still cancel or reject. |
 | `permission_grants` | no permission can be granted or (re-)enabled | **Disabling and revoking always remain possible.** An emergency must be able to reduce privileges. |
 | `device_enrollment` | sign-in registers no **new** trusted browser | Existing trusted browsers keep working and rotating, and sign-in with the password still works. |
-| `integrations` | not built: **permanently off and unavailable** | The database refuses to turn it on. |
-| `recording` | not built: **permanently off and unavailable** | The database refuses to turn it on. |
+| `integrations` | F8 (local mock providers only): **available, off by default**. While off, nothing connects, reconnects, checks, imports, analyses or prepares, and no integration permission can be granted; the database re-checks it inside the connect and import statements | Connections and imported records stay as they are. Disconnecting, revoking permissions, and excluding or deleting imported records always remain possible. See INTEGRATIONS.md. |
+| `recording` | not built: **permanently off and unavailable** | The database refuses to turn it on. Requirements for any future recording: RECORDING.md. |
 
 **Enforcement:**
 
