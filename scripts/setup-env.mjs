@@ -27,9 +27,11 @@ if (!/^SESSION_SECRET=.*$/m.test(template)) {
 const secret = randomBytes(48).toString('base64url');
 const bootstrap = randomBytes(32).toString('base64url');
 const throttle = `t1:${randomBytes(32).toString('base64url')}`;
+const device = `d1:${randomBytes(32).toString('base64url')}`;
 let env = template.replace(/^SESSION_SECRET=.*$/m, `SESSION_SECRET=${secret}`);
 // The owner registers once with this token (read it from .env); older templates without the line are left as is.
 if (/^BOOTSTRAP_TOKEN=.*$/m.test(env)) env = env.replace(/^BOOTSTRAP_TOKEN=.*$/m, `BOOTSTRAP_TOKEN=${bootstrap}`);
 if (/^THROTTLE_KEYS=.*$/m.test(env)) env = env.replace(/^THROTTLE_KEYS=.*$/m, `THROTTLE_KEYS=${throttle}`);
+if (/^DEVICE_KEYS=.*$/m.test(env)) env = env.replace(/^DEVICE_KEYS=.*$/m, `DEVICE_KEYS=${device}`);
 writeFileSync(target, env, { mode: 0o600, flag: 'wx' });
-console.log('Created .env with a new SESSION_SECRET, BOOTSTRAP_TOKEN and THROTTLE_KEYS (values not shown; the setup token is in .env).');
+console.log('Created .env with a new SESSION_SECRET, BOOTSTRAP_TOKEN, THROTTLE_KEYS and DEVICE_KEYS (values not shown; the setup token is in .env).');

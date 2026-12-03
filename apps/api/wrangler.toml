@@ -9,7 +9,7 @@ LOG_LEVEL = "info"
 # Live AI is OFF unless the owner turns it on. See docs/AI_PROVIDER.md before enabling.
 AI_ENABLED = "false"
 # Secrets, set with `npx wrangler secret put <NAME>`: SESSION_SECRET (or SESSION_KEYS for rotation), BOOTSTRAP_TOKEN
-# (one-time owner registration; delete it afterwards), THROTTLE_KEYS (required in production), GEMINI_API_KEY
+# (one-time owner registration; delete it afterwards), THROTTLE_KEYS and DEVICE_KEYS (required in production), GEMINI_API_KEY
 # The owner also confirms the terms review: GEMINI_TERMS_REVIEWED = "true"
 # F2.2 one-origin model: the single origin that serves both the PWA and the API (no CORS). Placeholder; never deployed.
 APP_ORIGIN = "https://REPLACE_WITH_YOUR_PAPPU_ORIGIN"

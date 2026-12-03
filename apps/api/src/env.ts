@@ -32,6 +32,10 @@ const envSchema = z.object({
   // current; older keys keep existing throttle records reachable during rotation). Required in every environment
   // except NODE_ENV=test.
   THROTTLE_KEYS: z.string().min(1).optional(),
+  // Trusted-device HMAC keys (F2.3), independent of the session and throttle keys: DEVICE_KEYS="id:secret,id:secret"
+  // (the FIRST signs new and rotated device tokens; older keys keep existing devices valid until they rotate).
+  // Required in every environment except NODE_ENV=test.
+  DEVICE_KEYS: z.string().min(1).optional(),
   // One-time secret required to create the owner account. Registration is refused when it is not set.
   BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
   // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
@@ -81,11 +85,28 @@ export interface PasswordPolicy {
   iterations: number;
 }
 
+export interface ThrottlePolicy {
+  free: number;
+  windowMs: number;
+  baseMs: number;
+  capMs: number;
+}
+
 /** Login-throttle constants from the approved F2 v2/v2.1 design. Not environment-configurable. */
 export interface AuthThrottleConfig {
-  ip: { free: number; windowMs: number; baseMs: number; capMs: number };
-  account: { free: number; windowMs: number; baseMs: number; capMs: number };
-  global: { threshold: number; windowMs: number; unknownDeviceSpacingMs: number };
+  ip: ThrottlePolicy;
+  account: ThrottlePolicy;
+  /** F2.3: a trusted device's own bucket (used INSTEAD of the account bucket when its device is valid). */
+  device: ThrottlePolicy;
+  /** F2.3: recovery-code attempts per account (in addition to the IP and account buckets). */
+  recovery: ThrottlePolicy;
+  /**
+   * threshold/windowMs: above this many admitted attempts per window the valve engages.
+   * unknownDeviceSpacingMs: then, each address waits this long between attempts (F2.1, per address).
+   * aggregateSpacingMs: and, F2.3 aggregate cap, attempts WITHOUT a valid trusted device are admitted at most once per
+   * this interval ACROSS ALL addresses and identifiers (one atomic global slot).
+   */
+  global: { threshold: number; windowMs: number; unknownDeviceSpacingMs: number; aggregateSpacingMs: number };
   maxRows: number;
   cleanupEvery: number;
   idleMs: number;
@@ -94,7 +115,9 @@ export interface AuthThrottleConfig {
 export const AUTH_THROTTLE_DEFAULTS: AuthThrottleConfig = {
   ip: { free: 10, windowMs: 15 * 60_000, baseMs: 2_000, capMs: 60 * 60_000 },
   account: { free: 5, windowMs: 24 * 60 * 60_000, baseMs: 1_000, capMs: 15 * 60_000 },
-  global: { threshold: 300, windowMs: 60_000, unknownDeviceSpacingMs: 5_000 },
+  device: { free: 5, windowMs: 24 * 60 * 60_000, baseMs: 1_000, capMs: 15 * 60_000 },
+  recovery: { free: 3, windowMs: 60 * 60_000, baseMs: 60_000, capMs: 6 * 60 * 60_000 },
+  global: { threshold: 300, windowMs: 60_000, unknownDeviceSpacingMs: 5_000, aggregateSpacingMs: 1_000 },
   maxRows: 20_000,
   cleanupEvery: 50,
   idleMs: 24 * 60 * 60_000,
@@ -115,6 +138,29 @@ export const SESSION_POLICY_DEFAULTS: Omit<SessionPolicy, 'absoluteMs'> = {
   idleMs: 7 * 24 * 60 * 60_000,
   reauthMs: 10 * 60_000,
   touchIntervalMs: 60_000,
+};
+
+/** Trusted-device policy (F2 v2 §1, v2.1 §1; decisions U2 and U7 as recommended). Not environment-configurable. */
+export interface DevicePolicy {
+  absoluteMs: number;
+  /** A device unused for this long no longer counts as trusted. */
+  idleMs: number;
+  /** A just-rotated device secret is still accepted (for throttling only, never rotated again) for this long. */
+  graceMs: number;
+  /** At most this many active devices per owner; the device unused for longest is revoked on overflow. */
+  maxActive: number;
+  /** This many failed sign-ins through one device within failureWindowMs revoke it automatically. */
+  autoRevokeFailures: number;
+  failureWindowMs: number;
+}
+
+export const DEVICE_POLICY: DevicePolicy = {
+  absoluteMs: 180 * 24 * 60 * 60_000,
+  idleMs: 60 * 24 * 60 * 60_000,
+  graceMs: 60_000,
+  maxActive: 20,
+  autoRevokeFailures: 20,
+  failureWindowMs: 24 * 60 * 60_000,
 };
 
 const SESSION_KEY_ID = /^[a-z0-9]{1,16}$/;
@@ -138,10 +184,10 @@ function parseKeyList(name: string, keys: string, problems: string[]): SessionKe
  * it, so a self-hosted server whose NODE_ENV defaulted to "development" cannot silently run on a throwaway key).
  * Only NODE_ENV=test may fall back to a per-process random key (reported through `ephemeral`).
  */
-function parseThrottleKeys(keys: string | undefined, env: string, problems: string[]): { keys: SessionKey[]; ephemeral: boolean } {
-  if (keys !== undefined) return { keys: parseKeyList('THROTTLE_KEYS', keys, problems), ephemeral: false };
+function parseThrottleKeys(keys: string | undefined, env: string, problems: string[], name = 'THROTTLE_KEYS', example = 't1'): { keys: SessionKey[]; ephemeral: boolean } {
+  if (keys !== undefined) return { keys: parseKeyList(name, keys, problems), ephemeral: false };
   if (env !== 'test') {
-    problems.push(`THROTTLE_KEYS: required (NODE_ENV=${env}); for example t1:<at least 32 random characters>. Run \`npm run setup\` for a local .env`);
+    problems.push(`${name}: required (NODE_ENV=${env}); for example ${example}:<at least 32 random characters>. Run \`npm run setup\` for a local .env`);
     return { keys: [], ephemeral: false };
   }
   const random = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
@@ -178,6 +224,11 @@ export interface AppConfig {
   throttleKeys: SessionKey[];
   /** True only when NODE_ENV=test and THROTTLE_KEYS is unset (a per-process random key). */
   throttleKeysEphemeral: boolean;
+  /** Trusted-device HMAC keys (F2.3), independent of the session and throttle keys; index 0 is current. */
+  deviceKeys: SessionKey[];
+  /** True only when NODE_ENV=test and DEVICE_KEYS is unset (a per-process random key). */
+  deviceKeysEphemeral: boolean;
+  devices: DevicePolicy;
   /** Absent: registration is refused. */
   bootstrapToken: string | undefined;
   password: PasswordPolicy;
@@ -206,6 +257,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const sessionKeys = parseSessionKeys(e.SESSION_KEYS, e.SESSION_SECRET, extra);
   const baseUrl = validateBaseUrl(e.GEMINI_BASE_URL, e.NODE_ENV, extra);
   const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
+  const device = parseThrottleKeys(e.DEVICE_KEYS, e.NODE_ENV, extra, 'DEVICE_KEYS', 'd1');
   const appOrigin = parseAppOrigin(e.APP_ORIGIN, e.NODE_ENV, extra);
   const password: PasswordPolicy = { iterations: e.PASSWORD_PBKDF2_ITERATIONS };
   try {
@@ -235,6 +287,9 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     sessionKeys,
     throttleKeys: throttle.keys,
     throttleKeysEphemeral: throttle.ephemeral,
+    deviceKeys: device.keys,
+    deviceKeysEphemeral: device.ephemeral,
+    devices: { ...DEVICE_POLICY },
     session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,
     password,

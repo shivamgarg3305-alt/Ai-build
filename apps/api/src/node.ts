@@ -32,6 +32,7 @@ const db = SqliteDatabase.open(config.databasePath);
 const jobs = new InProcessJobRunner(logger);
 const aiRegistry = new AiProviderRegistry();
 registerAiProviders(aiRegistry, config);
+if (config.deviceKeysEphemeral) logger.warn('DEVICE_KEYS is not set (NODE_ENV=test only): using a per-process key; trusted devices will not survive a restart');
 if (config.throttleKeysEphemeral) {
   logger.warn('THROTTLE_KEYS is not set (NODE_ENV=test only): using a per-process key; login throttle state will not survive a restart');
 }

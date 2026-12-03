@@ -9,6 +9,8 @@ export interface AuthContext {
   expiresAt: string;
   /** The rotation lineage this session belongs to (migration 0007): unchanged by every rotation. */
   lineageId: string;
+  /** The trusted device this session was created on (F2.3), or null. */
+  deviceId: string | null;
 }
 
 /** Typed per-request variables available through c.get(...). */

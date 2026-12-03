@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { ChatIcon, MemoryIcon, SettingsIcon, TasksIcon } from './icons';
+import { RecoveryNotice } from './RecoveryNotice';
 
 const items: { to: string; label: string; icon: ReactNode; end?: boolean }[] = [
   { to: '/', label: 'Conversation', icon: <ChatIcon />, end: true },
@@ -33,6 +34,7 @@ export function AppShell() {
         </nav>
       </aside>
       <main id="main" className="stage" tabIndex={-1}>
+        <RecoveryNotice />
         <Outlet />
       </main>
     </div>

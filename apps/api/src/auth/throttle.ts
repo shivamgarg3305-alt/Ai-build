@@ -9,18 +9,26 @@ import type { AuthThrottleConfig, SessionKey } from '../env';
  *   per-IP       10 attempts per 15-minute window are free, then the wait doubles from 2 s, capped at 1 h.
  *   per-account  5 attempts are free (24-hour window), then the wait doubles from 1 s, capped at 15 min. The key is
  *                computed for EVERY submitted email, whether or not the account exists.
- *   global valve ADVISORY spacing, not a traffic cap: above 300 attempts per minute, every client (trusted devices
- *                are planned for F2.3, not implemented) must wait 5 s between attempts from its IP address. It limits
- *                the rate PER ADDRESS only and does NOT cap aggregate traffic spread over many addresses; the
- *                aggregate cap is deferred to F2.3 for a separate owner decision. Guessing against the owner's account
- *                is bounded by the account throttle regardless of how many addresses are used.
+ *   per-device   (F2.3) a valid trusted device of the submitted account is charged to its OWN bucket (5 free, then
+ *                doubling from 1 s, capped at 15 min) INSTEAD of the account bucket, and is exempt from the valve.
+ *   recovery     (F2.3) recovery-code attempts per account: 3 free per hour, then doubling from 1 min, capped at 6 h,
+ *                in addition to the IP and account buckets.
+ *   global valve above 300 admitted attempts per minute (all clients counted):
+ *                - per address (F2.1): each address without a valid trusted device waits 5 s between attempts;
+ *                - AGGREGATE CAP (F2.3): attempts without a valid trusted device are admitted at most ONCE PER SECOND
+ *                  across ALL addresses and identifiers, through one atomic global slot (compare-and-swap on the
+ *                  global row). Rotating emails, accounts or addresses does not bypass it, and clients cannot choose
+ *                  or influence any throttle key. Bound: at most threshold + windowMs/aggregateSpacingMs (about 360)
+ *                  unknown-device attempts reach password verification per minute, however the attack is spread.
+ *                  Known devices are counted but never held back, so the owner's trusted devices keep working.
  *
  * Owner availability (accepted trade-off). The 15-minute account wait is a PER-ATTEMPT maximum, not a promise that
  * the owner can sign in after 15 minutes. An attacker who knows the owner's email can renew the account throttle by
  * sending one guess each time a wait expires; while that continues, NEW owner sign-ins and password changes (which
- * share the account key) may keep receiving 429. Existing authenticated sessions are unaffected. The throttle
- * recovers once the attack stops and its state decays. Trusted devices, planned for F2.3, are intended to let the
- * owner's known devices bypass the account throttle; they are NOT implemented in F2.1.
+ * share the account key) may keep receiving 429, and while the aggregate cap is engaged a NEW device competes with the
+ * attacker for the one-per-second global slot. Existing authenticated sessions are unaffected, and (F2.3) the owner's
+ * trusted devices use their own bucket and are exempt from the valve, so they keep signing in. The throttle recovers
+ * once the attack stops and its state decays.
  *
  * A successful sign-in (or password change with the correct current password) intentionally CLEARS the account
  * counter: proving the password restores access to the account. Failed attempts from any address remain counted by
@@ -42,8 +50,11 @@ import type { AuthThrottleConfig, SessionKey } from '../env';
  * touched again; keep a retired key configured for at least 25 hours (longer than any row lives untouched).
  */
 export type ThrottleKind = 'ip' | 'account';
+/** Which policy (free allowance, window, escalation) applies. Stored rows keep kind 'ip' or 'account'. */
+export type ThrottlePolicyName = 'ip' | 'account' | 'device' | 'recovery';
 export interface ThrottleKey {
   kind: ThrottleKind;
+  policy: ThrottlePolicyName;
   /** Hash under the CURRENT throttle key (where records are written). */
   hash: string;
   keyId: string;
@@ -110,7 +121,7 @@ export class AuthThrottle {
     if (keys.length === 0) throw new Error('throttle keys are required');
   }
 
-  private hashUnder(key: SessionKey, kind: ThrottleKind, value: string): Promise<string> {
+  private hashUnder(key: SessionKey, kind: ThrottlePolicyName, value: string): Promise<string> {
     let derived = this.derived.get(key.id);
     if (!derived) {
       derived = hmacHex(key.secret, 'pappu.auth-throttle.v1');
@@ -120,8 +131,19 @@ export class AuthThrottle {
   }
 
   async key(kind: ThrottleKind, value: string): Promise<ThrottleKey> {
-    const hashes = await Promise.all(this.keys.map((k) => this.hashUnder(k, kind, value)));
-    return { kind, hash: hashes[0]!, keyId: this.keys[0]!.id, previous: hashes.slice(1) };
+    return this.keyFor(kind, value);
+  }
+
+  /**
+   * A throttle key for a policy. The value is always a server-derived identity (the runtime client address, a
+   * normalised email, a server-verified device id), never a client-chosen key. 'ip' and 'account' hash exactly as in
+   * F2.1, so existing records stay valid; 'device' and 'recovery' hash under their own prefixes and are stored with
+   * kind 'account' (the table's kind constraint is unchanged).
+   */
+  async keyFor(policy: ThrottlePolicyName, value: string): Promise<ThrottleKey> {
+    const hashes = await Promise.all(this.keys.map((k) => this.hashUnder(k, policy, value)));
+    const kind: ThrottleKind = policy === 'ip' ? 'ip' : 'account';
+    return { kind, policy, hash: hashes[0]!, keyId: this.keys[0]!.id, previous: hashes.slice(1) };
   }
 
   private async rows(hashes: string[]): Promise<Map<string, Row>> {
@@ -154,7 +176,14 @@ export class AuthThrottle {
         }
       }
     }
-    if (this.valveEngaged(rows.get(GLOBAL_KEY), t) && !knownDevice) {
+    const global = rows.get(GLOBAL_KEY);
+    if (this.valveEngaged(global, t) && !knownDevice) {
+      // Aggregate cap (F2.3): the one global slot for unknown-device attempts is taken until next_allowed_at.
+      const slot = global?.next_allowed_at ? Date.parse(global.next_allowed_at) - t : 0;
+      if (slot > wait) {
+        wait = slot;
+        reason = 'global';
+      }
       for (const key of keys.filter((k) => k.kind === 'ip')) {
         const row = AuthThrottle.rowFor(rows, key);
         const spacing = this.cfg.global.unknownDeviceSpacingMs - (row ? t - Date.parse(row.updated_at) : Number.POSITIVE_INFINITY);
@@ -167,8 +196,8 @@ export class AuthThrottle {
     return wait > 0 ? blocked(wait, reason) : null;
   }
 
-  private next(row: Row | undefined, kind: ThrottleKind, t: number): Omit<Row, 'key_hash' | 'kind' | 'key_id'> & { engagedNow: boolean } {
-    const policy = this.cfg[kind];
+  private next(row: Row | undefined, name: ThrottlePolicyName, t: number): Omit<Row, 'key_hash' | 'kind' | 'key_id'> & { engagedNow: boolean } {
+    const policy = this.cfg[name];
     // Decay rule: a key starts afresh once its window has passed AND, if it was throttled, a full cap period of
     // silence has followed the end of its last wait. An attacker who retries as soon as allowed therefore keeps
     // escalating up to the cap (it never resets mid-attack); a client that stops is reset. Nothing is permanent.
@@ -196,7 +225,7 @@ export class AuthThrottle {
     for (let round = 0; round < MAX_CAS_ROUNDS; round++) {
       const row = AuthThrottle.rowFor(await this.rows([key.hash, ...key.previous]), key);
       if (row?.next_allowed_at && Date.parse(row.next_allowed_at) > t) return { blockedMs: Date.parse(row.next_allowed_at) - t };
-      const n = this.next(row, key.kind, t);
+      const n = this.next(row, key.policy, t);
       const values = [key.hash, key.keyId, key.kind, n.failures, n.window_start, n.next_allowed_at, n.engaged_at, n.updated_at];
       let won = false;
       if (!row) {
@@ -225,20 +254,36 @@ export class AuthThrottle {
     return { blockedMs: 1000 }; // persistent contention: refuse (fail safe), never admit unaccounted
   }
 
-  private async reserveGlobal(t: number): Promise<{ engagedNow: boolean; attempts: number }> {
+  /**
+   * Counts one admitted attempt on the global row (compare-and-swap) and, for an attempt WITHOUT a valid trusted
+   * device while the valve is engaged, claims the single aggregate slot in the same CAS: the attempt is admitted only
+   * if next_allowed_at has passed, and moves it aggregateSpacingMs ahead. Concurrent claimants cannot both win: the
+   * CAS compares the counter and timestamp it read. A known device is counted but never held back.
+   */
+  private async reserveGlobal(t: number, knownDevice: boolean): Promise<{ blockedMs: number } | { blockedMs: 0; engagedNow: boolean; attempts: number }> {
     for (let round = 0; round < MAX_CAS_ROUNDS; round++) {
       const g = (await this.rows([GLOBAL_KEY])).get(GLOBAL_KEY);
       const fresh = !g || t - Date.parse(g.window_start) >= this.cfg.global.windowMs;
-      const attempts = fresh ? 1 : g.failures + 1;
+      const prior = fresh ? 0 : g.failures;
+      const capped = !knownDevice && prior >= this.cfg.global.threshold; // this attempt would be past the threshold
+      const slotFree = fresh || !g.next_allowed_at || Date.parse(g.next_allowed_at) <= t;
+      if (capped && !slotFree) return { blockedMs: Date.parse(g!.next_allowed_at!) - t };
+      const attempts = prior + 1;
       const engagedNow = attempts > this.cfg.global.threshold && (fresh || !g.engaged_at);
       const engagedAt = engagedNow ? iso(t) : fresh ? null : g.engaged_at;
       const windowStart = fresh ? iso(t) : g.window_start;
+      const nextAllowed = capped ? iso(t + this.cfg.global.aggregateSpacingMs) : fresh ? null : g.next_allowed_at;
       const won = !g
-        ? (await this.db.run(`INSERT INTO auth_throttle (${COLUMNS}) VALUES (?, 'global', 'global', ?, ?, NULL, ?, ?) ON CONFLICT(key_hash) DO NOTHING`, [GLOBAL_KEY, attempts, windowStart, engagedAt, iso(t)])).changes === 1
-        : (await this.db.run('UPDATE auth_throttle SET failures = ?, window_start = ?, engaged_at = ?, updated_at = ? WHERE key_hash = ? AND failures = ? AND updated_at = ?', [attempts, windowStart, engagedAt, iso(t), GLOBAL_KEY, g.failures, g.updated_at])).changes === 1;
-      if (won) return { engagedNow, attempts };
+        ? (await this.db.run(`INSERT INTO auth_throttle (${COLUMNS}) VALUES (?, 'global', 'global', ?, ?, ?, ?, ?) ON CONFLICT(key_hash) DO NOTHING`, [GLOBAL_KEY, attempts, windowStart, nextAllowed, engagedAt, iso(t)])).changes === 1
+        : (await this.db.run(
+            'UPDATE auth_throttle SET failures = ?, window_start = ?, next_allowed_at = ?, engaged_at = ?, updated_at = ? WHERE key_hash = ? AND failures = ? AND updated_at = ?',
+            [attempts, windowStart, nextAllowed, engagedAt, iso(t), GLOBAL_KEY, g.failures, g.updated_at],
+          )).changes === 1;
+      if (won) return { blockedMs: 0, engagedNow, attempts };
     }
-    return { engagedNow: false, attempts: 0 }; // the global counter is advisory; per-key reservations already hold
+    // Persistent contention on the global row: refuse unknown devices (fail safe, never admit unaccounted past the
+    // cap); known devices are never held back by the valve.
+    return knownDevice ? { blockedMs: 0, engagedNow: false, attempts: 0 } : { blockedMs: 1000 };
   }
 
   /**
@@ -253,11 +298,13 @@ export class AuthThrottle {
     for (const key of keys) {
       const r = await this.reserve(key, t);
       if (r.blockedMs > 0) return blocked(r.blockedMs, key.kind);
+      // (A refusal here keeps the slots already reserved on earlier keys: counted attempts, never fewer. Fail safe.)
       if ('engagedNow' in r && r.engagedNow) engaged.push(key);
     }
-    const g = await this.reserveGlobal(t);
+    const g = await this.reserveGlobal(t, options.knownDevice);
+    if (g.blockedMs > 0) return blocked(g.blockedMs, 'global');
     if (++this.writes % this.cfg.cleanupEvery === 0) await this.cleanup(now);
-    return { allowed: true, engaged, globalEngaged: g.engagedNow, globalAttempts: g.attempts };
+    return { allowed: true, engaged, globalEngaged: 'engagedNow' in g && g.engagedNow, globalAttempts: 'attempts' in g ? g.attempts : 0 };
   }
 
   /**

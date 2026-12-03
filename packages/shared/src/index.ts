@@ -16,6 +16,8 @@ export const SESSION_COOKIE = '__Host-pappu_session' as const;
 /** Required on every state-changing API request, together with an Origin equal to the app origin. */
 export const CSRF_HEADER = 'X-PAPPU-Request' as const;
 export const CSRF_HEADER_VALUE = '1' as const;
+/** The HttpOnly trusted-device cookie (F2.3). Not a session: it only selects the device's own throttle bucket. */
+export const DEVICE_COOKIE = '__Host-pappu_device' as const;
 
 // ---- Errors ---------------------------------------------------------------
 export const errorResponseSchema = z.object({
@@ -89,6 +91,8 @@ export const publicUserSchema = z.object({
   email: z.string(),
   displayName: z.string(),
   createdAt: z.string(),
+  /** F2.3: when the password was last reset with a recovery code; shown until the owner acknowledges it. */
+  recoveryNoticeAt: z.string().nullable().optional(),
 });
 export type PublicUser = z.infer<typeof publicUserSchema>;
 
@@ -114,6 +118,34 @@ export const sessionInfoSchema = z.object({
 export type SessionInfo = z.infer<typeof sessionInfoSchema>;
 export const sessionsResponseSchema = z.object({ sessions: z.array(sessionInfoSchema) });
 export type SessionsResponse = z.infer<typeof sessionsResponseSchema>;
+
+// ---- Trusted devices and recovery (F2.3) ---------------------------------
+export const deviceInfoSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string(),
+  expiresAt: z.string(),
+  current: z.boolean(),
+});
+export type DeviceInfo = z.infer<typeof deviceInfoSchema>;
+export const devicesResponseSchema = z.object({ devices: z.array(deviceInfoSchema) });
+
+export const recoveryStatusSchema = z.object({
+  generatedAt: z.string().nullable(),
+  total: z.number().int().nonnegative(),
+  remaining: z.number().int().nonnegative(),
+});
+export type RecoveryStatus = z.infer<typeof recoveryStatusSchema>;
+/** Returned ONCE, at generation. */
+export const recoveryCodesResponseSchema = z.object({ codes: z.array(z.string()), generatedAt: z.string() });
+
+export const recoverRequestSchema = z.object({
+  email: emailSchema,
+  code: z.string().min(1).max(64),
+  newPassword: passwordSchema,
+});
+export type RecoverRequest = z.infer<typeof recoverRequestSchema>;
 
 /** includeCurrent=false signs out every OTHER device; true also ends this one. */
 export const revokeAllSessionsRequestSchema = z.object({ includeCurrent: z.boolean() });

@@ -71,7 +71,7 @@ export async function createSession(
   userId: string,
   policy: SessionPolicy,
   now: Date,
-  options: { deviceLabel: string; rotatedFrom?: string | null; lineageId?: string | null },
+  options: { deviceLabel: string; rotatedFrom?: string | null; lineageId?: string | null; deviceId?: string | null },
 ): Promise<NewSession> {
   const current = keys[0];
   if (!current) throw new Error('no session key configured');
@@ -82,9 +82,9 @@ export async function createSession(
   // A new session starts its own lineage, unless it replaces this browser's session of the same user (sign-in again),
   // in which case it continues that lineage (migration 0007, N2).
   await db.run(
-    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId],
+    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId, options.deviceId ?? null],
   );
   return { token, sessionId, expiresAt };
 }
@@ -99,6 +99,7 @@ interface SessionRow {
   last_seen_at: string | null;
   auth_time: string | null;
   lineage_id: string | null;
+  device_id: string | null;
 }
 
 /** Idle clock: last authenticated use, or creation for a session that predates last_seen_at. */
@@ -135,7 +136,7 @@ export async function resolveSession(
   if (keys.length === 0 || !TOKEN_PATTERN.test(token)) return null;
   const hashes = await Promise.all(keys.map(async (key) => ({ id: key.id, hash: await hashToken(key.secret, token) })));
   const rows = await db.all<SessionRow>(
-    `SELECT id, user_id, expires_at, created_at, key_version, token_hash, last_seen_at, auth_time, lineage_id FROM sessions
+    `SELECT id, user_id, expires_at, created_at, key_version, token_hash, last_seen_at, auth_time, lineage_id, device_id FROM sessions
      WHERE token_hash IN (${hashes.map(() => '?').join(', ')})`,
     hashes.map((h) => h.hash),
   );
@@ -158,6 +159,7 @@ export async function resolveSession(
     authTime: Number.isFinite(authTime) ? authTime : 0,
     expiresAt: new Date(effectiveExpiryMs(row, policy)).toISOString(),
     lineageId: row.lineage_id ?? row.id,
+    deviceId: row.device_id ?? null,
   };
 }
 
@@ -197,8 +199,8 @@ function rotationInsert(
   onlyIf: { sql: string; params: SqlValue[] } | null,
 ): SqlStatement {
   return {
-    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id)
-          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id)
+    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id)
+          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id), device_id
           FROM sessions WHERE id = ? AND user_id = ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
     params: [sessionId, tokenHash, ts, keyId, ts, ts, old.sessionId, old.userId, ...(onlyIf?.params ?? [])],
   };
@@ -261,7 +263,7 @@ export type PasswordChangeOutcome =
 export async function changePasswordAtomically(
   db: Database,
   keys: readonly SessionKey[],
-  current: { sessionId: string; userId: string },
+  current: { sessionId: string; userId: string; deviceId?: string | null },
   hashes: { verified: string; next: string },
   now: Date,
 ): Promise<PasswordChangeOutcome> {
@@ -286,6 +288,12 @@ export async function changePasswordAtomically(
       params: [auditId, current.userId, JSON.stringify({ revokedSessions: revokedOthers }), ts, ...applied.params],
     },
     rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
+    // F2.3: every trusted device except the one this change is made from is revoked, in the same batch.
+    {
+      sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'password_change'
+            WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR id <> ?) AND ${applied.sql}`,
+      params: [ts, current.userId, current.deviceId ?? null, current.deviceId ?? null, ...applied.params],
+    },
     {
       sql: `DELETE FROM sessions WHERE user_id = ? AND id <> ? AND ${applied.sql}`,
       params: [current.userId, sessionId, ...applied.params],

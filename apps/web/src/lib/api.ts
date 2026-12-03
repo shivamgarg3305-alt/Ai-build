@@ -8,8 +8,13 @@ import {
   healthResponseSchema,
   meResponseSchema,
   respondResponseSchema,
+  devicesResponseSchema,
+  recoveryCodesResponseSchema,
+  recoveryStatusSchema,
   revokeAllSessionsResponseSchema,
   sessionsResponseSchema,
+  type DeviceInfo,
+  type RecoveryStatus,
   type AiStatus,
   type AuthSessionResponse,
   type ConversationMessage,
@@ -211,6 +216,26 @@ export const revokeSession = (id: string): Promise<void> => apiRequest<void>(`/a
 /** Sensitive: may fail with reauth_required (403). includeCurrent=false signs out every other device. */
 export const revokeAllSessions = async (includeCurrent: boolean): Promise<number> =>
   (await apiRequest('/auth/sessions/revoke-all', { method: 'POST', body: { includeCurrent }, schema: revokeAllSessionsResponseSchema })).revoked;
+
+// ---- trusted devices (F2.3) ---------------------------------------------------------------------------------------
+export const fetchDevices = async (signal?: AbortSignal): Promise<DeviceInfo[]> =>
+  (await apiRequest('/auth/devices', { schema: devicesResponseSchema, signal })).devices;
+
+/** Another device: sensitive, may fail with reauth_required (403). This browser's own device: never needs it. */
+export const revokeDevice = (id: string): Promise<void> => apiRequest<void>(`/auth/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// ---- recovery codes (F2.3) ----------------------------------------------------------------------------------------
+export const fetchRecoveryStatus = (signal?: AbortSignal): Promise<RecoveryStatus> => apiRequest('/auth/recovery-codes', { schema: recoveryStatusSchema, signal });
+
+/** Sensitive: may fail with reauth_required (403). The codes are returned ONCE; this app never stores them. */
+export const generateRecoveryCodes = async (): Promise<string[]> =>
+  (await apiRequest('/auth/recovery-codes', { method: 'POST', schema: recoveryCodesResponseSchema })).codes;
+
+/** Resets a forgotten password with a recovery code; the server signs this browser in (a new session cookie). */
+export const recoverAccount = (email: string, code: string, newPassword: string): Promise<AuthSessionResponse> =>
+  trackRotation(apiRequest('/auth/recover', { method: 'POST', body: { email, code, newPassword }, schema: authSessionResponseSchema, auth: false }));
+
+export const acknowledgeRecoveryNotice = (): Promise<void> => apiRequest<void>('/auth/recovery-notice/acknowledge', { method: 'POST' });
 
 // ---- assistant ---------------------------------------------------------------------------------------------------
 export const fetchAiStatus = (signal?: AbortSignal): Promise<AiStatus> => apiRequest('/assistant/ai/status', { schema: aiStatusSchema, signal });

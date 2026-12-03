@@ -344,7 +344,8 @@ test('re-authentication boundary in the UI: revoking another device asks for the
   expect(changed.changes).toBe(1);
 
   await page.goto('/settings');
-  const items = page.locator('.session-item');
+  // The Devices panel's own list (the Trusted browsers panel below uses the same item style).
+  const items = page.locator('.panel').filter({ hasText: 'Devices signed in to PAPPU' }).locator('.session-item');
   await expect(items).toHaveCount(2);
   await page.getByRole('button', { name: 'Sign out Chrome on Windows' }).click();
   const form = page.getByRole('form', { name: 'Confirm with your password' });
@@ -365,6 +366,43 @@ test('re-authentication boundary in the UI: revoking another device asks for the
   await expect(otherPage.getByRole('heading', { name: 'Sign in', level: 1 })).toBeVisible();
   await other.close();
   await expectClean('re-authentication');
+});
+
+test('F2.3: a sign-in makes the browser a trusted device (HttpOnly cookie); trusted browsers and recovery codes work with no CSP violation', async ({ browser }) => {
+  const ctx = await browser.newContext({ baseURL: APP_ORIGIN });
+  await ctx.addInitScript(COLLECTOR);
+  const p = await ctx.newPage();
+  await p.goto('/');
+  await p.getByLabel('Email').fill(OWNER.email);
+  await p.getByLabel('Password').fill(OWNER.password);
+  await p.getByRole('button', { name: 'Sign in' }).click();
+  await expect(p.getByRole('heading', { name: 'Conversation', level: 1 })).toBeVisible();
+
+  const device = (await ctx.cookies(APP_ORIGIN)).filter((c) => c.name === '__Host-pappu_device');
+  expect(device).toHaveLength(1);
+  expect(device[0]).toMatchObject({ httpOnly: true, secure: true, sameSite: 'Strict', path: '/', domain: 'localhost' });
+  expect(device[0]!.value).toMatch(/^[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/);
+  expect(await p.evaluate(() => ({ cookie: document.cookie, local: localStorage.length, session: sessionStorage.length }))).toEqual({ cookie: '', local: 0, session: 0 });
+
+  await p.goto('/settings');
+  const trusted = p.locator('.panel').filter({ hasText: 'Browsers you have signed in on' });
+  await expect(trusted.getByText('This browser')).toBeVisible();
+  // Recovery codes: generated in the browser (this session's password proof is fresh), shown once, then hidden.
+  const recovery = p.locator('.panel').filter({ hasText: /recovery codes|codes unused/i });
+  await recovery.getByRole('button', { name: /Generate (recovery|new) codes/ }).first().click();
+  const confirm = p.getByRole('alertdialog', { name: 'Replace your recovery codes?' });
+  if (await confirm.isVisible().catch(() => false)) await confirm.getByRole('button', { name: 'Generate new codes' }).click();
+  const codes = p.getByRole('region', { name: 'Your new recovery codes' });
+  await expect(codes.locator('li')).toHaveCount(10);
+  const first = (await codes.locator('li').first().textContent())!;
+  expect(first).toMatch(/^[0-9A-HJKMNP-TV-Z]{5}(-[0-9A-HJKMNP-TV-Z]{5}){3}$/);
+  expect(await p.evaluate(() => localStorage.length + sessionStorage.length)).toBe(0);
+  await codes.getByRole('button', { name: 'I have saved these codes' }).click();
+  await expect(p.getByText(first)).toHaveCount(0);
+  await expect(recovery.getByText(/10 of 10 codes unused/)).toBeVisible();
+  await p.waitForTimeout(150);
+  expect(await p.evaluate(() => window.__csp)).toEqual([]);
+  await ctx.close();
 });
 
 test('signing out deletes the cookie, and the old token no longer works anywhere', async ({ playwright }) => {

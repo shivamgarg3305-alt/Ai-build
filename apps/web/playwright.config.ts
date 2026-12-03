@@ -29,6 +29,7 @@ const serverEnv: Record<string, string> = {
   STORAGE_DIR: join(DB_DIR, 'storage'),
   SESSION_SECRET: 'e2e-synthetic-session-secret-'.padEnd(48, 's'),
   THROTTLE_KEYS: `t1:${'e2e-synthetic-throttle-key-'.padEnd(48, 't')}`,
+  DEVICE_KEYS: `d1:${'e2e-synthetic-device-key-'.padEnd(48, 'd')}`,
   BOOTSTRAP_TOKEN,
   AI_ENABLED: 'false',
 };

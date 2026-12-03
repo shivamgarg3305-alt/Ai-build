@@ -59,10 +59,13 @@ function parseSetCookie(header: string) {
 describe('session cookie (F2.2)', () => {
   it('is issued with exactly the approved attributes on registration and sign-in, and the body carries no token', async () => {
     const { app } = setup();
-    for (const res of [await registerRes(app), await loginRes(app)]) {
+    for (const [label, res] of [['register', await registerRes(app)], ['login', await loginRes(app)]] as const) {
       expect(res.status).toBeLessThan(300);
-      const cookies = res.headers.getSetCookie();
-      expect(cookies).toHaveLength(1);
+      // Registration sets the session cookie only; a sign-in also registers the browser as a trusted device (F2.3),
+      // whose cookie has the same attributes (checked in f23-devices-recovery.test.ts).
+      const all = res.headers.getSetCookie().map((h) => parseSetCookie(h).name).sort();
+      expect(all, label).toEqual(label === 'register' ? ['__Host-pappu_session'] : ['__Host-pappu_device', '__Host-pappu_session']);
+      const cookies = res.headers.getSetCookie().filter((h) => h.startsWith('__Host-pappu_session='));
       const c = parseSetCookie(cookies[0]!);
       expect(c.name).toBe('__Host-pappu_session');
       expect(c.value).toMatch(/^[A-Za-z0-9_-]{43}$/);
@@ -196,7 +199,7 @@ describe('CSRF protection: Origin plus X-PAPPU-Request on every state-changing r
     const ok = await loginRes(app);
     expect(ok.status).toBe(200); // 30 refused requests did not push the account into a wait
     const audit = await db.first<{ metadata: string }>("SELECT metadata FROM audit_logs WHERE event = 'auth.login'");
-    expect(JSON.parse(audit!.metadata)).toEqual({ priorFailures: 3, rotated: false });
+    expect(JSON.parse(audit!.metadata)).toEqual({ priorFailures: 3, rotated: false, trustedDevice: false });
   });
 });
 
@@ -445,7 +448,7 @@ describe('device and session visibility, and revocation', () => {
     expect(parseSetCookie(all.headers.getSetCookie()[0]!).attributes.get('max-age')).toBe('0');
     for (const t of [b.current, b.phone, b.other]) expect((await me(b.app, t)).status).toBe(401);
     const audit = await b.db.first<{ metadata: string }>("SELECT metadata FROM audit_logs WHERE event = 'auth.sessions_revoked'");
-    expect(JSON.parse(audit!.metadata)).toEqual({ revoked: 3, includeCurrent: true });
+    expect(JSON.parse(audit!.metadata)).toEqual({ revoked: 3, includeCurrent: true, devicesRevoked: 2 }); // F2.3: the 2 signed-in browsers' devices
   });
 
   it('validates the revoke-all body', async () => {

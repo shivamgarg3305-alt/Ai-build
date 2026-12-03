@@ -1,6 +1,8 @@
 import { AiStatusCard } from '../components/AiStatusCard';
 import { HealthCard } from '../components/HealthCard';
+import { RecoveryCodesCard } from '../components/RecoveryCodesCard';
 import { SessionsCard } from '../components/SessionsCard';
+import { TrustedDevicesCard } from '../components/TrustedDevicesCard';
 import { useAuth } from '../hooks/useAuth';
 
 export function SettingsPage() {
@@ -16,6 +18,10 @@ export function SettingsPage() {
       <HealthCard />
       <h2 className="section-title section-gap">Devices</h2>
       <SessionsCard />
+      <h2 className="section-title section-gap">Trusted browsers</h2>
+      <TrustedDevicesCard />
+      <h2 className="section-title section-gap">Recovery codes</h2>
+      <RecoveryCodesCard />
       <h2 className="section-title section-gap">Account</h2>
       <div className="panel">
         {state.status === 'signedIn' ? <p className="hint">Signed in as {state.user.displayName} ({state.user.email}).</p> : null}

@@ -7,6 +7,7 @@ interface UserRow {
   display_name: string;
   password_hash: string;
   created_at: string;
+  recovery_notice_at?: string | null;
 }
 
 const toPublic = (row: UserRow): PublicUser => ({
@@ -14,6 +15,7 @@ const toPublic = (row: UserRow): PublicUser => ({
   email: row.email,
   displayName: row.display_name,
   createdAt: row.created_at,
+  recoveryNoticeAt: row.recovery_notice_at ?? null,
 });
 
 /**

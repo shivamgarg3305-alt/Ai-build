@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import type { PublicUser } from '@assistant/shared';
-import { ApiError, fetchMe, login, logout, register } from '../lib/api';
+import { ApiError, acknowledgeRecoveryNotice, fetchMe, login, logout, recoverAccount, register } from '../lib/api';
 import { onUnauthorized } from '../lib/session';
 
 export type AuthState =
@@ -14,6 +14,10 @@ interface AuthContextValue {
   signIn(email: string, password: string): Promise<void>;
   signUp(email: string, displayName: string, password: string, bootstrapToken: string): Promise<void>;
   signOut(): Promise<void>;
+  /** Resets a forgotten password with a recovery code, and signs in (F2.3). */
+  recover(email: string, code: string, newPassword: string): Promise<void>;
+  /** Hides the "password was reset with a recovery code" notice (F2.3). */
+  acknowledgeRecovery(): Promise<void>;
   recheck(): void;
 }
 
@@ -60,8 +64,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setState({ status: 'signedOut' });
   }, []);
 
+  const recover = useCallback(async (email: string, code: string, newPassword: string) => {
+    const session = await recoverAccount(email, code, newPassword);
+    setState({ status: 'signedIn', user: session.user });
+  }, []);
+
+  const acknowledgeRecovery = useCallback(async () => {
+    await acknowledgeRecoveryNotice();
+    setState((current) => (current.status === 'signedIn' ? { status: 'signedIn', user: { ...current.user, recoveryNoticeAt: null } } : current));
+  }, []);
+
   const recheck = useCallback(() => setAttempt((n) => n + 1), []);
-  const value = useMemo(() => ({ state, signIn, signUp, signOut, recheck }), [state, signIn, signUp, signOut, recheck]);
+  const value = useMemo(
+    () => ({ state, signIn, signUp, signOut, recover, acknowledgeRecovery, recheck }),
+    [state, signIn, signUp, signOut, recover, acknowledgeRecovery, recheck],
+  );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 

@@ -11,7 +11,7 @@ import { SqliteDatabase } from '../src/db/sqlite';
 import type { Database } from '../src/db/types';
 import { loadConfig } from '../src/env';
 import { createLogger } from '../src/logger';
-import { BOOTSTRAP, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson, sessionTokenOf } from './helpers';
+import { BOOTSTRAP, DEVICE_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson, sessionTokenOf } from './helpers';
 
 // F2.1 security acceptance tests. Everything runs against the real routes, real SQLite and real WebCrypto; time
 // moves through the injected clock, client addresses through the test-only x-test-ip header.
@@ -20,7 +20,7 @@ import { BOOTSTRAP, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, c
 vi.setConfig({ testTimeout: 30_000 });
 const OWNER = 'owner@example.test';
 /** Explicit keys, as every non-test environment requires. */
-const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}` };
+const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
 const START = Date.parse('2026-12-01T00:00:00.000Z');
 const temps: string[] = [];
 afterEach(() => {
@@ -159,7 +159,7 @@ describe('migration 0004 owner backfill', () => {
     copyFileSync(join(MIGRATIONS_DIR, '0005_sessions.sql'), join(dir, '0005_sessions.sql'));
     migrateSqlite(db, dir);
     // F2.2.1 (0007): an existing session starts its own rotation lineage.
-    for (const f of ['0006_session_absolute_cap.sql', '0007_session_lineage.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    for (const f of ['0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     migrateSqlite(db, dir);
     expect(await db.all('SELECT id, lineage_id FROM sessions')).toEqual([{ id: 's1', lineage_id: 's1' }]);
     const migrated = await db.first<{ created_at: string; last_seen_at: string; auth_time: string; device_label: string | null }>('SELECT created_at, last_seen_at, auth_time, device_label FROM sessions');
@@ -273,16 +273,22 @@ describe('login throttling', () => {
     expect((await login(app, OWNER, PASSWORD, '192.0.2.70')).status).toBe(200);
   });
 
-  it('engages the global valve above the threshold: unknown devices wait 5 s between failures per address, others are not locked out', async () => {
+  it('engages the global valve above the threshold: unknown devices wait 5 s per address and share one global slot per second (F2.3); nobody is locked out', async () => {
     const { app, db, clock, services } = setup();
     await register(app);
     services.config.authThrottle.global.threshold = 3; // the default is 300; scaled down so the test stays small
     for (let i = 0; i < 4; i++) expect((await login(app, `g${i}@example.test`, 'wrong', `172.16.0.${i}`)).status).toBe(401);
     const spaced = await login(app, 'g9@example.test', 'wrong', '172.16.0.1');
     expect(spaced.status).toBe(429);
-    expect(spaced.headers.get('retry-after')).toBe('5');
-    expect((await login(app, OWNER, PASSWORD, '172.16.9.9')).status).toBe(200); // a fresh address is not blocked
-    clock.advance(5_000);
+    expect(spaced.headers.get('retry-after')).toBe('5'); // F2.1: per-address spacing
+    // F2.3 aggregate cap: the 4th attempt took the one global slot for unknown devices; a fresh address (here the owner
+    // on a browser that is not a trusted device) waits for the next slot (1 s), then gets in.
+    const held = await login(app, OWNER, PASSWORD, '172.16.9.9');
+    expect(held.status).toBe(429);
+    expect(held.headers.get('retry-after')).toBe('1');
+    clock.advance(1_000);
+    expect((await login(app, OWNER, PASSWORD, '172.16.9.9')).status).toBe(200);
+    clock.advance(4_000); // 5 s after the address's last attempt, and the global slot is free again
     expect((await login(app, 'g9@example.test', 'wrong', '172.16.0.1')).status).toBe(401);
     const valve = await db.all("SELECT event FROM audit_logs WHERE event = 'auth.global_valve_engaged'");
     expect(valve).toHaveLength(1); // audited once per window
@@ -461,7 +467,7 @@ describe('versioned session keys', () => {
   const NEW = 'new-session-key-'.padEnd(48, 'n');
 
   it('parses SESSION_KEYS strictly', () => {
-    const T = { THROTTLE_KEYS: `t1:${THROTTLE_SECRET}` };
+    const T = { THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
     expect(loadConfig({ ...T, SESSION_KEYS: `v2:${NEW},v1:${SECRET}` }).sessionKeys.map((k) => k.id)).toEqual(['v2', 'v1']);
     expect(loadConfig({ ...T, SESSION_SECRET: SECRET }).sessionKeys).toEqual([{ id: 'v1', secret: SECRET }]);
     expect(() => loadConfig({ ...T, SESSION_KEYS: `v2:${NEW}`, SESSION_SECRET: SECRET })).toThrow(/set one, not both/);
@@ -577,7 +583,7 @@ describe('throttle-key lifecycle (THROTTLE_KEYS, independent of session keys)', 
     expect(test.throttleKeys).toHaveLength(1);
     // Explicit keys work everywhere and are never ephemeral.
     for (const env of ['production', 'development', 'test']) {
-      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, APP_ORIGIN: 'https://pappu.example.test' });
+      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, APP_ORIGIN: 'https://pappu.example.test' });
       expect(c.throttleKeysEphemeral).toBe(false);
       expect(c.throttleKeys).toEqual([{ id: 't1', secret: THROTTLE_SECRET }]);
     }
@@ -632,8 +638,8 @@ describe('atomic admission under database latency', () => {
   });
 });
 
-describe('global valve: what it does and does not constrain', () => {
-  it('under a distributed attack, bounds guesses against the owner (account throttle) but NOT aggregate attempts across many addresses', async () => {
+describe('global valve: what it constrains (F2.3: aggregate cap)', () => {
+  it('under a distributed attack, bounds guesses against the owner (account throttle) AND aggregate attempts across many addresses', async () => {
     const { app, db, services } = setup();
     await register(app);
     services.config.authThrottle.global.threshold = 10; // scaled down from 300
@@ -645,12 +651,12 @@ describe('global valve: what it does and does not constrain', () => {
     const ownerGuesses = await Promise.all(Array.from({ length: 200 }, (_, i) => login(app, OWNER, `guess-${i}`, `172.20.${i >> 8}.${i & 255}`)));
     const ownerAdmitted = ownerGuesses.filter((r) => r.status === 401).length;
     expect(await db.all("SELECT id FROM audit_logs WHERE event = 'auth.global_valve_engaged'")).toHaveLength(1);
-    // Characterisation of the CURRENT behaviour (an aggregate cap is an open owner decision):
-    expect(admitted).toBe(200); // every fresh address reached password verification: aggregate NOT capped
-    expect(derive.mock.calls.length).toBeGreaterThanOrEqual(200); // and each cost one PBKDF2 derivation
-    // Guessing against the owner stays bounded by the account throttle even in a fully parallel burst: admission
-    // reserves each attempt atomically BEFORE verification, so at most 5 free + 1 attempt reach PBKDF2.
-    expect(ownerAdmitted).toBeGreaterThanOrEqual(1);
+    // F2.3 closes the gap F2.1 documented (then: all 200 fresh addresses reached PBKDF2). Now, at one instant, only the
+    // threshold (10) plus ONE aggregate slot are admitted, however many addresses and made-up accounts are used.
+    expect(admitted).toBe(11);
+    expect(derive.mock.calls.length).toBeLessThan(200);
+    // The burst against the owner arrives while the aggregate slot is taken: none of it reaches PBKDF2 at this
+    // instant (the account throttle would bound it to 5 free + 1 in any case).
     expect(ownerAdmitted).toBeLessThanOrEqual(6);
   });
 });

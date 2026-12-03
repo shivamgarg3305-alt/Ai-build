@@ -186,7 +186,7 @@ describe('R3: detailed health is for the owner only', () => {
     for (const f of ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     migrateSqlite(db, dir);
     await db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('a', 'a@example.test', 'A', 'x'), ('b', 'b@example.test', 'B', 'x')");
-    for (const f of ['0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    for (const f of ['0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     migrateSqlite(db, dir);
     expect(await db.all('SELECT * FROM owner_binding')).toEqual([]);
     const { app, services, clock } = setup({ db });
@@ -237,7 +237,7 @@ describe('R4: no session outlives the 30-day absolute limit, including legacy se
   });
 
   it('at runtime, an 80-day legacy session is valid until created + 30 days and refused after, even without 0006', async () => {
-    const { db } = await legacyDatabase(['0007_session_lineage.sql']); // 0006 NOT applied: the runtime cap alone must hold
+    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql']); // 0006 NOT applied: the runtime cap alone must hold
     const { app, clock, services } = setup({ db });
     await register(app);
     const owner = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding'))!.user_id;
@@ -259,7 +259,7 @@ describe('R4: no session outlives the 30-day absolute limit, including legacy se
   });
 
   it('rotating a legacy session cannot carry its old expiry forward', async () => {
-    const { db } = await legacyDatabase(['0007_session_lineage.sql']);
+    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql']);
     const { app, clock } = setup({ db });
     await register(app);
     const owner = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding'))!.user_id;
@@ -378,7 +378,8 @@ describe('password change: one prompt (the current password), one atomic batch',
     db.batch = original;
     expect(res.status).toBe(204);
     // One atomic batch, nothing outside it: password, its audit entry (N1), rotation insert, revocation.
-    expect(batches).toEqual([['UPDATE', 'INSERT', 'INSERT', 'DELETE']]);
+    // F2.3 adds the revocation of every other trusted device (an UPDATE) to the same batch.
+    expect(batches).toEqual([['UPDATE', 'INSERT', 'INSERT', 'UPDATE', 'DELETE']]);
     const fresh = sessionTokenOf(res)!;
     expect((await me(app, fresh)).status).toBe(200);
     expect((await me(app, token)).status).toBe(401);

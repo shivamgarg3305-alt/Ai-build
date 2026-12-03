@@ -142,6 +142,7 @@ describe('the Cloudflare Worker entry (local, with a stand-in assets binding)', 
       NODE_ENV: 'production',
       SESSION_SECRET: 'worker-test-secret-'.padEnd(48, 'w'),
       THROTTLE_KEYS: `t1:${'worker-throttle-'.padEnd(48, 't')}`,
+      DEVICE_KEYS: `d1:${'worker-device-'.padEnd(48, 'd')}`,
       APP_ORIGIN: 'https://pappu.example.test',
       DB: {} as never, // not touched by these requests
       ASSETS: {

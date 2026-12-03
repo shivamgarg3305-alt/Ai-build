@@ -117,8 +117,9 @@ describe('auth API', () => {
     const rows = await db.all<{ event: string; metadata: string }>('SELECT event, metadata FROM audit_logs ORDER BY rowid');
     // F2.1: individual failures go to logs only; audit rows record state transitions, and the successful sign-in
     // records how many failures preceded it.
-    expect(rows.map((r) => r.event)).toEqual(['auth.register', 'auth.login', 'auth.logout']);
-    expect(JSON.parse(rows[1]!.metadata)).toEqual({ priorFailures: 1, rotated: false });
+    // F2.3: the first successful sign-in from a browser registers it as a trusted device.
+    expect(rows.map((r) => r.event)).toEqual(['auth.register', 'auth.device_registered', 'auth.login', 'auth.logout']);
+    expect(JSON.parse(rows[2]!.metadata)).toEqual({ priorFailures: 1, rotated: false, trustedDevice: false });
     expect(JSON.stringify(rows)).not.toContain('wrong-password-1');
   });
 
