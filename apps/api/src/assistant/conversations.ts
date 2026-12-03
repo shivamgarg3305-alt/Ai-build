@@ -1,17 +1,28 @@
-// Server-owned conversations (F2.4).
+// Server-owned conversations (F2.4) and their synchronisation foundation (F4).
 //
 // Every function takes the owner's user id from the server-side session and scopes EVERY statement by it, including
 // nested records (messages carry their own user_id and are matched on both the conversation and the owner). A
 // conversation that does not exist and one that belongs to another owner are indistinguishable to the caller: both
 // read as null / false, and the routes turn both into the same 404 with no data. Migration 0009 is the second layer:
 // its triggers refuse a message whose owner differs from its conversation's, and any change of ownership.
+//
+// F4: every message has a server-assigned, per-conversation sequence number (`seq`, migration 0013). It is the
+// authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
+// numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
 import type { StoredMessage } from '@assistant/shared';
 import type { Database, SqlStatement } from '../db/types';
 
 export interface ConversationRow {
   id: string;
+  title: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ConversationSummary extends ConversationRow {
+  messageCount: number;
+  /** Highest sequence number in the conversation (0 when empty): what a fully synced device has seen. */
+  lastSeq: number;
 }
 
 export interface HistoryMessage {
@@ -19,7 +30,14 @@ export interface HistoryMessage {
   content: string;
 }
 
-const CONVERSATION_COLUMNS = 'id, created_at AS createdAt, updated_at AS updatedAt';
+const CONVERSATION_COLUMNS = 'id, title, created_at AS createdAt, updated_at AS updatedAt';
+export const TITLE_MAX_CHARS = 80;
+
+/** A title from the first message: one line, at most TITLE_MAX_CHARS characters. */
+export function titleFrom(message: string): string {
+  const line = message.replace(/\s+/g, ' ').trim();
+  return line.length <= TITLE_MAX_CHARS ? line : `${line.slice(0, TITLE_MAX_CHARS - 1).trimEnd()}…`;
+}
 
 /** The owner's conversation with this id, or null (also when it belongs to someone else). */
 export async function findConversation(db: Database, userId: string, id: string): Promise<ConversationRow | null> {
@@ -37,6 +55,18 @@ export async function latestConversation(db: Database, userId: string): Promise<
   );
 }
 
+/** The owner's conversations, most recently active first. */
+export async function listConversations(db: Database, userId: string, limit: number): Promise<ConversationSummary[]> {
+  return db.all<ConversationSummary>(
+    `SELECT c.id, c.title, c.created_at AS createdAt, c.updated_at AS updatedAt,
+            (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS messageCount,
+            (SELECT COALESCE(MAX(m.seq), 0) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS lastSeq
+     FROM conversations c WHERE c.user_id = ? AND c.archived_at IS NULL
+     ORDER BY c.updated_at DESC, c.rowid DESC LIMIT ?`,
+    [userId, limit],
+  );
+}
+
 /**
  * The last `limit` user/assistant messages of the owner's conversation, oldest first, and how many exist in total
  * (so the caller can say honestly how many were left out).
@@ -45,21 +75,48 @@ export async function loadHistory(db: Database, userId: string, conversationId: 
   const where = "conversation_id = ? AND user_id = ? AND role IN ('user', 'assistant')";
   const total = (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM messages WHERE ${where}`, [conversationId, userId]))?.n ?? 0;
   const rows = await db.all<HistoryMessage>(
-    `SELECT role, content FROM messages WHERE ${where} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    `SELECT role, content FROM messages WHERE ${where} ORDER BY seq DESC LIMIT ?`,
     [conversationId, userId, limit],
   );
   return { total, messages: rows.reverse() };
 }
 
-/** Every user/assistant message of the owner's conversation, oldest first, as the owner sees them. */
+interface MessageRow {
+  id: string;
+  seq: number;
+  role: 'user' | 'assistant';
+  content: string;
+  createdAt: string;
+  metadata: string;
+}
+
+const toStored = ({ metadata, ...m }: MessageRow): StoredMessage => ({ ...m, complete: completeOf(metadata) });
+
+/** The last `limit` user/assistant messages of the owner's conversation, in sequence order. */
 export async function listMessages(db: Database, userId: string, conversationId: string, limit: number): Promise<StoredMessage[]> {
-  const rows = await db.all<{ id: string; role: 'user' | 'assistant'; content: string; createdAt: string; metadata: string }>(
-    `SELECT id, role, content, created_at AS createdAt, metadata FROM messages
+  const rows = await db.all<MessageRow>(
+    `SELECT id, seq, role, content, created_at AS createdAt, metadata FROM messages
      WHERE conversation_id = ? AND user_id = ? AND role IN ('user', 'assistant')
-     ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+     ORDER BY seq DESC LIMIT ?`,
     [conversationId, userId, limit],
   );
-  return rows.reverse().map(({ metadata, ...m }) => ({ ...m, complete: completeOf(metadata) }));
+  return rows.reverse().map(toStored);
+}
+
+/**
+ * F4 delta sync: the owner's messages with seq > `after`, in order, at most `limit`. `hasMore` tells the device to ask
+ * again from the last seq it received. Idempotent and safe to repeat: the same cursor always returns the same messages.
+ */
+export async function messagesAfter(db: Database, userId: string, conversationId: string, after: number, limit: number): Promise<{ messages: StoredMessage[]; lastSeq: number; hasMore: boolean }> {
+  const rows = await db.all<MessageRow>(
+    `SELECT id, seq, role, content, created_at AS createdAt, metadata FROM messages
+     WHERE conversation_id = ? AND user_id = ? AND seq > ? AND role IN ('user', 'assistant')
+     ORDER BY seq LIMIT ?`,
+    [conversationId, userId, after, limit + 1],
+  );
+  const page = rows.slice(0, limit);
+  const lastSeq = (await db.first<{ n: number }>('SELECT COALESCE(MAX(seq), 0) AS n FROM messages WHERE conversation_id = ? AND user_id = ?', [conversationId, userId]))?.n ?? 0;
+  return { messages: page.map(toStored), lastSeq, hasMore: rows.length > limit };
 }
 
 function completeOf(metadata: string): boolean {
@@ -77,38 +134,74 @@ export interface Exchange {
   create: boolean;
   userMessage: string;
   reply: { content: string; metadata: Record<string, unknown> };
+  /** F4: the idempotency claim this exchange completes (exchange_requests). Only the current claim holder can store. */
+  request?: { id: string; claim: string; context: Record<string, number> };
+}
+
+export interface StoredExchange {
+  userMessageId: string;
+  replyId: string;
+  userSeq: number;
+  replySeq: number;
 }
 
 /**
- * Stores one answered exchange (the owner's message and the reply) in ONE atomic batch. Every insert is conditional on
- * the conversation belonging to this owner, so a conversation deleted meanwhile, or one that is not the owner's,
- * receives nothing. Returns the stored ids, or null when nothing was stored.
+ * Stores one answered exchange (the owner's message and the reply) in ONE atomic batch, with consecutive sequence
+ * numbers. Every insert is conditional on the conversation belonging to this owner, and (F4) on this request still
+ * holding its idempotency claim, so a conversation deleted meanwhile, one that is not the owner's, or a request that was
+ * superseded by a retry receives nothing. The request is marked completed in the same batch. Returns the stored ids and
+ * sequence numbers, or null when nothing was stored.
  */
-export async function appendExchange(db: Database, userId: string, exchange: Exchange, now: Date): Promise<{ userMessageId: string; replyId: string } | null> {
+export async function appendExchange(db: Database, userId: string, exchange: Exchange, now: Date): Promise<StoredExchange | null> {
   const ts = now.toISOString();
   const userMessageId = crypto.randomUUID();
   const replyId = crypto.randomUUID();
-  const owned = { sql: 'EXISTS (SELECT 1 FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL)', params: [exchange.conversationId, userId] };
+  const conditions = ['EXISTS (SELECT 1 FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL)'];
+  const params: (string | null)[] = [exchange.conversationId, userId];
+  if (exchange.request) {
+    conditions.push("EXISTS (SELECT 1 FROM exchange_requests WHERE id = ? AND user_id = ? AND claim = ? AND status = 'pending')");
+    params.push(exchange.request.id, userId, exchange.request.claim);
+  }
+  const owned = { sql: conditions.join(' AND '), params };
+  const nextSeq = '(SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conversation_id = ?)';
   const statements: SqlStatement[] = [];
   if (exchange.create) {
-    statements.push({ sql: 'INSERT INTO conversations (id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?)', params: [exchange.conversationId, userId, ts, ts] });
+    statements.push({
+      sql: 'INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+      params: [exchange.conversationId, userId, titleFrom(exchange.userMessage), ts, ts],
+    });
   }
   statements.push(
     {
-      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at)
-            SELECT ?, ?, ?, 'user', ?, '{}', ? WHERE ${owned.sql}`,
-      params: [userMessageId, exchange.conversationId, userId, exchange.userMessage, ts, ...owned.params],
+      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq)
+            SELECT ?, ?, ?, 'user', ?, '{}', ?, ${nextSeq} WHERE ${owned.sql}`,
+      params: [userMessageId, exchange.conversationId, userId, exchange.userMessage, ts, exchange.conversationId, ...owned.params],
     },
     {
-      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at)
-            SELECT ?, ?, ?, 'assistant', ?, ?, ? WHERE ${owned.sql}`,
-      params: [replyId, exchange.conversationId, userId, exchange.reply.content, JSON.stringify(exchange.reply.metadata), ts, ...owned.params],
+      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq)
+            SELECT ?, ?, ?, 'assistant', ?, ?, ?, ${nextSeq} WHERE ${owned.sql}`,
+      params: [replyId, exchange.conversationId, userId, exchange.reply.content, JSON.stringify(exchange.reply.metadata), ts, exchange.conversationId, ...owned.params],
     },
     { sql: 'UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?', params: [ts, exchange.conversationId, userId] },
   );
+  if (exchange.request) {
+    statements.push({
+      sql: `UPDATE exchange_requests SET status = 'completed', conversation_id = ?, user_message_id = ?, reply_message_id = ?, context = ?, updated_at = ?
+            WHERE id = ? AND user_id = ? AND claim = ? AND status = 'pending' AND EXISTS (SELECT 1 FROM messages WHERE id = ? AND user_id = ?)`,
+      params: [exchange.conversationId, userMessageId, replyId, JSON.stringify(exchange.request.context), ts, exchange.request.id, userId, exchange.request.claim, replyId, userId],
+    });
+  }
   await db.batch(statements);
-  const stored = await db.first<{ id: string }>('SELECT id FROM messages WHERE id = ? AND user_id = ?', [replyId, userId]);
-  return stored ? { userMessageId, replyId } : null;
+  const rows = await db.all<{ id: string; seq: number }>('SELECT id, seq FROM messages WHERE id IN (?, ?) AND user_id = ?', [userMessageId, replyId, userId]);
+  const userRow = rows.find((r) => r.id === userMessageId);
+  const replyRow = rows.find((r) => r.id === replyId);
+  return userRow && replyRow ? { userMessageId, replyId, userSeq: userRow.seq, replySeq: replyRow.seq } : null;
+}
+
+/** Renames the owner's conversation (its activity order is unchanged). False when it is not the owner's (or absent). */
+export async function renameConversation(db: Database, userId: string, id: string, title: string): Promise<boolean> {
+  const { changes } = await db.run('UPDATE conversations SET title = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL', [title, id, userId]);
+  return changes > 0;
 }
 
 /** Deletes the owner's conversation and, by cascade, its messages. False when it is not the owner's (or absent). */

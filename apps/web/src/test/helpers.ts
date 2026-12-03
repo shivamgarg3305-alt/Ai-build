@@ -4,6 +4,8 @@ import { vi } from 'vitest';
 export interface Call {
   key: string;
   url: string;
+  /** The query string, e.g. "?after=2&limit=200" (F4). */
+  search: string;
   method: string;
   body: unknown;
   headers: Headers;
@@ -26,7 +28,7 @@ export function mockFetch(routes: Record<string, Handler>) {
     const method = init?.method ?? 'GET';
     const key = `${method} ${url.pathname.replace('/api/v1', '')}`;
     const call: Call = {
-      key, url: url.pathname, method, headers: new Headers(init?.headers), credentials: init?.credentials,
+      key, url: url.pathname, search: url.search, method, headers: new Headers(init?.headers), credentials: init?.credentials,
       body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined, signal: init?.signal,
     };
     calls.push(call);
@@ -62,6 +64,8 @@ let replyCounter = 0;
 export const TEST_CONVERSATION_ID = 'c0ffee00-0000-4000-8000-000000000001';
 export const reply = (text: string, over: Partial<RespondResponse> = {}): RespondResponse => ({
   conversationId: TEST_CONVERSATION_ID,
+  seq: { user: 2 * replyCounter + 1, reply: 2 * replyCounter + 2 },
+  replayed: false,
   message: { id: `reply-${++replyCounter}`, role: 'assistant', content: text },
   complete: true,
   finishReason: 'stop',

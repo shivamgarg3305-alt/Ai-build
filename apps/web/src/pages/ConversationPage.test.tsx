@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+
 import { ConversationPage } from './ConversationPage';
 import { apiError, deferred, json, mockFetch, reply, status, TEST_CONVERSATION_ID } from '../test/helpers';
 
@@ -10,7 +11,7 @@ const sendButton = () => screen.getByRole('button', { name: 'Send' }) as HTMLBut
 const type = (text: string) => fireEvent.change(composer(), { target: { value: text } });
 const readyRoutes = (respond: Parameters<typeof mockFetch>[0][string]) => ({
   'GET /assistant/ai/status': () => json(status()),
-  'GET /assistant/conversations/current': () => json({ conversation: null, messages: [] }),
+  'GET /assistant/conversations': () => json({ conversations: [] }),
   'POST /assistant/respond': respond,
 });
 async function open() {
@@ -106,7 +107,7 @@ describe('Conversation: sending and receiving', () => {
     const call = calls.find((c) => c.key === 'POST /assistant/respond')!;
     expect(call.headers.get('authorization')).toBeNull();
     expect(call.headers.get('x-pappu-request')).toBe('1');
-    expect(call.body).toEqual({ message: 'Good evening' }); // F2.4: no history, no owner id
+    expect(call.body).toEqual({ message: 'Good evening', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) }); // F2.4: no history, no owner id
   });
 
   it('sends only the new message and continues the server-owned conversation by its id', async () => {
@@ -121,8 +122,9 @@ describe('Conversation: sending and receiving', () => {
     await screen.findByText('Reply 2, Sir.');
 
     const bodies = calls.filter((c) => c.key === 'POST /assistant/respond').map((c) => c.body);
-    expect(bodies[0]).toEqual({ message: 'first' });
-    expect(bodies[1]).toEqual({ conversationId: TEST_CONVERSATION_ID, message: 'second' });
+    expect(bodies[0]).toEqual({ message: 'first', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect(bodies[1]).toEqual({ conversationId: TEST_CONVERSATION_ID, message: 'second', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) });
+    expect((bodies[0] as { clientRequestId: string }).clientRequestId).not.toBe((bodies[1] as { clientRequestId: string }).clientRequestId); // a new id per message
   });
 
   it('sends on Enter but not on Shift+Enter', async () => {
@@ -229,7 +231,9 @@ describe('Conversation: errors and retry', () => {
     expect(await screen.findByText('Back again, Sir.')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     const respondCalls = calls.filter((c) => c.key === 'POST /assistant/respond');
-    expect(respondCalls[1]!.body).toEqual({ message: 'Important question' }); // same message, once
+    expect(respondCalls[1]!.body).toEqual({ message: 'Important question', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) }); // same message, once
+    // F4: the retry reuses the FIRST attempt's request id, so the server can never store it twice.
+    expect((respondCalls[1]!.body as { clientRequestId: string }).clientRequestId).toBe((respondCalls[0]!.body as { clientRequestId: string }).clientRequestId);
   });
 
   it('reports a network failure clearly and recovers on retry', async () => {
@@ -288,29 +292,34 @@ describe('Conversation: errors and retry', () => {
 
 describe('Conversation: server-owned history (F2.4)', () => {
   it('shows the stored conversation on open and continues it by id, sending no history', async () => {
-    const stored = {
-      conversation: { id: 'stored-1', createdAt: '2026-11-15T10:00:00.000Z', updatedAt: '2026-11-15T10:00:01.000Z' },
+    const summary = { id: 'stored-1', title: 'Earlier question', createdAt: '2026-11-15T10:00:00.000Z', updatedAt: '2026-11-15T10:00:01.000Z', messageCount: 2, lastSeq: 2 };
+    const delta = {
+      conversationId: 'stored-1', lastSeq: 2, hasMore: false,
       messages: [
-        { id: 'm1', role: 'user', content: 'Earlier question', createdAt: '2026-11-15T10:00:00.000Z', complete: true },
-        { id: 'm2', role: 'assistant', content: 'Earlier answer, Sir.', createdAt: '2026-11-15T10:00:01.000Z', complete: true },
+        { id: 'm1', seq: 1, role: 'user', content: 'Earlier question', createdAt: '2026-11-15T10:00:00.000Z', complete: true },
+        { id: 'm2', seq: 2, role: 'assistant', content: 'Earlier answer, Sir.', createdAt: '2026-11-15T10:00:01.000Z', complete: true },
       ],
     };
-    const { calls } = mockFetch({ ...readyRoutes(() => json(reply('Continued, Sir.', { conversationId: 'stored-1' }))), 'GET /assistant/conversations/current': () => json(stored) });
+    const { calls } = mockFetch({
+      ...readyRoutes(() => json(reply('Continued, Sir.', { conversationId: 'stored-1' }))),
+      'GET /assistant/conversations': () => json({ conversations: [summary] }),
+      'GET /assistant/conversations/stored-1/messages': () => json(delta),
+    });
     await open();
     expect(await screen.findByText('Earlier answer, Sir.')).toBeTruthy();
     type('Next question');
     fireEvent.click(sendButton());
     await screen.findByText('Continued, Sir.');
     const body = calls.find((c) => c.key === 'POST /assistant/respond')!.body;
-    expect(body).toEqual({ conversationId: 'stored-1', message: 'Next question' });
+    expect(body).toEqual({ conversationId: 'stored-1', message: 'Next question', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) });
   });
 
   it('still works when the stored conversation cannot be loaded', async () => {
-    const { calls } = mockFetch({ ...readyRoutes(() => json(reply('Fresh, Sir.'))), 'GET /assistant/conversations/current': () => apiError(500, 'internal_error', 'Something went wrong on the server.') });
+    const { calls } = mockFetch({ ...readyRoutes(() => json(reply('Fresh, Sir.'))), 'GET /assistant/conversations': () => apiError(500, 'internal_error', 'Something went wrong on the server.') });
     await open();
     type('Hello');
     fireEvent.click(sendButton());
     expect(await screen.findByText('Fresh, Sir.')).toBeTruthy();
-    expect(calls.find((c) => c.key === 'POST /assistant/respond')!.body).toEqual({ message: 'Hello' });
+    expect(calls.find((c) => c.key === 'POST /assistant/respond')!.body).toEqual({ message: 'Hello', clientRequestId: expect.stringMatching(/^[0-9a-f]{32}$/) });
   });
 });

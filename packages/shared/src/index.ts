@@ -284,6 +284,11 @@ export type ConversationMessage = z.infer<typeof conversationMessageSchema>;
 export const respondRequestSchema = z.strictObject({
   conversationId: z.string().uuid().optional(),
   message: z.string().trim().min(1).max(MESSAGE_MAX_CHARS),
+  /**
+   * F4: the client's own id for this send, reused on every retry of it. The first request claims it; a retry after
+   * success gets the stored reply back (no second provider call, no duplicate messages). Optional for older clients.
+   */
+  clientRequestId: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
 });
 export type RespondRequest = z.infer<typeof respondRequestSchema>;
 
@@ -315,6 +320,10 @@ export type ResponseTrace = z.infer<typeof responseTraceSchema>;
 export const respondResponseSchema = z.object({
   /** The conversation the exchange was stored in (new when the request named none). */
   conversationId: z.string(),
+  /** F4: the sequence numbers assigned to the owner's message and the reply. */
+  seq: z.object({ user: z.number().int().positive(), reply: z.number().int().positive() }),
+  /** F4: true when this is the stored result of an earlier request with the same clientRequestId. */
+  replayed: z.boolean(),
   message: z.object({ id: z.string(), role: z.literal('assistant'), content: z.string() }),
   /** false when the model stopped early (for example it hit the output limit). Never shown as a finished reply. */
   complete: z.boolean(),
@@ -332,6 +341,8 @@ export type RespondResponse = z.infer<typeof respondResponseSchema>;
 /** A stored message as the owner sees it. Only user and assistant messages are ever returned. */
 export const storedMessageSchema = z.object({
   id: z.string(),
+  /** F4: the server-assigned position in the conversation (1, 2, 3, ...): the order and the sync cursor. */
+  seq: z.number().int().positive(),
   role: z.enum(['user', 'assistant']),
   content: z.string(),
   createdAt: z.string(),
@@ -340,8 +351,31 @@ export const storedMessageSchema = z.object({
 });
 export type StoredMessage = z.infer<typeof storedMessageSchema>;
 
+export const conversationSummarySchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  messageCount: z.number().int().nonnegative(),
+  lastSeq: z.number().int().nonnegative(),
+});
+export type ConversationSummary = z.infer<typeof conversationSummarySchema>;
+export const conversationsResponseSchema = z.object({ conversations: z.array(conversationSummarySchema) });
+export type ConversationsResponse = z.infer<typeof conversationsResponseSchema>;
+
+/** F4 delta sync: messages after a cursor, the conversation's latest seq, and whether more pages follow. */
+export const messagesDeltaResponseSchema = z.object({
+  conversationId: z.string(),
+  messages: z.array(storedMessageSchema),
+  lastSeq: z.number().int().nonnegative(),
+  hasMore: z.boolean(),
+});
+export type MessagesDelta = z.infer<typeof messagesDeltaResponseSchema>;
+
+export const renameConversationRequestSchema = z.strictObject({ title: z.string().trim().min(1).max(80) });
+
 export const conversationResponseSchema = z.object({
-  conversation: z.object({ id: z.string(), createdAt: z.string(), updatedAt: z.string() }).nullable(),
+  conversation: z.object({ id: z.string(), title: z.string().nullable(), createdAt: z.string(), updatedAt: z.string() }).nullable(),
   messages: z.array(storedMessageSchema),
 });
 export type ConversationResponse = z.infer<typeof conversationResponseSchema>;

@@ -8,6 +8,10 @@ import {
   healthResponseSchema,
   meResponseSchema,
   conversationResponseSchema,
+  conversationsResponseSchema,
+  messagesDeltaResponseSchema,
+  type ConversationSummary,
+  type MessagesDelta,
   actionResponseSchema,
   actionsResponseSchema,
   permissionsResponseSchema,
@@ -67,7 +71,7 @@ interface Parser<T> {
 }
 
 interface RequestOptions<T> {
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal | undefined;
   schema?: Parser<T>;
@@ -252,10 +256,11 @@ export const fetchAiStatus = (signal?: AbortSignal): Promise<AiStatus> => apiReq
  * Sends ONLY the new message and, to continue, the conversation's id (F2.4: the server owns the conversation and loads
  * its history itself). The server builds the system instruction and chooses the provider and model.
  */
-export const sendMessage = (message: string, conversationId: string | null, signal?: AbortSignal): Promise<RespondResponse> =>
+export const sendMessage = (message: string, conversationId: string | null, clientRequestId: string, signal?: AbortSignal): Promise<RespondResponse> =>
   apiRequest('/assistant/respond', {
     method: 'POST',
-    body: conversationId ? { conversationId, message } : { message },
+    // F4: the same clientRequestId on every retry of this message makes retries duplicate-safe on the server.
+    body: conversationId ? { conversationId, message, clientRequestId } : { message, clientRequestId },
     schema: respondResponseSchema,
     signal,
     timeoutMs: RESPOND_TIMEOUT_MS,
@@ -290,3 +295,17 @@ export const fetchSecurityStatus = (signal?: AbortSignal): Promise<SecurityStatu
 
 /** Sensitive (either direction): may fail with reauth_required (403). */
 export const setEmergencySwitch = (name: string, enabled: boolean): Promise<void> => apiRequest<void>('/security/switches', { method: 'PUT', body: { name, enabled } });
+
+// ---- conversations and sync (F4) ---------------------------------------------------------------------------------
+export const fetchConversations = async (signal?: AbortSignal): Promise<ConversationSummary[]> =>
+  (await apiRequest('/assistant/conversations', { schema: conversationsResponseSchema, signal })).conversations;
+
+/** Messages after a sequence number (the sync cursor), one page. */
+export const fetchMessagesAfter = (conversationId: string, after: number, signal?: AbortSignal): Promise<MessagesDelta> =>
+  apiRequest(`/assistant/conversations/${encodeURIComponent(conversationId)}/messages?after=${after}&limit=200`, { schema: messagesDeltaResponseSchema, signal });
+
+export const renameConversation = (id: string, title: string): Promise<void> =>
+  apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'PATCH', body: { title } });
+
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteConversation = (id: string): Promise<void> => apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' });

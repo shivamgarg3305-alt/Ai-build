@@ -3,7 +3,8 @@ import { ChatIcon } from '../components/icons';
 import { MessageBubble } from '../components/MessageBubble';
 import { StatePanel } from '../components/StatePanel';
 import { useAiStatus, type AiState } from '../hooks/useAiStatus';
-import { useConversation } from '../hooks/useConversation';
+import { useConversation, type SyncStatus } from '../hooks/useConversation';
+import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 
 const ACTIVATION_REASON = {
   disabled: 'Live AI is switched off on the server, so no message can be sent. The owner can enable it (see docs/AI_PROVIDER.md).',
@@ -26,9 +27,18 @@ function blockedReason(ai: AiState): { message: string; recheck: boolean } | nul
   return { message: ACTIVATION_REASON[status.activation], recheck: false };
 }
 
+const SYNC_LABEL: Record<SyncStatus, string> = {
+  loading: 'Loading…',
+  syncing: 'Syncing…',
+  synced: 'Up to date',
+  offline: 'Not synced: will retry',
+};
+
 export function ConversationPage() {
   const { state: ai, refresh } = useAiStatus();
-  const { messages, thinking, hasFailed, send, retry, discard, cancel } = useConversation();
+  const { conversations, currentId, messages, thinking, syncStatus, hasFailed, send, retry, discard, cancel, open, newConversation, sync, removeCurrent } = useConversation();
+  const flow = useSensitiveAction();
+  const [confirming, setConfirming] = useState(false);
   const [draft, setDraft] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -62,6 +72,48 @@ export function ConversationPage() {
       <header className="page-head">
         <h1 id="page-title">Conversation</h1>
       </header>
+
+      <div className="conversation-bar">
+        <label htmlFor="conversation-select">Conversation</label>
+        <select
+          id="conversation-select"
+          value={currentId ?? ''}
+          disabled={thinking || conversations === null}
+          onChange={(event) => {
+            setConfirming(false);
+            void open(event.target.value || null);
+          }}
+        >
+          <option value="">New conversation</option>
+          {(conversations ?? []).map((c) => (
+            <option key={c.id} value={c.id}>{c.title ?? 'Untitled conversation'}</option>
+          ))}
+        </select>
+        <button type="button" className="btn" disabled={thinking || currentId === null} onClick={() => { setConfirming(false); newConversation(); }}>New</button>
+        {currentId ? (
+          <button type="button" className="btn" disabled={thinking || flow.busy} onClick={() => setConfirming(true)}>Delete</button>
+        ) : null}
+        <span className="sync-status" role="status" aria-live="polite" aria-label={`Sync status: ${SYNC_LABEL[syncStatus]}`}>
+          {SYNC_LABEL[syncStatus]}
+          {syncStatus === 'offline' ? <> <button type="button" className="btn-link" onClick={() => void sync()}>Retry now</button></> : null}
+        </span>
+      </div>
+      {confirming ? (
+        <div className="notice" role="alertdialog" aria-label="Delete this conversation?">
+          <p>Delete this conversation and all its messages permanently? This cannot be undone.</p>
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={flow.busy}
+            onClick={() => void flow.start('delete this conversation', async () => { await removeCurrent(); setConfirming(false); flow.setMessage('The conversation was deleted.'); })}
+          >
+            Delete permanently
+          </button>{' '}
+          <button type="button" className="btn" onClick={() => { setConfirming(false); flow.cancel(); }}>Keep it</button>
+          <ReauthForm flow={flow} id="conversation-reauth-password" />
+        </div>
+      ) : null}
+      {flow.message ? <p className="notice" role="status">{flow.message}</p> : null}
 
       {dataNotice ? <p className="notice">{dataNotice}</p> : null}
 

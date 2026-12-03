@@ -2,6 +2,9 @@ import { Hono } from 'hono';
 import {
   assistantIdentityResponseSchema,
   CONVERSATION_MAX_MESSAGES,
+  renameConversationRequestSchema,
+  type ConversationsResponse,
+  type MessagesDelta,
   type ConversationResponse,
   createPreferenceRequestSchema,
   instructionPreviewRequestSchema,
@@ -21,7 +24,7 @@ import { IDENTITY_DECLARATION, IDENTITY_VERSION } from '../../assistant/identity
 import { LAYER_ORDER } from '../../assistant/layers';
 import { ensureInstructionRevisions, listRevisions } from '../../assistant/ledger';
 import { ADDRESS_TERM, COMMUNICATION_RULES, PERSONALITY_VERSION, TRAITS } from '../../assistant/personality';
-import { deleteConversation, findConversation, latestConversation, listMessages, type ConversationRow } from '../../assistant/conversations';
+import { deleteConversation, findConversation, latestConversation, listConversations, listMessages, messagesAfter, renameConversation, type ConversationRow } from '../../assistant/conversations';
 import { getAiStatus, respond } from '../../assistant/respond';
 import { loadAssembly } from '../../assistant/service';
 import {
@@ -37,7 +40,7 @@ import { requireOwner } from '../../middleware/require-auth';
 import { requireRecentAuth } from '../../middleware/reauth';
 import { requireActive } from '../../security/switches';
 import { parseJson } from '../../middleware/validate';
-import type { Services } from '../../services';
+import { nowOf, type Services } from '../../services';
 
 function userIdOf(c: { get(key: 'auth'): { userId: string } | undefined }): string {
   const auth = c.get('auth');
@@ -161,8 +164,8 @@ export function assistantRoutes(services: Services) {
     // F2.7 emergency switch: when AI replies are off, nothing is sent to the provider and nothing is stored.
     await requireActive(db, services.config.emergencyDisabled, 'ai_responses');
     const body = await respond(
-      { services, userId: userIdOf(c), requestId: c.get('requestId'), signal: c.req.raw.signal },
-      { conversationId: input.conversationId, message: input.message },
+      { services, userId: userIdOf(c), requestId: c.get('requestId'), signal: c.req.raw.signal, now: () => nowOf(services) },
+      { conversationId: input.conversationId, message: input.message, clientRequestId: input.clientRequestId },
     );
     c.header('cache-control', 'no-store');
     return c.json(body);
@@ -173,6 +176,13 @@ export function assistantRoutes(services: Services) {
   const conversationBody = async (userId: string, conversation: ConversationRow | null): Promise<ConversationResponse> => ({
     conversation,
     messages: conversation ? await listMessages(db, userId, conversation.id, CONVERSATION_MAX_MESSAGES) : [],
+  });
+
+  // F4: the owner's conversations, most recently active first, with each one's latest sequence number (sync state).
+  routes.get('/conversations', async (c) => {
+    const body: ConversationsResponse = { conversations: await listConversations(db, userIdOf(c), 200) };
+    c.header('cache-control', 'no-store');
+    return c.json(body);
   });
 
   routes.get('/conversations/current', async (c) => {
@@ -187,6 +197,33 @@ export function assistantRoutes(services: Services) {
     if (!conversation) throw AppError.notFound('Conversation not found.');
     c.header('cache-control', 'no-store');
     return c.json(await conversationBody(userId, conversation));
+  });
+
+  // F4 delta sync: the messages after a sequence number (?after=N, default 0), in order, a page at a time (?limit=,
+  // 1-200, default 100). Safe to repeat. Another owner's or a missing conversation: the same 404 with no data.
+  routes.get('/conversations/:id/messages', async (c) => {
+    const userId = userIdOf(c);
+    const after = c.req.query('after') ?? '0';
+    const limit = c.req.query('limit') ?? '100';
+    if (!/^\d{1,9}$/.test(after) || !/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) {
+      throw AppError.validation([{ path: 'query', message: 'after must be a non-negative integer and limit an integer from 1 to 200.' }]);
+    }
+    const conversation = await findConversation(db, userId, c.req.param('id'));
+    if (!conversation) throw AppError.notFound('Conversation not found.');
+    const delta = await messagesAfter(db, userId, conversation.id, Number(after), Number(limit));
+    const body: MessagesDelta = { conversationId: conversation.id, ...delta };
+    c.header('cache-control', 'no-store');
+    return c.json(body);
+  });
+
+  routes.patch('/conversations/:id', async (c) => {
+    const userId = userIdOf(c);
+    const { title } = await parseJson(c, renameConversationRequestSchema);
+    const id = c.req.param('id');
+    if (!(await renameConversation(db, userId, id, title))) throw AppError.notFound('Conversation not found.');
+    // The title itself is personal content: the audit entry records the event, not the text.
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.conversation_renamed', entityType: 'conversation', entityId: id }, new Date());
+    return c.body(null, 204);
   });
 
   routes.delete('/conversations/:id', requireRecentAuth(services), async (c) => {

@@ -445,6 +445,39 @@ test('F2.4: the conversation is server-owned: the stored thread survives a reloa
   await expectClean('server-owned conversation');
 });
 
+test('F4: conversations can be switched in the browser, each thread stays separate, and the bar is strictly black on white', async () => {
+  // Seed (synthetic) a second conversation for the owner; the first was seeded by the F2.4 test.
+  const db = new DatabaseSync(DATABASE_PATH);
+  const owner = (db.prepare('SELECT user_id FROM owner_binding').get() as { user_id: string }).user_id;
+  db.prepare("INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('33333333-3333-4333-8333-333333333333', ?, 'Synthetic budget review', '2026-02-01T00:00:00.000Z', '2026-02-01T00:00:01.000Z')").run(owner);
+  db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content, created_at) VALUES ('e2e-f4-1', '33333333-3333-4333-8333-333333333333', ?, 'user', 'Synthetic budget question', '2026-02-01T00:00:00.000Z')").run(owner);
+  db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at) VALUES ('e2e-f4-2', '33333333-3333-4333-8333-333333333333', ?, 'assistant', 'Synthetic budget answer, Sir.', '{\"complete\":true}', '2026-02-01T00:00:01.000Z')").run(owner);
+  const seqs = db.prepare("SELECT seq FROM messages WHERE conversation_id = '33333333-3333-4333-8333-333333333333' ORDER BY seq").all() as { seq: number }[];
+  db.close();
+  expect(seqs.map((r) => r.seq)).toEqual([1, 2]); // the database numbered them
+
+  await page.goto('/');
+  const select = page.getByRole('combobox', { name: 'Conversation' });
+  await expect(page.getByText('Synthetic budget answer, Sir.')).toBeVisible(); // the most recent conversation opens
+  await expect(page.getByRole('status', { name: /Sync status: Up to date/ })).toBeVisible();
+  await select.selectOption('11111111-1111-4111-8111-111111111111');
+  await expect(page.getByText('Stored owner answer, Sir.')).toBeVisible();
+  await expect(page.getByText('Synthetic budget answer, Sir.')).toHaveCount(0);
+  await select.selectOption('33333333-3333-4333-8333-333333333333');
+  await expect(page.getByText('Synthetic budget answer, Sir.')).toBeVisible();
+
+  const colours = await page.evaluate(() => {
+    const out: string[] = [];
+    for (const el of document.querySelectorAll('.conversation-bar, .conversation-bar *')) {
+      const s = getComputedStyle(el);
+      out.push(s.color, s.backgroundColor, s.borderTopColor);
+    }
+    return [...new Set(out)];
+  });
+  for (const c of colours) expect(['rgb(0, 0, 0)', 'rgb(255, 255, 255)', 'rgba(0, 0, 0, 0)']).toContain(c);
+  await expectClean('conversations');
+});
+
 test('F2.6: every permission starts off; turning one on is owner-only, password-checked, and changes only that one', async () => {
   await page.goto('/settings');
   const card = page.locator('.panel').filter({ hasText: 'Everything is off unless you turn it on' });

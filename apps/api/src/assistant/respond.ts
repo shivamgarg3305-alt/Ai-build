@@ -15,6 +15,7 @@ import type { Services } from '../services';
 import { fitContext } from './context';
 import { appendExchange, findConversation, loadHistory, type HistoryMessage } from './conversations';
 import { renderEvidence, type Resolution } from './evidence';
+import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, type ClaimedRequest } from './exchange-requests';
 import { screenInstruction } from './guard';
 import { buildAiRequest } from './pipeline';
 import { loadAssembly } from './service';
@@ -24,6 +25,8 @@ export interface RespondInput {
   conversationId?: string | undefined;
   /** The owner's new message. The history comes from the database, never from the client. */
   message: string;
+  /** F4: the client's id for this send, reused on retries (duplicate-safe; see exchange-requests.ts). */
+  clientRequestId?: string | undefined;
   /** Server-side seam for later phases (memory, voice). NOT accepted from HTTP clients. */
   sessionContext?: readonly string[];
   taskInstructions?: readonly string[];
@@ -148,6 +151,23 @@ const statusOf = (error: AiProviderError): UsageOutcome['status'] =>
  * instruction used. A failed request stores no message. (F2.4: the client never supplies history or ownership.)
  */
 export async function respond(ctx: RespondContext, input: RespondInput): Promise<RespondResponse> {
+  if (input.clientRequestId === undefined) return generate(ctx, input, undefined);
+  // F4: duplicate-safe retries. Claim the client's request id first; a completed one is replayed from storage.
+  const { db, config } = ctx.services;
+  const clock = ctx.now ?? (() => new Date());
+  const ai = config.ai;
+  const staleMs = ai.timeoutMs * (ai.maxRetries + 1) + ai.retryBackoffMs * 2 ** ai.maxRetries + 60_000;
+  const outcome = await claimRequest(db, ctx.userId, input.clientRequestId, await requestHash(input.conversationId, input.message), clock(), staleMs);
+  if ('completed' in outcome) return replayCompleted(db, ctx.userId, outcome.completed);
+  try {
+    return await generate(ctx, input, outcome.claimed);
+  } catch (error) {
+    await markFailed(db, ctx.userId, outcome.claimed, error instanceof AppError ? error.code : 'internal_error', clock()).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function generate(ctx: RespondContext, input: RespondInput, claimed: ClaimedRequest | undefined): Promise<RespondResponse> {
   const { services, userId, requestId } = ctx;
   const { config, db, logger } = services;
   const ai = config.ai;
@@ -283,13 +303,27 @@ export async function respond(ctx: RespondContext, input: RespondInput): Promise
     const stored = await appendExchange(
       db,
       userId,
-      { conversationId, create, userMessage: input.message, reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace } } },
+      {
+        conversationId,
+        create,
+        userMessage: input.message,
+        reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace } },
+        ...(claimed ? { request: { ...claimed, context: { received, sent: fitted.messages.length, dropped } } } : {}),
+      },
       clock(),
     );
-    if (!stored) throw conversationNotFound();
+    if (!stored) {
+      // F4: a retry took this request over while it was being answered: that retry stores the reply, this one does not.
+      if (claimed && (await claimLost(db, userId, claimed))) {
+        throw new AppError(409, 'request_superseded', 'This message was answered by a newer retry of the same request.', { retryable: true, retryAfterSeconds: 1 });
+      }
+      throw conversationNotFound();
+    }
 
     return respondResponseSchema.parse({
       conversationId,
+      seq: { user: stored.userSeq, reply: stored.replySeq },
+      replayed: false,
       message: { id: stored.replyId, role: 'assistant', content: result.text },
       complete: finishReason === 'stop',
       finishReason,

@@ -8,24 +8,24 @@ describe('api client', () => {
 
   it('sends only the new message (F2.4: no history, no owner), same-origin with the CSRF header and no token, and validates the reply', async () => {
     const { calls } = mockFetch({ 'POST /assistant/respond': () => json(reply('Hello, Sir.')) });
-    const result = await sendMessage('hi', null);
+    const result = await sendMessage('hi', null, 'req-0000000000000001');
     expect(result.message.content).toBe('Hello, Sir.');
     // F2.2: the browser attaches the HttpOnly cookie itself; the app never sends a credential.
     expect(calls[0]!.headers.get('authorization')).toBeNull();
     expect(calls[0]!.headers.get('x-pappu-request')).toBe('1');
     expect(calls[0]!.credentials).toBe('same-origin');
     expect(calls[0]!.url).toBe('/api/v1/assistant/respond'); // relative: always this page's own origin
-    expect(calls[0]!.body).toEqual({ message: 'hi' });
+    expect(calls[0]!.body).toEqual({ message: 'hi', clientRequestId: 'req-0000000000000001' });
   });
 
   it('rejects a reply that does not match the shared schema', async () => {
     mockFetch({ 'POST /assistant/respond': () => json({ message: { role: 'assistant' } }) });
-    await expect(sendMessage('hi', null)).rejects.toMatchObject({ code: 'bad_response' });
+    await expect(sendMessage('hi', null, 'req-0000000000000002')).rejects.toMatchObject({ code: 'bad_response' });
   });
 
   it('turns a server error into an ApiError with its code, details and retry hints', async () => {
     mockFetch({ 'POST /assistant/respond': () => apiError(429, 'ai_rate_limited', 'Slow down.', { retryable: true, retryAfterSeconds: 30 }) });
-    const error = await sendMessage('hi', null).catch((e: unknown) => e as ApiError);
+    const error = await sendMessage('hi', null, 'req-0000000000000003').catch((e: unknown) => e as ApiError);
     expect(error).toBeInstanceOf(ApiError);
     expect(error).toMatchObject({ code: 'ai_rate_limited', status: 429, retryable: true, retryAfterSeconds: 30 });
   });
