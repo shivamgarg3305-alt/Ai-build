@@ -325,7 +325,7 @@ export const respondResponseSchema = z.object({
   /** F4: true when this is the stored result of an earlier request with the same clientRequestId. */
   replayed: z.boolean(),
   /** F5: how many memories were recalled for this reply, and the memory candidates proposed from this message. */
-  memory: z.object({ recalled: z.number().int().nonnegative(), candidates: z.array(z.string()) }).optional(),
+  memory: z.object({ recalled: z.number().int().nonnegative(), candidates: z.array(z.string()), lifeRecords: z.number().int().nonnegative().optional() }).optional(),
   message: z.object({ id: z.string(), role: z.literal('assistant'), content: z.string() }),
   /** false when the model stopped early (for example it hit the output limit). Never shown as a finished reply. */
   complete: z.boolean(),
@@ -596,3 +596,243 @@ export const memoryExportSchema = z.object({
   sha256: z.string(),
 });
 export type MemoryExport = z.infer<typeof memoryExportSchema>;
+
+// ---- Life understanding: timeline and personal knowledge graph (F6) ------------------------------------------------
+export const LIFE_ENTITY_TYPES = ['person', 'place', 'event', 'experience', 'project', 'goal', 'milestone', 'decision', 'preference', 'belief'] as const;
+export type LifeEntityType = (typeof LIFE_ENTITY_TYPES)[number];
+export const LIFE_STATUSES = ['active', 'outdated', 'disputed', 'deleted'] as const;
+export type LifeStatus = (typeof LIFE_STATUSES)[number];
+/** Stored relations. "after" is the reverse reading of "before" and is never stored separately. */
+export const LIFE_RELATIONS = ['participated_in', 'happened_at', 'influenced', 'relates_to', 'changed', 'documents', 'part_of', 'before'] as const;
+export type LifeRelation = (typeof LIFE_RELATIONS)[number];
+export const LIFE_LINK_STATUSES = ['active', 'outdated', 'disputed', 'superseded', 'deleted'] as const;
+export type LifeLinkStatus = (typeof LIFE_LINK_STATUSES)[number];
+/** What a version records. created / corrected fix the record; the others are a change that happened in life. */
+export const LIFE_CHANGES = ['created', 'corrected', 'progress', 'state', 'outcome', 'evolved'] as const;
+export type LifeChange = (typeof LIFE_CHANGES)[number];
+export const TIME_PRECISIONS = ['instant', 'day', 'month', 'year', 'approximate'] as const;
+export const GOAL_HORIZONS = ['short', 'medium', 'long'] as const;
+export const GOAL_STATES = ['active', 'paused', 'completed', 'abandoned'] as const;
+export const MILESTONE_STATES = ['pending', 'reached', 'dropped'] as const;
+export const DECISION_STATES = ['decided', 'reversed'] as const;
+
+/**
+ * When something happened or became true. The value must match its precision: year "2019", month "2019-05",
+ * day "2019-05-04", instant a full ISO time, approximate any of year / month / day ("around"). Unknown = no time at all.
+ */
+export const lifeTimeSchema = z
+  .strictObject({
+    value: z.string().min(4).max(40),
+    precision: z.enum(TIME_PRECISIONS),
+    end: z.string().min(4).max(40).nullable().optional(),
+  })
+  .superRefine((t, ctx) => {
+    const shape = (v: string, p: (typeof TIME_PRECISIONS)[number]) =>
+      p === 'year' ? /^\d{4}$/.test(v)
+      : p === 'month' ? /^\d{4}-(0[1-9]|1[0-2])$/.test(v)
+      : p === 'day' ? /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(v) && !Number.isNaN(Date.parse(v))
+      : p === 'instant' ? /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(v) && !Number.isNaN(Date.parse(v))
+      : /^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/.test(v);
+    if (!shape(t.value, t.precision)) ctx.addIssue({ code: 'custom', message: `"${t.precision}" time must look like ${t.precision === 'year' ? '2019' : t.precision === 'month' ? '2019-05' : t.precision === 'day' ? '2019-05-04' : t.precision === 'instant' ? '2019-05-04T10:00:00Z' : '2019, 2019-05 or 2019-05-04'}` });
+    if (t.end && !/^\d{4}(-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?)?$/.test(t.end)) ctx.addIssue({ code: 'custom', message: 'end must be a year, month or day' });
+    if (t.end && t.end < t.value.slice(0, t.end.length)) ctx.addIssue({ code: 'custom', message: 'end is before the start' });
+  });
+export type LifeTime = z.infer<typeof lifeTimeSchema>;
+
+const shortText = z.string().trim().min(1).max(1000);
+/** Type-specific structured details. Fields that do not apply to the entity type are refused by the server. */
+export const lifeDetailsSchema = z.strictObject({
+  description: shortText.optional(),
+  // goals
+  horizon: z.enum(GOAL_HORIZONS).optional(),
+  goalState: z.enum(GOAL_STATES).optional(),
+  targetDate: z.string().regex(/^\d{4}(-\d{2}(-\d{2})?)?$/).nullable().optional(),
+  /** Owner-reported progress, 0 to 100. Never computed or estimated by EVIE. */
+  progress: z.number().int().min(0).max(100).nullable().optional(),
+  // milestones
+  milestoneState: z.enum(MILESTONE_STATES).optional(),
+  // decisions
+  context: shortText.optional(),
+  options: z.array(z.string().trim().min(1).max(300)).max(10).optional(),
+  chosen: z.string().trim().min(1).max(300).optional(),
+  reasoning: shortText.optional(),
+  expectedOutcome: shortText.optional(),
+  actualOutcome: shortText.optional(),
+  lessons: shortText.optional(),
+  decisionState: z.enum(DECISION_STATES).optional(),
+});
+export type LifeDetails = z.infer<typeof lifeDetailsSchema>;
+
+const lifeEvidenceSchema = z.strictObject({
+  kind: z.enum(EVIDENCE_KINDS),
+  confidence: z.enum(CONFIDENCE_LEVELS),
+  sourceRef: z.string().trim().min(1).max(300).optional(),
+  /** For an interpretation: the memories or life records it was inferred from. */
+  basis: z.array(z.string()).max(20).optional(),
+});
+
+export const lifeEvidenceInfoSchema = z.object({
+  kind: z.enum(EVIDENCE_KINDS),
+  confidence: z.enum(CONFIDENCE_LEVELS),
+  source: z.object({ type: z.enum(['owner', 'document', 'conversation']), ref: z.string().nullable() }).nullable(),
+  basis: z.array(z.string()),
+  /** The F3 attribution line ("owner-stated; source: the owner; ..."). */
+  label: z.string(),
+});
+
+export const lifeVersionSchema = z.object({
+  version: z.number().int().positive(),
+  title: z.string(),
+  details: lifeDetailsSchema,
+  note: z.string().nullable(),
+  evidence: lifeEvidenceInfoSchema,
+  effectiveTime: z.object({ value: z.string(), precision: z.enum(TIME_PRECISIONS), end: z.string().nullable() }).nullable(),
+  recordedAt: z.string(),
+  change: z.enum(LIFE_CHANGES),
+  erased: z.boolean(),
+});
+export type LifeVersionInfo = z.infer<typeof lifeVersionSchema>;
+
+/** One state in the entity's life history: what was true from its effective time, as last corrected. */
+export const lifeStateSchema = lifeVersionSchema.extend({
+  /** The versions that corrected this state's record (earliest first); the shown values are the last of them. */
+  correctedBy: z.array(z.number().int().positive()),
+  /** true for the state that is believed now. */
+  current: z.boolean(),
+});
+export type LifeStateInfo = z.infer<typeof lifeStateSchema>;
+
+export const lifeEntitySchema = z.object({
+  id: z.string(),
+  type: z.enum(LIFE_ENTITY_TYPES),
+  status: z.enum(LIFE_STATUSES),
+  title: z.string(),
+  excludedFromRetrieval: z.boolean(),
+  version: z.number().int().positive(),
+  current: lifeVersionSchema.nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  erasedAt: z.string().nullable(),
+});
+export type LifeEntityInfo = z.infer<typeof lifeEntitySchema>;
+
+export const lifeEndpointSchema = z.object({
+  kind: z.enum(['entity', 'memory']),
+  id: z.string(),
+  /** Display only: the other record's current title or memory text (empty once erased). */
+  title: z.string(),
+  type: z.string(),
+  status: z.string(),
+});
+
+export const lifeLinkSchema = z.object({
+  id: z.string(),
+  from: lifeEndpointSchema,
+  to: lifeEndpointSchema,
+  relation: z.enum(LIFE_RELATIONS),
+  status: z.enum(LIFE_LINK_STATUSES),
+  note: z.string().nullable(),
+  evidence: lifeEvidenceInfoSchema,
+  supersedes: z.string().nullable(),
+  /** Other active links that disagree with this one, with the reason (never resolved silently). */
+  contradictions: z.array(z.object({ linkId: z.string().nullable(), reason: z.string() })),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type LifeLinkInfo = z.infer<typeof lifeLinkSchema>;
+
+export const lifeEntityDetailSchema = lifeEntitySchema.extend({
+  versions: z.array(lifeVersionSchema),
+  states: z.array(lifeStateSchema),
+  links: z.array(lifeLinkSchema),
+  /** For a decision: earlier or later decisions that share a linked record or several words. Never a causal claim. */
+  relatedDecisions: z.array(z.object({ id: z.string(), title: z.string(), reason: z.string(), effectiveTime: z.string().nullable() })),
+  /** With ?asOf=: the state that was recorded as true at that date, or why it cannot be said. */
+  asOf: z.object({ date: z.string(), state: lifeStateSchema.nullable(), note: z.string() }).nullable(),
+});
+export type LifeEntityDetail = z.infer<typeof lifeEntityDetailSchema>;
+
+export const timelineItemSchema = z.object({
+  key: z.string(),
+  source: z.enum(['entity', 'memory']),
+  id: z.string(),
+  type: z.string(),
+  title: z.string(),
+  change: z.string(),
+  version: z.number().int().positive(),
+  current: z.boolean(),
+  corrected: z.boolean(),
+  time: z.object({ value: z.string(), precision: z.enum(TIME_PRECISIONS), end: z.string().nullable() }),
+  /** The earliest instant the time can mean: the sort key. */
+  sortKey: z.string(),
+  approximate: z.boolean(),
+  recordedAt: z.string(),
+  evidence: lifeEvidenceInfoSchema,
+  status: z.string(),
+  excludedFromRetrieval: z.boolean(),
+});
+export type TimelineItem = z.infer<typeof timelineItemSchema>;
+export const timelineResponseSchema = z.object({
+  items: z.array(timelineItemSchema),
+  /** Records whose time is unknown: listed, never placed on a guessed date. */
+  undated: z.array(lifeEntitySchema),
+  /** Memories whose recorded time cannot be read as a date: counted, never guessed. */
+  unplacedMemories: z.number().int().nonnegative(),
+});
+export type TimelineResponse = z.infer<typeof timelineResponseSchema>;
+
+export const lifeEntitiesResponseSchema = z.object({ entities: z.array(lifeEntitySchema) });
+export const lifeEntityResponseSchema = z.object({ entity: lifeEntityDetailSchema, possibleDuplicates: z.array(z.string()).optional() });
+export const lifeLinkResponseSchema = z.object({ link: lifeLinkSchema });
+
+/** Strict: the owner records a person, place, event, goal, decision, preference ... Evidence defaults to owner_stated. */
+export const createLifeEntityRequestSchema = z.strictObject({
+  type: z.enum(LIFE_ENTITY_TYPES),
+  title: z.string().trim().min(1).max(300),
+  details: lifeDetailsSchema.optional(),
+  note: z.string().trim().min(1).max(1000).optional(),
+  effectiveTime: lifeTimeSchema.optional(),
+  evidence: lifeEvidenceSchema.optional(),
+});
+/** A new version. `details` is merged over the current details; omitted fields keep their value. */
+export const lifeVersionRequestSchema = z.strictObject({
+  change: z.enum(['corrected', 'progress', 'state', 'outcome', 'evolved']),
+  title: z.string().trim().min(1).max(300).optional(),
+  details: lifeDetailsSchema.optional(),
+  note: z.string().trim().min(1).max(1000).optional(),
+  /** When this change happened. Omitted: unknown (a correction keeps the corrected state's time unless given). */
+  effectiveTime: lifeTimeSchema.nullable().optional(),
+  evidence: lifeEvidenceSchema.optional(),
+});
+export const lifeStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
+export const lifeRetrievalRequestSchema = z.strictObject({ excluded: z.boolean() });
+const endpointRequest = z.strictObject({ kind: z.enum(['entity', 'memory']), id: z.string().min(1).max(100) });
+export const createLifeLinkRequestSchema = z.strictObject({
+  from: endpointRequest,
+  to: endpointRequest,
+  relation: z.enum(LIFE_RELATIONS),
+  note: z.string().trim().min(1).max(1000).optional(),
+  evidence: lifeEvidenceSchema.optional(),
+});
+/** A correction: a new link that supersedes this one (which is kept as history). Omitted fields keep their value. */
+export const correctLifeLinkRequestSchema = z.strictObject({
+  from: endpointRequest.optional(),
+  to: endpointRequest.optional(),
+  relation: z.enum(LIFE_RELATIONS).optional(),
+  note: z.string().trim().min(1).max(1000).optional(),
+  evidence: lifeEvidenceSchema.optional(),
+});
+export const lifeLinkStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
+
+/** The portable life export (docs/LIFE.md). */
+export const lifeExportSchema = z.object({
+  format: z.literal('evie-life-export'),
+  formatVersion: z.literal(1),
+  exportedAt: z.string(),
+  ownerId: z.string(),
+  entities: z.array(lifeEntityDetailSchema),
+  links: z.array(lifeLinkSchema),
+  /** SHA-256 of JSON.stringify({ entities, links }). */
+  sha256: z.string(),
+});
+export type LifeExport = z.infer<typeof lifeExportSchema>;

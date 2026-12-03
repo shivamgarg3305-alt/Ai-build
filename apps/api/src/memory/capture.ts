@@ -24,6 +24,7 @@ import { findEnabledPermission } from '../control/permissions';
 import type { Database } from '../db/types';
 import type { Logger } from '../logger';
 import { AppError } from '../errors';
+import { recallLife } from '../life/recall';
 import { createMemory, normalise, type VaultContext } from './vault';
 
 export interface Candidate {
@@ -125,7 +126,7 @@ export async function captureFromMessage(ctx: VaultContext, source: { message: s
 const STOPWORDS = new Set(
   'the a an and or but if then so of to in on at for from with about as by is are was were be been being do does did have has had i me my mine you your yours we our it its this that these those what which who whom when where why how can could should would will shall may might must not no yes please tell me know remember'.split(' '),
 );
-const tokens = (text: string) => [...new Set(normalise(text).split(/[^a-z0-9']+/).filter((t) => t.length >= 3 && !STOPWORDS.has(t)))].slice(0, 12);
+export const tokens = (text: string) => [...new Set(normalise(text).split(/[^a-z0-9']+/).filter((t) => t.length >= 3 && !STOPWORDS.has(t)))].slice(0, 12);
 
 interface ActiveRow {
   id: string;
@@ -155,10 +156,10 @@ interface CurrentVersionRow {
  * when the owner has not granted EVIE 'read' on 'memories'. At most `limit` matching memories, plus every memory that
  * contradicts one of them.
  */
-export async function retrieveForMessage(db: Database, userId: string, message: string, limit = 6): Promise<{ permitted: boolean; lines: string[]; memoryIds: string[] }> {
-  if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [] };
+export async function retrieveForMessage(db: Database, userId: string, message: string, limit = 6): Promise<{ permitted: boolean; lines: string[]; memoryIds: string[]; lifeIds: string[] }> {
+  if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [], lifeIds: [] };
   const words = tokens(ownWords(message));
-  if (words.length === 0) return { permitted: true, lines: [], memoryIds: [] };
+  if (words.length === 0) return { permitted: true, lines: [], memoryIds: [], lifeIds: [] };
   const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
   const rows = await db.all<ActiveRow>(
     `SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories
@@ -214,5 +215,7 @@ export async function retrieveForMessage(db: Database, userId: string, message: 
     seen.add(key);
     resolutions.push(resolve(claims, c.subject, c.attribute));
   }
-  return { permitted: true, lines: renderEvidence(resolutions), memoryIds: claims.map((c) => c.id) };
+  // F6: the life records (timeline and graph) relevant to the same words, under the same permission.
+  const life = await recallLife(db, userId, words);
+  return { permitted: true, lines: [...renderEvidence(resolutions), ...life.lines], memoryIds: claims.map((c) => c.id), lifeIds: life.entityIds };
 }

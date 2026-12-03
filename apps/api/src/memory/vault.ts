@@ -270,6 +270,13 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
   if (!from.includes(row.status)) throw new AppError(409, 'invalid_memory_status', `A ${row.status} memory cannot be ${to}.`);
   const ts = ctx.now.toISOString();
   const ok = await audited(ctx, id, event, { from: row.status, versionsErased: row.version }, (claim) => [
+    // F6: relationships that touch this memory are erased with it (their notes and sources; tombstones remain).
+    {
+      sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, updated_at = ?
+            WHERE user_id = ? AND status <> 'deleted' AND ((from_kind = 'memory' AND from_id = ?) OR (to_kind = 'memory' AND to_id = ?))
+              AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND user_id = ? AND status = ? AND version = ?)`,
+      params: [ts, ctx.userId, id, id, id, ctx.userId, row.status, row.version],
+    },
     {
       sql: `UPDATE memory_versions SET content = '', source_ref = NULL, reason = NULL, source_conversation_id = NULL, source_message_id = NULL, erased_at = ?
             WHERE memory_id = ? AND user_id = ? AND erased_at IS NULL AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND user_id = ? AND status = ? AND version = ?)`,

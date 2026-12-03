@@ -153,7 +153,7 @@ describe('F5 capture from conversations', () => {
   it('is off by default (default-deny permission); with "prepare" granted it proposes candidates that need confirmation', async () => {
     const ctx = await setup();
     const off = await ctx.respond('Remember that my favourite tea is masala chai.');
-    expect(off.memory).toEqual({ recalled: 0, candidates: [] });
+    expect(off.memory).toEqual({ recalled: 0, candidates: [], lifeRecords: 0 });
     expect(await ctx.list()).toEqual([]);
     await ctx.grant('prepare');
     const on = await ctx.respond('Remember that my favourite tea is masala chai.', off.conversationId);
