@@ -1,6 +1,17 @@
 # Encryption at rest: architecture and decision record (F10)
 
-**Status: designed, not implemented.**
+**Status: designed; core primitives implemented (F10.1), not yet used by the application.**
+
+**F10.1 (implemented):** `apps/api/src/crypto/content-crypto.ts` and `key-wrapping.ts`, tested in `apps/api/test/f10-crypto.test.ts`. They provide:
+
+- field encryption (the section 4 format and associated data);
+- keyed hashes;
+- owner-scoped key rings;
+- the two-copy key wrapping with key-check values;
+- the recovery-key encoding;
+- the optional `CONTENT_WRAP_KEYS` configuration, validated and in the startup reuse check.
+
+**Nothing calls them yet:** no column is encrypted, no key is stored, and the application behaves exactly as before. Workers and D1 behaviour is **not** verified (the tests run on Node).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
 - Nothing in this document has been built.
@@ -80,6 +91,8 @@ All decisions below are the **owner's proposed decisions (F10)**. They are recor
 - **None is derived from another.**
 - **Separate from all other subsystems.** The encryption keys are independent of `SESSION_KEYS`, `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN`. The existing startup check that refuses a secret reused across subsystems will cover `CONTENT_WRAP_KEYS`, and the planned `DELETION_JOURNAL_KEYS`, from stage 1.
 - **The recovery codes (F2.3) are not part of encryption.** They remain a sign-in mechanism only (decision 3).
+
+**Keyed-hash format (F10.1):** `hmac:v1:<key version>:<64 hex>`, computed over `"evie.<purpose>|<owner id>|<value>"`. The purpose carries its own version (for example `email.v1`).
 
 **Owner scope (decision 11):**
 

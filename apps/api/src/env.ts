@@ -40,6 +40,8 @@ const envSchema = z.object({
   // new audit entries; EVERY key that ever signed an entry must stay listed, or verification of that history fails).
   // Required in every environment except NODE_ENV=test.
   AUDIT_KEYS: z.string().min(1).optional(),
+  // F10.1: the server wrapping key for encryption at rest (docs/ENCRYPTION.md). Optional and UNUSED by the app so far.
+  CONTENT_WRAP_KEYS: z.string().min(1).optional(),
   // One-time secret required to create the owner account. Registration is refused when it is not set.
   BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
   // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
@@ -208,6 +210,20 @@ function parseThrottleKeys(keys: string | undefined, env: string, problems: stri
   return { keys: [{ id: 'ephemeral', secret: random }], ephemeral: true };
 }
 
+/**
+ * F10.1: CONTENT_WRAP_KEYS="w2:<base64url of 32 bytes>,w1:<...>". Optional. When set, every entry must be a valid id
+ * and exactly 256 bits of key material (43 base64url characters); "rk" is reserved for the offline recovery key.
+ */
+function parseContentWrapKeys(keys: string | undefined, problems: string[]): SessionKey[] {
+  if (keys === undefined) return [];
+  const parsed = parseKeyList('CONTENT_WRAP_KEYS', keys, problems);
+  for (const k of parsed) {
+    if (k.id === 'rk') problems.push('CONTENT_WRAP_KEYS: the key id "rk" is reserved for the offline recovery key');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(k.secret)) problems.push(`CONTENT_WRAP_KEYS: the key "${k.id}" must be base64url of exactly 32 bytes (43 characters)`);
+  }
+  return parsed;
+}
+
 function parseSessionKeys(keys: string | undefined, secret: string | undefined, problems: string[]): SessionKey[] {
   if (keys !== undefined && secret !== undefined) {
     problems.push('SESSION_KEYS and SESSION_SECRET: set one, not both (move the old secret into SESSION_KEYS as v1)');
@@ -272,6 +288,12 @@ export interface AppConfig {
   auditKeys: SessionKey[];
   /** True only when NODE_ENV=test and AUDIT_KEYS is unset (a per-process random key). */
   auditKeysEphemeral: boolean;
+  /**
+   * F10.1: server wrapping keys for encryption at rest (CONTENT_WRAP_KEYS), newest first. Each is base64url of exactly
+   * 32 bytes. Optional and NOT used by the application yet (no field is encrypted); validated and kept separate from
+   * every other subsystem's secrets. Never logged or returned.
+   */
+  contentWrapKeys: SessionKey[];
   devices: DevicePolicy;
   /** Absent: registration is refused. */
   bootstrapToken: string | undefined;
@@ -307,6 +329,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
   const device = parseThrottleKeys(e.DEVICE_KEYS, e.NODE_ENV, extra, 'DEVICE_KEYS', 'd1');
   const audit = parseThrottleKeys(e.AUDIT_KEYS, e.NODE_ENV, extra, 'AUDIT_KEYS', 'a1');
+  const contentWrapKeys = parseContentWrapKeys(e.CONTENT_WRAP_KEYS, extra);
   // F2.7: every subsystem has its OWN secrets. A secret appearing in two subsystems (or twice in one key list) is
   // refused at startup (fail closed). Messages name variables only, never values.
   checkSecretSeparation(
@@ -315,6 +338,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
       ['THROTTLE_KEYS', throttle.ephemeral ? [] : throttle.keys.map((k) => k.secret)],
       ['DEVICE_KEYS', device.ephemeral ? [] : device.keys.map((k) => k.secret)],
       ['AUDIT_KEYS', audit.ephemeral ? [] : audit.keys.map((k) => k.secret)],
+      ['CONTENT_WRAP_KEYS', contentWrapKeys.map((k) => k.secret)],
       ['BOOTSTRAP_TOKEN', e.BOOTSTRAP_TOKEN ? [e.BOOTSTRAP_TOKEN] : []],
       ['GEMINI_API_KEY', e.GEMINI_API_KEY ? [e.GEMINI_API_KEY] : []],
     ],
@@ -354,6 +378,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     deviceKeysEphemeral: device.ephemeral,
     auditKeys: audit.keys,
     auditKeysEphemeral: audit.ephemeral,
+    contentWrapKeys,
     devices: { ...DEVICE_POLICY },
     session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,

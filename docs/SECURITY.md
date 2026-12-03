@@ -11,7 +11,7 @@ Related: [AUDIT.md](AUDIT.md) (audit chain), [PERMISSIONS.md](PERMISSIONS.md) (p
 - a required key set is missing (outside `NODE_ENV=test`);
 - a secret is shorter than 32 characters;
 - a key id is malformed or listed twice;
-- the **same secret appears in two subsystems**, or twice in one key list. The check covers the session, throttle, device and audit keys, `BOOTSTRAP_TOKEN` and `GEMINI_API_KEY`; each must be its own secret;
+- the **same secret appears in two subsystems**, or twice in one key list. The check covers the session, throttle, device and audit keys, `CONTENT_WRAP_KEYS` (F10.1, when set), `BOOTSTRAP_TOKEN` and `GEMINI_API_KEY`; each must be its own secret;
 - `EMERGENCY_DISABLE` names an unknown switch.
 
 Error messages name variables, never values. The logger redacts any field whose name looks like a secret (`pass`, `secret`, `token`, `authorization`, `cookie`, `api key`, `hash`).
@@ -29,11 +29,11 @@ All key lists use the format `id:secret,id:secret`. Ids are 1–16 lowercase let
 | `BOOTSTRAP_TOKEN` | one-time owner registration (`routes/v1/auth.ts`) | no | no | registration is refused | not applicable | **Remove it after the owner exists** (the status page warns while it is set). |
 | `GEMINI_API_KEY` | AI provider credential (`ai/gemini.ts`), used only when `AI_ENABLED=true` and the terms are reviewed | no | no (rotate at the provider) | AI stays off (`ai_not_configured`) | not applicable | Revocable at the provider; never stored by EVIE. |
 
-**Planned key sets (F10, designed in [ENCRYPTION.md](ENCRYPTION.md); not implemented, not configured, no value exists):**
+**Encryption key sets (F10, designed in [ENCRYPTION.md](ENCRYPTION.md); F10.1 implemented the primitives and the optional `CONTENT_WRAP_KEYS` validation only; nothing uses them, nothing is configured, no value exists):**
 
 | Variable or key | Purpose | Notes |
 |---|---|---|
-| `CONTENT_WRAP_KEYS` | The server-held wrapping key (decision 1, option A): wraps the owner-scoped data, index and lookup keys. It never encrypts data directly. | Versioned. It will be added to the cross-subsystem reuse check. Storage is unresolved until hosting is chosen (decision 2). Back it up offline, separately from the database and from the recovery key. |
+| `CONTENT_WRAP_KEYS` | The server-held wrapping key (decision 1, option A): wraps the owner-scoped data, index and lookup keys. It never encrypts data directly. **F10.1:** optional; when set, each entry must be `id:<base64url of exactly 32 bytes>`, the id `rk` is reserved, and it is in the startup reuse check. **Not used by the application yet.** | Versioned. It will be added to the cross-subsystem reuse check. Storage is unresolved until hosting is chosen (decision 2). Back it up offline, separately from the database and from the recovery key. |
 | `DELETION_JOURNAL_KEYS` | HMAC chain of the separate deletion journal (decision 5) | Its own secret, separate from `AUDIT_KEYS` and the encryption keys. Deletion is refused while the journal is unavailable or fails verification. |
 | Offline recovery key | Wraps an **independent** second copy of every version of the data, index and lookup keys (decision 3), so it alone recovers them if the wrapping key is lost | **Never configured or stored by EVIE:** printed and kept offline by the owner. Needed for every new key version (a host ceremony). Not related to the sign-in recovery codes. |
 
