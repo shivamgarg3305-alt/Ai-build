@@ -1,0 +1,115 @@
+// Owner-only security status (F2.7). Reports configuration and integrity state WITHOUT any secret value: key NAMES,
+// version ids (not secret), and how many stored records depend on each version, which is what an owner needs to retire
+// a key safely. Everything else is counts and codes.
+import type { SecurityStatus } from '@assistant/shared';
+import { verifyAuditChain } from '../auth/audit';
+import type { Database } from '../db/types';
+import type { AppConfig, SessionKey } from '../env';
+import { SWITCH_LABELS, listSwitches } from './switches';
+
+type KeyStatus = SecurityStatus['keys'][number];
+type Warning = SecurityStatus['warnings'][number];
+
+async function versionCounts(db: Database, sql: string): Promise<Map<string, number>> {
+  try {
+    const rows = await db.all<{ v: string | null; n: number }>(sql);
+    return new Map(rows.filter((r) => r.v !== null).map((r) => [r.v as string, r.n]));
+  } catch {
+    return new Map(); // table not migrated: nothing depends on any version
+  }
+}
+
+function keySet(name: string, purpose: string, keys: readonly SessionKey[], ephemeral: boolean, inUse: Map<string, number>): KeyStatus {
+  const ids = new Set(keys.map((k) => k.id));
+  return {
+    name,
+    purpose,
+    required: true,
+    configured: keys.length > 0 && !ephemeral,
+    ephemeral,
+    versions: keys.map((k, i) => ({ id: k.id, current: i === 0, inUse: inUse.get(k.id) ?? 0 })),
+    missingVersions: [...inUse.entries()].filter(([id]) => !ids.has(id)).map(([id, n]) => ({ id, inUse: n })),
+  };
+}
+
+/** Key configuration and dependency report (no values). Also used by the `security:keys` command. */
+export async function keyReport(db: Database, config: AppConfig): Promise<KeyStatus[]> {
+  const sessions = await versionCounts(db, 'SELECT key_version AS v, COUNT(*) AS n FROM sessions GROUP BY key_version');
+  const throttle = await versionCounts(db, 'SELECT key_id AS v, COUNT(*) AS n FROM auth_throttle GROUP BY key_id');
+  const devices = await versionCounts(db, 'SELECT key_version AS v, COUNT(*) AS n FROM trusted_devices WHERE revoked_at IS NULL GROUP BY key_version');
+  const audit = await versionCounts(db, 'SELECT key_version AS v, COUNT(*) AS n FROM audit_logs WHERE chain_seq IS NOT NULL GROUP BY key_version');
+  return [
+    keySet('SESSION_KEYS / SESSION_SECRET', 'Session token HMAC (sign-in cookies)', config.sessionKeys, false, sessions),
+    keySet('THROTTLE_KEYS', 'Sign-in throttle bucket HMAC (email and address privacy)', config.throttleKeys, config.throttleKeysEphemeral, throttle),
+    keySet('DEVICE_KEYS', 'Trusted-device token HMAC', config.deviceKeys, config.deviceKeysEphemeral, devices),
+    keySet('AUDIT_KEYS', 'Audit-chain HMAC (tamper evidence)', config.auditKeys, config.auditKeysEphemeral, audit),
+    { name: 'BOOTSTRAP_TOKEN', purpose: 'One-time owner registration', required: false, configured: config.bootstrapToken !== undefined, ephemeral: false, versions: [], missingVersions: [] },
+    { name: 'GEMINI_API_KEY', purpose: 'AI provider credential (used only when live AI is on)', required: false, configured: config.ai.apiKey !== undefined, ephemeral: false, versions: [], missingVersions: [] },
+  ];
+}
+
+const count = async (db: Database, sql: string, params: (string | number)[] = []) => (await db.first<{ n: number }>(sql, params))?.n ?? 0;
+
+export async function securityStatus(db: Database, config: AppConfig, ownerId: string, now: Date): Promise<SecurityStatus> {
+  const warnings: Warning[] = [];
+  const warn = (level: Warning['level'], code: string, message: string) => warnings.push({ level, code, message });
+
+  let audit: SecurityStatus['audit'] = { status: 'error', entries: 0, failureCount: 0 };
+  try {
+    const result = await verifyAuditChain(db, config.auditKeys);
+    audit = { status: result.status, entries: result.entries, failureCount: result.failureCount };
+  } catch {
+    // reported below as 'error'
+  }
+  if (audit.status === 'failed') warn('critical', 'audit_failed', `The audit log failed verification (${audit.failureCount} problem${audit.failureCount === 1 ? '' : 's'}). Follow the audit-chain runbook; do not repair it.`);
+  else if (audit.status !== 'verified') warn('critical', 'audit_unverified', 'The audit log could not be verified.');
+
+  const keys = await keyReport(db, config);
+  for (const key of keys) {
+    if (key.ephemeral) warn('warning', 'ephemeral_key', `${key.name} is a temporary per-process key (test mode only). Nothing it protects survives a restart.`);
+    for (const missing of key.missingVersions) {
+      if (key.name === 'AUDIT_KEYS') warn('critical', 'audit_key_missing', `Audit entries signed with key "${missing.id}" (${missing.inUse}) cannot be verified: that key is no longer configured.`);
+      else warn('info', 'retired_key_in_use', `${missing.inUse} stored record(s) still name ${key.name} version "${missing.id}", which is no longer configured. They no longer work; this is expected after a retirement.`);
+    }
+  }
+  if (config.bootstrapToken !== undefined) warn('warning', 'bootstrap_token_set', 'BOOTSTRAP_TOKEN is still configured although the owner exists. Remove it from the server configuration.');
+  if (config.ai.activation === 'active') warn('info', 'ai_active', 'Live AI is on: conversation text is sent to the AI provider.');
+
+  const sessions = await count(db, 'SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND expires_at > ?', [ownerId, now.toISOString()]);
+  const devices = await count(db, 'SELECT COUNT(*) AS n FROM trusted_devices WHERE user_id = ? AND revoked_at IS NULL AND expires_at > ?', [ownerId, now.toISOString()]);
+  const enabled = await count(db, "SELECT COUNT(*) AS n FROM owner_permissions WHERE user_id = ? AND state = 'enabled'", [ownerId]);
+  const disabled = await count(db, "SELECT COUNT(*) AS n FROM owner_permissions WHERE user_id = ? AND state = 'disabled'", [ownerId]);
+  const actionCount = (status: string) => count(db, 'SELECT COUNT(*) AS n FROM action_requests WHERE user_id = ? AND status = ?', [ownerId, status]);
+  const actions = { awaitingApproval: await actionCount('awaiting_approval'), approved: await actionCount('approved'), executing: await actionCount('executing') };
+  if (actions.executing > 0) warn('warning', 'action_unfinished', `${actions.executing} action(s) started but never finished (for example the server stopped). They are never retried automatically; review them.`);
+
+  const recovery = await db.first<{ remaining: number }>(
+    `SELECT SUM(CASE WHEN c.used_at IS NULL THEN 1 ELSE 0 END) AS remaining FROM recovery_codes c JOIN recovery_batches b ON b.id = c.batch_id
+     WHERE b.user_id = ? AND b.superseded_at IS NULL`,
+    [ownerId],
+  );
+  const remaining = recovery?.remaining ?? 0;
+  if (remaining === 0) warn('warning', 'no_recovery_codes', 'You have no unused recovery codes. Generate a set so a forgotten password can be reset.');
+  else if (remaining < 3) warn('warning', 'few_recovery_codes', `Only ${remaining} recovery code(s) left. Generate a new set.`);
+
+  const switches = (await listSwitches(db, config.emergencyDisabled)).map((s) => ({
+    name: s.name, label: SWITCH_LABELS[s.name], active: s.active, enabled: s.enabled, available: s.available, forcedOff: s.forcedOff, updatedAt: s.updatedAt,
+  }));
+  for (const s of switches) {
+    if (!s.available) continue;
+    if (s.forcedOff) warn('info', 'switch_forced_off', `${s.label} is forced off by the server configuration (EMERGENCY_DISABLE).`);
+    else if (!s.active) warn('info', 'switch_off', `${s.label} is switched off.`);
+  }
+
+  return {
+    generatedAt: now.toISOString(),
+    audit,
+    keys,
+    sessions: { active: sessions },
+    devices: { active: devices },
+    permissions: { enabled, disabled },
+    actions,
+    switches,
+    warnings,
+  };
+}

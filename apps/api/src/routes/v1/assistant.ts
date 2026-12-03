@@ -34,6 +34,7 @@ import {
 } from '../../assistant/store';
 import { AppError } from '../../errors';
 import { requireOwner } from '../../middleware/require-auth';
+import { requireActive } from '../../security/switches';
 import { parseJson } from '../../middleware/validate';
 import type { Services } from '../../services';
 
@@ -153,6 +154,8 @@ export function assistantRoutes(services: Services) {
   // pipeline, and provider/model/credentials/ownership are never client input (F2.4).
   routes.post('/respond', async (c) => {
     const input = await parseJson(c, respondRequestSchema);
+    // F2.7 emergency switch: when AI replies are off, nothing is sent to the provider and nothing is stored.
+    await requireActive(db, services.config.emergencyDisabled, 'ai_responses');
     const body = await respond(
       { services, userId: userIdOf(c), requestId: c.get('requestId'), signal: c.req.raw.signal },
       { conversationId: input.conversationId, message: input.message },

@@ -1,0 +1,89 @@
+# Emergency runbooks (F2.7)
+
+Short procedures for the owner. Each step is marked:
+
+- **[app]**: done in EVIE itself (Settings), from any signed-in browser. Works today.
+- **[host]**: needs access to the server's configuration or files (`.env`, `DATABASE_PATH`, restart). Works today for a self-hosted Node server.
+- **[provider]**: needs a hosting or provider account (for example a future Cloudflare deployment, or Google for the Gemini key). Not available until such hosting exists. EVIE has never been deployed.
+
+General rules:
+
+- Do not delete the database or the audit log to "clean up". Preserve them as evidence first (copy the database file).
+- Every change made in Settings is recorded in the audit chain.
+- A device that is offline cannot be reached. EVIE cannot wipe or lock a lost phone. It can only make the server refuse that device's session and trusted-device tokens, which takes effect the moment the device next talks to the server.
+
+## 1. Suspected account compromise (someone else may know the password or have a session)
+
+1. **[app]** Settings → Security → switch off **Approving and running actions** and **Granting permissions**. This freezes anything consequential.
+2. **[app]** Settings → Devices → **Sign out everywhere else**. Trusted browsers are revoked in the same step.
+3. **[app]** Change the password. This rotates this session, revokes all other sessions, and revokes every other trusted browser.
+4. **[app]** Settings → Recovery codes → **Generate new codes** (the old set stops working). Store the new set offline.
+5. **[app]** Review Settings → What EVIE may do, and Waiting for your approval. Turn off anything unexpected, and reject or cancel unknown actions.
+6. **[app]** Check Settings → Security: the audit log should be **Verified**. Review the recent events in the database (`audit_logs`) if you have host access.
+7. Switch the frozen capabilities back on only when satisfied. If you cannot sign in at all, use the recovery code reset, or **[host]** set `EMERGENCY_DISABLE=action_execution,permission_grants,device_enrollment` and restart while you investigate.
+
+## 2. Lost or stolen device
+
+1. **[app]** From another signed-in browser: Settings → Devices → **Sign out** that device, and Settings → Trusted browsers → **Remove** it (both ask for your password).
+2. If no other browser is signed in, sign in on a new one (password, or recovery code if needed), then do step 1.
+3. **[app]** If the device was unlocked or may have been used: follow runbook 1.
+4. Limits: the phone itself is not wiped. The PWA keeps no conversation, token or key in browser storage (the session is an HttpOnly cookie), so once the server refuses its session, nothing useful remains in the app.
+
+## 3. Revoking trusted devices and sessions
+
+- **One other device:** **[app]** Settings → Devices → Sign out (needs your password within 10 minutes).
+- **Every other device:** **[app]** Settings → Devices → Sign out everywhere else. This also revokes trusted browsers.
+- **Everything, including this browser:** **[app]** Sign out everywhere.
+- **Stop new browsers becoming trusted:** **[app]** Settings → Security → switch off **Registering new trusted browsers**.
+- **If the app is unusable:** **[host]** retire the session key (runbook 5). This signs everyone out at once.
+
+## 4. Suspected audit-chain failure (Settings → Security shows "FAILED" or "Not verified")
+
+1. **Do not repair or rewrite anything.** The failure is the evidence.
+2. **[host]** Stop the server and **copy the database file** (`DATABASE_PATH`) to safe storage. Keep the copy unchanged.
+3. Note the failure codes and positions shown (for example `mac_invalid` at 42). They say what changed, without content. [AUDIT.md](AUDIT.md) explains each code.
+4. Check whether `AUDIT_KEYS` was edited recently. A removed key shows as `unknown_key_version`; put the key back. That is a configuration problem, not tampering.
+5. If the cause is not configuration, treat it as a compromise of the host or database: follow runbooks 1 and 5. Audit writes stay refused (fail closed) while the newest entry cannot be verified, which pauses sign-ins and other audited operations. That is deliberate.
+6. Restoring operation needs a decision. Either restore a known-good backup (runbook 8, which loses later data), or keep the damaged database as evidence and start a fresh one. There is no automatic "re-seal"; this is an open owner decision.
+
+## 5. Suspected key compromise
+
+For any key: generate a new secret (`openssl rand -base64 48`), put it **first** in the list, and restart **[host]**. Then:
+
+| Key | Retire the compromised version? | Consequence |
+|---|---|---|
+| `SESSION_KEYS` | yes, immediately | everyone is signed out |
+| `DEVICE_KEYS` | yes, immediately | trusted browsers are forgotten |
+| `THROTTLE_KEYS` | yes | running lockouts restart from zero |
+| `AUDIT_KEYS` | **no, keep it listed** (history must stay verifiable). Note the compromise time: entries after it are no longer proof against whoever holds the key. | none to operation |
+| `BOOTSTRAP_TOKEN` | remove it | none (the owner already exists) |
+| `GEMINI_API_KEY` | revoke it **[provider]** at Google, then set the new one or leave AI off | AI unavailable until replaced |
+
+Run `npm run security:keys -w @assistant/api` **[host]** before and after to confirm the configuration and what depends on each version. On a future Cloudflare deployment, secrets are changed with `wrangler secret put` **[provider]**. This has never been done.
+
+## 6. Disabling dangerous capabilities
+
+- **[app]** Settings → Security → Emergency switches: AI replies, approving and running actions, granting permissions, registering new trusted browsers. This needs your password within 10 minutes and takes effect on the next request.
+- **[host]** `EMERGENCY_DISABLE=ai_responses,action_execution,permission_grants,device_enrollment` plus a restart. This cannot be undone from the app, so use it when the account itself may be compromised.
+- **[host]** `AI_ENABLED=false` turns live AI off entirely at the configuration level.
+- Integrations and recording do not exist; their switches are permanently off.
+
+## 7. Recovering from an accidental configuration change
+
+1. **[host]** Run `npm run security:keys -w @assistant/api`. It names exactly what is wrong (missing key, reused secret, unknown switch name) without printing values. The server refuses to start in the same cases.
+2. A removed key that records still depend on: put it back (the report lists the version ids still in use).
+3. A switch turned off by mistake: **[app]** switch it back on. If it shows "forced off by the server configuration", remove the name from `EMERGENCY_DISABLE` **[host]** and restart.
+4. A permission turned on by mistake: **[app]** turn it off. If needed, check Waiting for your approval and cancel anything that relied on it.
+
+## 8. Restoring from a backup safely
+
+**[host]** Only a self-hosted SQLite file backup exists today. D1 export and restore **[provider]** is unverified.
+
+1. Stop the server. Copy the current database aside (evidence) before replacing anything.
+2. Restore the backup file to `DATABASE_PATH`. Keep the **same key configuration** (every audit key version that signed the backup must be listed). Run `npm run db:migrate` (it applies only missing migrations, never rewrites).
+3. Start the server and check Settings → Security. The audit log should verify.
+4. Understand what a restore means:
+   - Everything after the backup is gone, including sessions, devices, permission changes and audit entries.
+   - The audit chain cannot detect a whole-database rollback; an older consistent backup verifies as consistent ([AUDIT.md](AUDIT.md)).
+   - Sessions or devices revoked after the backup **come back**. So after a restore, run runbook 3 (**sign out everywhere**), review permissions, and consider rotating `SESSION_KEYS` and `DEVICE_KEYS` if the restore followed a compromise.
+5. A deletion journal (re-applying deletions after a restore) is planned for a later stage and does not exist yet.

@@ -10,7 +10,8 @@
 import { CAPABILITIES, PERMISSION_RESOURCES, type Capability, type Permission, type PermissionResource } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import type { Database } from '../db/types';
-import type { SessionKey } from '../env';
+import type { EmergencySwitchName, SessionKey } from '../env';
+import { capabilityDisabled, isActive, requireActive, sqlActive } from '../security/switches';
 import { AppError } from '../errors';
 
 export interface PermissionRef {
@@ -71,8 +72,13 @@ export async function setPermission(
   userId: string,
   input: { capability: Capability; resource: PermissionResource; state: 'enabled' | 'disabled' },
   now: Date,
+  forcedOff: readonly EmergencySwitchName[] = [],
 ): Promise<{ permission: Permission; changed: boolean }> {
   const ts = now.toISOString();
+  // F2.7: granting or re-enabling can be frozen by the emergency switch. Disabling and revoking never can.
+  const granting = input.state === 'enabled';
+  if (granting) await requireActive(db, forcedOff, 'permission_grants');
+  const gate = sqlActive('permission_grants');
   type Outcome = { id: string | null; changed: boolean; audit: string | null };
   const outcome = await withAuditChain<Outcome>(db, auditKeys, async (link) => {
     const current = await db.first<Row>(
@@ -83,10 +89,20 @@ export async function setPermission(
     if (!current) {
       if (input.state === 'disabled') return { statements: [], result: { id: null, changed: false, audit: null } };
       const id = crypto.randomUUID();
-      const audit = await link.insert({ userId, event: 'permission.granted', entityType: 'permission', entityId: id, metadata: { capability: input.capability, resource: input.resource } }, now);
+      const claim = crypto.randomUUID();
+      const audit = await link.insert(
+        { userId, event: 'permission.granted', entityType: 'permission', entityId: id, metadata: { capability: input.capability, resource: input.resource } },
+        now,
+        { condition: { sql: 'EXISTS (SELECT 1 FROM owner_permissions WHERE id = ? AND last_claim = ?)', params: [id, claim] } },
+      );
       return {
         statements: [
-          { sql: "INSERT INTO owner_permissions (id, user_id, capability, resource, state, version, created_at, updated_at) VALUES (?, ?, ?, ?, 'enabled', 1, ?, ?)", params: [id, userId, input.capability, input.resource, ts, ts] },
+          {
+            // The switch is re-checked inside the insert itself: a grant can never slip past a concurrent freeze.
+            sql: `INSERT INTO owner_permissions (id, user_id, capability, resource, state, version, last_claim, created_at, updated_at)
+                  SELECT ?, ?, ?, ?, 'enabled', 1, ?, ?, ? WHERE ${gate.sql}`,
+            params: [id, userId, input.capability, input.resource, claim, ts, ts, ...gate.params],
+          },
           audit.statement,
         ],
         result: { id, changed: true, audit: audit.id },
@@ -103,7 +119,10 @@ export async function setPermission(
     );
     return {
       statements: [
-        { sql: 'UPDATE owner_permissions SET state = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ?', params: [input.state, next, claim, ts, current.id, userId, current.version] },
+        {
+          sql: `UPDATE owner_permissions SET state = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ?${granting ? ` AND ${gate.sql}` : ''}`,
+          params: [input.state, next, claim, ts, current.id, userId, current.version, ...(granting ? gate.params : [])],
+        },
         audit.statement,
       ],
       result: { id: current.id, changed: true, audit: audit.id },
@@ -113,7 +132,10 @@ export async function setPermission(
     if (/UNIQUE constraint failed/.test(error instanceof Error ? error.message : String(error))) throw permissionConflict();
     throw error;
   });
-  if (outcome.audit && !(await db.first('SELECT id FROM audit_logs WHERE id = ?', [outcome.audit]))) throw permissionConflict();
+  if (outcome.audit && !(await db.first('SELECT id FROM audit_logs WHERE id = ?', [outcome.audit]))) {
+    if (granting && !(await isActive(db, forcedOff, 'permission_grants'))) throw capabilityDisabled('permission_grants');
+    throw permissionConflict();
+  }
   if (!outcome.id) return { permission: { id: '', capability: input.capability, resource: input.resource, state: 'disabled', version: 0, updatedAt: ts }, changed: false };
   const row = (await db.first<Row>('SELECT id, capability, resource, state, version, updated_at FROM owner_permissions WHERE id = ?', [outcome.id]))!;
   return { permission: { id: row.id, capability: row.capability, resource: row.resource, state: row.state as 'enabled' | 'disabled', version: row.version, updatedAt: row.updated_at }, changed: outcome.changed };

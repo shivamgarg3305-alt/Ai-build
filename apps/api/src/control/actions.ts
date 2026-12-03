@@ -21,7 +21,8 @@ import { screenInstruction } from '../assistant/guard';
 import { addPreference, countPreferences, removePreference } from '../assistant/store';
 import { withAuditChain } from '../auth/audit';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
-import type { SessionKey } from '../env';
+import type { EmergencySwitchName, SessionKey } from '../env';
+import { requireActive, sqlActive } from '../security/switches';
 import { AppError } from '../errors';
 import { findEnabledPermission, permissionDenied, requirePermission, type PermissionRef } from './permissions';
 
@@ -169,6 +170,18 @@ export interface ActionContext {
   userId: string;
   now: Date;
   policy: { actionTtlMs: number; approvalTtlMs: number };
+  /** F2.7: emergency switches forced off by the server (EMERGENCY_DISABLE). */
+  forcedOff?: readonly EmergencySwitchName[];
+}
+
+/**
+ * F2.7: the permission condition plus the action_execution emergency switch, checked inside the same atomic statement
+ * that approves or claims an action, so switching actions off can never lose a race with an approval or execution.
+ */
+function gatedPermissionCondition(refs: PermissionRef[], userId: string): { sql: string; params: SqlValue[] } {
+  const perms = permissionCondition(refs, userId);
+  const gate = sqlActive('action_execution');
+  return { sql: `${perms.sql} AND ${gate.sql}`, params: [...perms.params, ...gate.params] };
 }
 
 const notFound = () => AppError.notFound('Action not found.');
@@ -324,6 +337,7 @@ const permissionCondition = (refs: PermissionRef[], userId: string): { sql: stri
  * the owner was shown, to this session lineage, to the current permission versions, and to an expiry.
  */
 export async function approveAction(ctx: ActionContext, id: string, input: { payloadHash: string; sessionLineage: string }): Promise<ActionInfo> {
+  await requireActive(ctx.db, ctx.forcedOff ?? [], 'action_execution'); // frozen: nothing is approved
   const row = await load(ctx, id);
   const def = definitionOf(row.type);
   if (row.status !== 'awaiting_approval') throw new AppError(409, 'action_not_awaiting_approval', 'This action is not waiting for approval.');
@@ -337,7 +351,7 @@ export async function approveAction(ctx: ActionContext, id: string, input: { pay
   const approvalId = crypto.randomUUID();
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + ctx.policy.approvalTtlMs).toISOString();
-  const perms = permissionCondition(refs, ctx.userId);
+  const perms = gatedPermissionCondition(refs, ctx.userId);
   const still = `EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND revision = ? AND status = 'awaiting_approval' AND payload_hash = ?) AND ${perms.sql}`;
   const changed = await transition(
     ctx,
@@ -378,6 +392,8 @@ export async function cancelAction(ctx: ActionContext, id: string): Promise<Acti
  * at the approved versions). Only the request whose claim committed runs the executor.
  */
 export async function executeAction(ctx: ActionContext, id: string, input: { approvalId: string; sessionLineage: string }): Promise<ActionInfo> {
+  // F2.7: frozen means nothing runs. The action and its approval are left exactly as they are.
+  await requireActive(ctx.db, ctx.forcedOff ?? [], 'action_execution');
   const row = await load(ctx, id);
   const def = definitionOf(row.type);
   if (row.status !== 'approved' || row.approval_id !== input.approvalId) {
@@ -406,7 +422,7 @@ export async function executeAction(ctx: ActionContext, id: string, input: { app
 
   // The claim: consume the approval and start execution in ONE batch, re-checking everything in SQL.
   const ts = ctx.now.toISOString();
-  const perms = permissionCondition(refs, ctx.userId);
+  const perms = gatedPermissionCondition(refs, ctx.userId); // permissions AND the action_execution switch, atomically
   let claimed = '';
   const started = await transition(
     ctx,

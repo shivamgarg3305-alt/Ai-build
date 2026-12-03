@@ -45,6 +45,7 @@ import {
 } from '../../auth/sessions';
 import { AuthThrottle, keyRef, type ThrottleKey } from '../../auth/throttle';
 import { findPasswordHash, findUserByEmail, findUserById, registerOwner } from '../../auth/users';
+import { isActive } from '../../security/switches';
 import { AppError } from '../../errors';
 import { parseJson } from '../../middleware/validate';
 import { isRecentlyAuthenticated, reauthRequired, requireRecentAuth } from '../../middleware/reauth';
@@ -179,7 +180,7 @@ export function authRoutes(services: Services) {
     }
     // The trusted device: rotated on every successful sign-in from it (only the winner of concurrent sign-ins gets
     // the new secret), kept without a new cookie within the grace period, or registered now.
-    let deviceId: string;
+    let deviceId: string | null = null;
     let issuedDevice: IssuedDevice | null = null;
     if (device?.status === 'current') {
       deviceId = device.deviceId;
@@ -188,7 +189,7 @@ export function authRoutes(services: Services) {
     } else if (device?.status === 'grace') {
       deviceId = device.deviceId;
       await touchDevice(db, device.deviceId, now);
-    } else {
+    } else if (await isActive(db, config.emergencyDisabled, 'device_enrollment')) {
       issuedDevice = await issueDevice(db, config.deviceKeys, user.id, deviceLabel(c.req.header('user-agent')), now, config.devices);
       deviceId = issuedDevice.deviceId;
       await recordAudit(db, config.auditKeys, { userId: user.id, event: 'auth.device_registered', entityType: 'trusted_device', entityId: deviceId }, now);

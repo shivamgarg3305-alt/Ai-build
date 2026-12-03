@@ -2,6 +2,7 @@ import { AiStatusCard } from '../components/AiStatusCard';
 import { HealthCard } from '../components/HealthCard';
 import { PendingActionsCard, PermissionsCard } from '../components/PermissionsCard';
 import { RecoveryCodesCard } from '../components/RecoveryCodesCard';
+import { SecurityCard } from '../components/SecurityCard';
 import { SessionsCard } from '../components/SessionsCard';
 import { TrustedDevicesCard } from '../components/TrustedDevicesCard';
 import { useAuth } from '../hooks/useAuth';
@@ -17,6 +18,8 @@ export function SettingsPage() {
       <AiStatusCard />
       <h2 className="section-title section-gap">System status</h2>
       <HealthCard />
+      <h2 className="section-title section-gap">Security</h2>
+      <SecurityCard />
       <h2 className="section-title section-gap">What EVIE may do</h2>
       <PermissionsCard />
       <h2 className="section-title section-gap">Waiting for your approval</h2>

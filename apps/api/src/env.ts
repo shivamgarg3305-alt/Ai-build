@@ -64,6 +64,10 @@ const envSchema = z.object({
   ACTION_APPROVAL_TTL_SECONDS: z.coerce.number().int().min(60).max(3600).default(600),
   // How long a proposed action may wait before it expires unexecuted.
   ACTION_TTL_HOURS: z.coerce.number().int().min(1).max(24 * 30).default(24 * 7),
+  // F2.7 operator override: comma-separated emergency switches forced OFF for this process, whatever the database says
+  // (ai_responses, action_execution, permission_grants, device_enrollment). Nothing in the API can undo it. Unknown names
+  // are refused at startup.
+  EMERGENCY_DISABLE: z.string().optional(),
 
   // ---- AI provider (Phase 3). Everything is off until the owner turns it on. ----
   AI_ENABLED: flag,
@@ -216,6 +220,32 @@ function parseSessionKeys(keys: string | undefined, secret: string | undefined, 
   return parseKeyList('SESSION_KEYS', keys, problems);
 }
 
+/** F2.7 emergency switches (migration 0012). integrations and recording are not built: always off. */
+export const EMERGENCY_SWITCHES = ['ai_responses', 'action_execution', 'permission_grants', 'device_enrollment', 'integrations', 'recording'] as const;
+export type EmergencySwitchName = (typeof EMERGENCY_SWITCHES)[number];
+
+function checkSecretSeparation(groups: [string, string[]][], problems: string[]): void {
+  const owner = new Map<string, string>();
+  for (const [name, secrets] of groups) {
+    const seenHere = new Set<string>();
+    for (const secret of secrets) {
+      if (seenHere.has(secret)) problems.push(`${name}: the same secret is listed under two key ids`);
+      seenHere.add(secret);
+      const previous = owner.get(secret);
+      if (previous && previous !== name) problems.push(`${name}: must not reuse a secret already used by ${previous}`);
+      else owner.set(secret, name);
+    }
+  }
+}
+
+function parseEmergencyDisable(value: string | undefined, problems: string[]): EmergencySwitchName[] {
+  if (value === undefined || value.trim() === '') return [];
+  const names = value.split(',').map((n) => n.trim()).filter(Boolean);
+  const unknown = names.filter((n) => !(EMERGENCY_SWITCHES as readonly string[]).includes(n));
+  if (unknown.length > 0) problems.push(`EMERGENCY_DISABLE: unknown switch name(s) ${unknown.join(', ')}; known: ${EMERGENCY_SWITCHES.join(', ')}`);
+  return [...new Set(names.filter((n): n is EmergencySwitchName => (EMERGENCY_SWITCHES as readonly string[]).includes(n)))];
+}
+
 export interface AppConfig {
   env: 'development' | 'test' | 'production';
   logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
@@ -249,6 +279,8 @@ export interface AppConfig {
   authThrottle: AuthThrottleConfig;
   /** F2.6: approval and action lifetimes. */
   actions: { approvalTtlMs: number; actionTtlMs: number };
+  /** F2.7: emergency switches forced off by the operator (EMERGENCY_DISABLE). */
+  emergencyDisabled: EmergencySwitchName[];
   ai: AiConfig;
   version: string;
 }
@@ -275,9 +307,20 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
   const device = parseThrottleKeys(e.DEVICE_KEYS, e.NODE_ENV, extra, 'DEVICE_KEYS', 'd1');
   const audit = parseThrottleKeys(e.AUDIT_KEYS, e.NODE_ENV, extra, 'AUDIT_KEYS', 'a1');
-  // The audit key must be its own secret: never a session, throttle or device secret (or the bootstrap token).
-  const otherSecrets = new Set([...sessionKeys, ...throttle.keys, ...device.keys].map((k) => k.secret).concat(e.BOOTSTRAP_TOKEN ?? []));
-  if (audit.keys.some((k) => otherSecrets.has(k.secret))) extra.push('AUDIT_KEYS: must not reuse a session, throttle, device or bootstrap secret');
+  // F2.7: every subsystem has its OWN secrets. A secret appearing in two subsystems (or twice in one key list) is
+  // refused at startup (fail closed). Messages name variables only, never values.
+  checkSecretSeparation(
+    [
+      [e.SESSION_KEYS !== undefined ? 'SESSION_KEYS' : 'SESSION_SECRET', sessionKeys.map((k) => k.secret)],
+      ['THROTTLE_KEYS', throttle.ephemeral ? [] : throttle.keys.map((k) => k.secret)],
+      ['DEVICE_KEYS', device.ephemeral ? [] : device.keys.map((k) => k.secret)],
+      ['AUDIT_KEYS', audit.ephemeral ? [] : audit.keys.map((k) => k.secret)],
+      ['BOOTSTRAP_TOKEN', e.BOOTSTRAP_TOKEN ? [e.BOOTSTRAP_TOKEN] : []],
+      ['GEMINI_API_KEY', e.GEMINI_API_KEY ? [e.GEMINI_API_KEY] : []],
+    ],
+    extra,
+  );
+  const emergencyDisabled = parseEmergencyDisable(e.EMERGENCY_DISABLE, extra);
   const appOrigin = parseAppOrigin(e.APP_ORIGIN, e.NODE_ENV, extra);
   const password: PasswordPolicy = { iterations: e.PASSWORD_PBKDF2_ITERATIONS };
   try {
@@ -317,6 +360,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     password,
     authThrottle: structuredClone(AUTH_THROTTLE_DEFAULTS),
     actions: { approvalTtlMs: e.ACTION_APPROVAL_TTL_SECONDS * 1000, actionTtlMs: e.ACTION_TTL_HOURS * 3_600_000 },
+    emergencyDisabled,
     ai: {
       provider: e.AI_PROVIDER,
       activation,

@@ -425,3 +425,51 @@ export const updateActionPayloadRequestSchema = z.strictObject({ payload: z.reco
 /** The owner approves the exact payload they were shown, identified by its hash. */
 export const approveActionRequestSchema = z.strictObject({ payloadHash: z.string().regex(/^[0-9a-f]{64}$/) });
 export const executeActionRequestSchema = z.strictObject({ approvalId: z.string().uuid() });
+
+// ---- Security status and emergency switches (F2.7) --------------------------------------------------------------
+export const EMERGENCY_SWITCH_NAMES = ['ai_responses', 'action_execution', 'permission_grants', 'device_enrollment', 'integrations', 'recording'] as const;
+export type EmergencySwitch = (typeof EMERGENCY_SWITCH_NAMES)[number];
+
+export const switchStateSchema = z.object({
+  name: z.enum(EMERGENCY_SWITCH_NAMES),
+  label: z.string(),
+  /** The capability may run right now. */
+  active: z.boolean(),
+  enabled: z.boolean(),
+  /** false: the capability is not built yet; it can never be turned on. */
+  available: z.boolean(),
+  /** Forced off by the server's EMERGENCY_DISABLE: cannot be turned on from here. */
+  forcedOff: z.boolean(),
+  updatedAt: z.string(),
+});
+export type SwitchStateInfo = z.infer<typeof switchStateSchema>;
+
+/** Key configuration WITHOUT values: names, version ids and how many stored records depend on each version. */
+export const keyStatusSchema = z.object({
+  name: z.string(),
+  purpose: z.string(),
+  required: z.boolean(),
+  configured: z.boolean(),
+  ephemeral: z.boolean(),
+  versions: z.array(z.object({ id: z.string(), current: z.boolean(), inUse: z.number().int().nonnegative() })),
+  /** Versions stored records still name but that are not configured (those records no longer verify or work). */
+  missingVersions: z.array(z.object({ id: z.string(), inUse: z.number().int().nonnegative() })),
+});
+
+export const securityWarningSchema = z.object({ level: z.enum(['critical', 'warning', 'info']), code: z.string(), message: z.string() });
+
+export const securityStatusSchema = z.object({
+  generatedAt: z.string(),
+  audit: z.object({ status: z.enum(['verified', 'failed', 'unsealed', 'error']), entries: z.number().int().nonnegative(), failureCount: z.number().int().nonnegative() }),
+  keys: z.array(keyStatusSchema),
+  sessions: z.object({ active: z.number().int().nonnegative() }),
+  devices: z.object({ active: z.number().int().nonnegative() }),
+  permissions: z.object({ enabled: z.number().int().nonnegative(), disabled: z.number().int().nonnegative() }),
+  actions: z.object({ awaitingApproval: z.number().int().nonnegative(), approved: z.number().int().nonnegative(), executing: z.number().int().nonnegative() }),
+  switches: z.array(switchStateSchema),
+  warnings: z.array(securityWarningSchema),
+});
+export type SecurityStatus = z.infer<typeof securityStatusSchema>;
+
+/** Strict: only the switch and the wanted state. */
+export const setSwitchRequestSchema = z.strictObject({ name: z.enum(EMERGENCY_SWITCH_NAMES), enabled: z.boolean() });

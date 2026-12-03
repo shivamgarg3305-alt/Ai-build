@@ -473,6 +473,41 @@ test('F2.6: every permission starts off; turning one on is owner-only, password-
   await expectClean('permissions');
 });
 
+test('F2.7: the owner sees the security status without any secret value, and an emergency switch stops the capability at once', async () => {
+  await page.goto('/settings');
+  const card = page.locator('.panel').filter({ hasText: 'Emergency switches' });
+  await expect(card.getByText('AUDIT_KEYS')).toBeVisible();
+  await expect(card.getByText('Set (a1)')).toBeVisible();
+  await expect(card.getByText('Not built yet: always off.')).toHaveCount(2);
+  const html = await page.content();
+  for (const fragment of ['e2e-synthetic-audit-key', 'e2e-synthetic-device-key', 'e2e-synthetic-throttle-key', 'e2e-synthetic-session-secret', 'e2e-synthetic-bootstrap']) expect(html).not.toContain(fragment);
+
+  const confirm = async () => {
+    const form = card.getByRole('form', { name: 'Confirm with your password' });
+    if (await form.isVisible().catch(() => false)) {
+      await form.getByLabel('Password').fill(OWNER.password);
+      await form.getByRole('button', { name: 'Confirm' }).click();
+    }
+  };
+  await card.getByRole('button', { name: 'Switch off: Granting permissions' }).click();
+  await confirm();
+  await expect(card.getByRole('button', { name: 'Switch on: Granting permissions' })).toBeVisible();
+  // Enforced by the server, not the page: a direct request is refused.
+  const refused = await page.evaluate(async () => {
+    const res = await fetch('/api/v1/permissions', { method: 'PUT', headers: { 'content-type': 'application/json', 'x-pappu-request': '1' }, body: JSON.stringify({ capability: 'read', resource: 'email', state: 'enabled' }) });
+    return { status: res.status, code: ((await res.json()) as { error: { code: string } }).error.code };
+  });
+  expect(refused).toEqual({ status: 503, code: 'capability_disabled' });
+  await card.getByRole('button', { name: 'Switch on: Granting permissions' }).click();
+  await confirm();
+  await expect(card.getByRole('button', { name: 'Switch off: Granting permissions' })).toBeVisible();
+  const db = new DatabaseSync(DATABASE_PATH);
+  const events = db.prepare("SELECT event FROM audit_logs WHERE event LIKE 'security.switch_%' ORDER BY chain_seq").all() as { event: string }[];
+  db.close();
+  expect(events.map((e) => e.event)).toEqual(['security.switch_disabled', 'security.switch_enabled']);
+  await expectClean('security status');
+});
+
 test('F2.5: the owner sees the audit log verified, and the database refuses to rewrite it', async () => {
   await page.goto('/settings');
   await expect(page.getByText(/\d+ entries, verified/)).toBeVisible();

@@ -11,6 +11,8 @@ import {
   actionResponseSchema,
   actionsResponseSchema,
   permissionsResponseSchema,
+  securityStatusSchema,
+  type SecurityStatus,
   type ActionInfo,
   type Permission,
   respondResponseSchema,
@@ -282,3 +284,9 @@ export const rejectAction = async (id: string): Promise<ActionInfo> =>
 
 export const executeAction = async (id: string, approvalId: string): Promise<ActionInfo> =>
   (await apiRequest(`/actions/${encodeURIComponent(id)}/execute`, { method: 'POST', body: { approvalId }, schema: actionResponseSchema })).action;
+
+// ---- security status and emergency switches (F2.7) --------------------------------------------------------------
+export const fetchSecurityStatus = (signal?: AbortSignal): Promise<SecurityStatus> => apiRequest('/security/status', { schema: securityStatusSchema, signal });
+
+/** Sensitive (either direction): may fail with reauth_required (403). */
+export const setEmergencySwitch = (name: string, enabled: boolean): Promise<void> => apiRequest<void>('/security/switches', { method: 'PUT', body: { name, enabled } });

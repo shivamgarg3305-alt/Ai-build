@@ -5,6 +5,7 @@ import { assistantRoutes } from './assistant';
 import { actionRoutes, permissionRoutes } from './control';
 import { authRoutes } from './auth';
 import { healthRoutes } from './health';
+import { securityRoutes } from './security';
 
 export function v1Routes(services: Services) {
   const routes = new Hono<AppEnv>();
@@ -13,5 +14,6 @@ export function v1Routes(services: Services) {
   routes.route('/assistant', assistantRoutes(services));
   routes.route('/permissions', permissionRoutes(services));
   routes.route('/actions', actionRoutes(services));
+  routes.route('/security', securityRoutes(services));
   return routes;
 }

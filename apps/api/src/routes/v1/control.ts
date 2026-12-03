@@ -54,7 +54,7 @@ export function permissionRoutes(services: Services) {
 
   routes.put('/', requireRecentAuth(services), async (c) => {
     const input = await parseJson(c, setPermissionRequestSchema);
-    const { permission, changed } = await setPermission(db, config.auditKeys, authOf(c).userId, input, nowOf(services));
+    const { permission, changed } = await setPermission(db, config.auditKeys, authOf(c).userId, input, nowOf(services), config.emergencyDisabled);
     return c.json({ permission, changed });
   });
 
@@ -69,7 +69,7 @@ export function permissionRoutes(services: Services) {
 export function actionRoutes(services: Services) {
   const { db, config } = services;
   const routes = new Hono<AppEnv>();
-  const ctx = (c: Parameters<typeof authOf>[0]): ActionContext => ({ db, auditKeys: config.auditKeys, userId: authOf(c).userId, now: nowOf(services), policy: config.actions });
+  const ctx = (c: Parameters<typeof authOf>[0]): ActionContext => ({ db, auditKeys: config.auditKeys, userId: authOf(c).userId, now: nowOf(services), policy: config.actions, forcedOff: config.emergencyDisabled });
   const reply = (c: { header(name: string, value: string): void; json(body: unknown, status?: 200 | 201): Response }, action: unknown, status: 200 | 201 = 200) => {
     c.header('cache-control', 'no-store');
     return c.json({ action }, status);
