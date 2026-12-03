@@ -24,7 +24,7 @@ Tests:
 | `GET` | `/api/v1/assistant/conversations/current` | The most recent conversation with its messages (kept from F2.4). |
 | `GET` | `/api/v1/assistant/conversations/:id` | One conversation with its messages (kept from F2.4). |
 | `GET` | `/api/v1/assistant/conversations/:id/messages?after=N&limit=M` | **Delta sync**: messages with `seq > N`, in order, a page at a time (`limit` 1–200, default 100), plus `lastSeq` and `hasMore`. |
-| `PATCH` | `/api/v1/assistant/conversations/:id` | `{title}` (1–80 characters). The title is not written to the audit log; the rename event is. |
+| `PATCH` | `/api/v1/assistant/conversations/:id` | `{title}` (1–80 characters), with an optional `expectedTitle` (F7, `null` for untitled): if the title has changed since, 409 `stale_version`. The title is not written to the audit log; the rename event is. |
 | `DELETE` | `/api/v1/assistant/conversations/:id` | Deletes the conversation and its messages. Needs a password proof within the last 10 minutes. |
 
 Another owner's conversation, a missing one and a malformed id all get the same 404 with no data.

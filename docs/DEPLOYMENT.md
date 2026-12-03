@@ -76,6 +76,7 @@ Add the next numbered migration file, apply it to the target database (`db:migra
 
 - [ ] `NODE_ENV=production` and `APP_ORIGIN` set to the exact https origin users open
 - [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each, all different; `AUDIT_KEYS` backed up separately from the database
+- [ ] F7: `/sw.js` is served from the origin root with `Cache-Control: no-cache` (the Node server does this; on Workers Static Assets it is unverified). `/offline.html` and `/icons/*` are served. EVIE was checked on a real iPhone (Safari, Add to Home Screen) and a real Android phone (Chrome, Install app) on the real HTTPS origin (docs/CROSS_DEVICE.md).
 - [ ] Migrations `0001` to `0015` applied before the new code is deployed (0010: audit chain, legacy audit rows kept and sealed on first start; 0011: permissions and actions; 0012: emergency switches; 0013: message sequence numbers and duplicate-safe retries; 0014: memory vault; 0015: life timeline and knowledge graph)
 - [ ] `npm run security:keys -w @assistant/api` passes with the production configuration, and every secret is distinct (docs/SECURITY.md)
 - [ ] Settings → Security shows no critical warning; the runbooks in docs/RUNBOOKS.md have been read

@@ -174,7 +174,7 @@ A **link correction** creates a new link that supersedes the old one. The old li
 | List and search | `GET /api/v1/life/entities` | `type` (comma list), `status`, `q`, `excluded` |
 | Inspect evidence, history and relationships | `GET /api/v1/life/entities/:id` | `asOf=YYYY-MM-DD`; `relatedDecisions` for decisions |
 | Record | `POST /api/v1/life/entities` | `owner_stated` by default |
-| Correct, or record a change | `POST /api/v1/life/entities/:id/versions` | `change`: `corrected`, `evolved`, `progress`, `state` or `outcome` |
+| Correct, or record a change | `POST /api/v1/life/entities/:id/versions` | `change`: `corrected`, `evolved`, `progress`, `state` or `outcome`. Optional `expectedVersion` (F7): if the record has moved on, 409 `stale_version` and nothing is written |
 | Mark outdated, disputed or current | `POST /api/v1/life/entities/:id/status` | |
 | Exclude from retrieval | `PUT /api/v1/life/entities/:id/retrieval` | |
 | Delete a record | `DELETE /api/v1/life/entities/:id` | **recent password required**; erases the record, every version and every relationship that touches it |

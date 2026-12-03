@@ -87,6 +87,8 @@ The web UI was migrated to the black-and-white system in F2.0.
 | `apps/web/index.html` | `theme-color` `#FFFFFF`, `color-scheme` light, iOS status bar `default` |
 | `apps/web/public/manifest.webmanifest` | `background_color` and `theme_color` `#FFFFFF` |
 | `apps/web/public/icon.svg` | **Exception:** coloured placeholder, untouched (see Logo) |
+| `apps/web/public/icons/*.png` | **Same exception (F7):** rasterised from the unchanged placeholder for installation (192, 512, maskable 512, Apple 180). The maskable and Apple icons only add `#FFFFFF` padding. Regenerate them from the approved logo when it is supplied; never redraw them by hand |
+| `apps/web/public/offline.html`, `offline.css` | Only `#FFFFFF` and `#000000` (F7 offline page) |
 
 Still open, not decided by F2.0:
 

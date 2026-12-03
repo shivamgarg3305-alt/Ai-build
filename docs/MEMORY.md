@@ -62,7 +62,7 @@ Evidence is validated by the F3 claim validator (`claimSchema`), with no second 
 | Review and search | `GET /api/v1/memories` | `q` (all words must match), `category`, `status`, `source`, `eventFrom/To`, `recordedFrom/To` (a date-only upper bound includes the whole day), `excluded`, `history=1` (also match earlier versions) |
 | Inspect sources and history | `GET /api/v1/memories/:id` | every version with its evidence and provenance; erased versions show as erased |
 | Add | `POST /api/v1/memories` | `owner_stated` by default; other classifications follow the evidence rules |
-| Correct | `POST /api/v1/memories/:id/corrections` | a new version with an optional reason; the earlier version is kept |
+| Correct | `POST /api/v1/memories/:id/corrections` | a new version with an optional reason; the earlier version is kept. Optional `expectedVersion` (F7): if the memory has moved on (corrected on another device), 409 `stale_version` and nothing is written |
 | Mark outdated, disputed, current | `POST /api/v1/memories/:id/status` | |
 | Confirm or reject a suggestion | `POST /api/v1/memories/:id/confirm` and `/reject` | rejecting erases the text |
 | Exclude from recall | `PUT /api/v1/memories/:id/retrieval` | |
