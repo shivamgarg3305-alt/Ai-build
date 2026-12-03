@@ -3,6 +3,7 @@ import type { HealthResponse, PublicHealthResponse } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { getCoreLayers } from '../../assistant/core';
 import { ensureInstructionRevisions } from '../../assistant/ledger';
+import { verifyAuditChain } from '../../auth/audit';
 import { requireOwner } from '../../middleware/require-auth';
 import type { Services } from '../../services';
 
@@ -52,7 +53,19 @@ export function healthRoutes(services: Services) {
       layers.find((layer) => layer.id === id)?.version ?? 'unknown';
     const layers = await getCoreLayers();
 
-    const healthy = dbStatus === 'ok' && schema === 'ready' && instructionsStatus === 'ok';
+    // F2.5: the full audit-chain walk. Anything but 'verified' is reported as degraded, never as healthy.
+    let audit: HealthResponse['checks']['audit'] = { status: 'error', entries: 0, legacyRecords: 0, legacySealed: false, failureCount: 0, failures: [] };
+    if (dbStatus === 'ok' && schema === 'ready') {
+      try {
+        const result = await verifyAuditChain(services.db, services.config.auditKeys);
+        audit = { status: result.status, entries: result.entries, legacyRecords: result.legacy.count, legacySealed: result.legacy.sealed, failureCount: result.failureCount, failures: result.failures };
+        if (result.status === 'failed') log.error('health check: audit chain verification failed', { failureCount: result.failureCount, codes: result.failures.map((f) => f.code) });
+      } catch (err) {
+        log.error('health check: audit chain could not be verified', { err });
+      }
+    }
+
+    const healthy = dbStatus === 'ok' && schema === 'ready' && instructionsStatus === 'ok' && audit.status === 'verified';
     const body: HealthResponse = {
       status: healthy ? 'ok' : 'degraded',
       version: services.config.version,
@@ -66,6 +79,7 @@ export function healthRoutes(services: Services) {
           constitutionVersion: version('constitution', layers),
           personalityVersion: version('personality', layers),
         },
+        audit,
       },
     };
     return c.json(body, healthy ? 200 : 503);

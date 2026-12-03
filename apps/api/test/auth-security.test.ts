@@ -11,7 +11,7 @@ import { SqliteDatabase } from '../src/db/sqlite';
 import type { Database } from '../src/db/types';
 import { loadConfig } from '../src/env';
 import { createLogger } from '../src/logger';
-import { BOOTSTRAP, DEVICE_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson, sessionTokenOf } from './helpers';
+import { BOOTSTRAP, DEVICE_SECRET, AUDIT_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, postJson, sessionTokenOf } from './helpers';
 
 // F2.1 security acceptance tests. Everything runs against the real routes, real SQLite and real WebCrypto; time
 // moves through the injected clock, client addresses through the test-only x-test-ip header.
@@ -20,7 +20,7 @@ import { BOOTSTRAP, DEVICE_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SE
 vi.setConfig({ testTimeout: 30_000 });
 const OWNER = 'owner@example.test';
 /** Explicit keys, as every non-test environment requires. */
-const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
+const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}` };
 const START = Date.parse('2026-12-01T00:00:00.000Z');
 const temps: string[] = [];
 afterEach(() => {
@@ -467,7 +467,7 @@ describe('versioned session keys', () => {
   const NEW = 'new-session-key-'.padEnd(48, 'n');
 
   it('parses SESSION_KEYS strictly', () => {
-    const T = { THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
+    const T = { THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}` };
     expect(loadConfig({ ...T, SESSION_KEYS: `v2:${NEW},v1:${SECRET}` }).sessionKeys.map((k) => k.id)).toEqual(['v2', 'v1']);
     expect(loadConfig({ ...T, SESSION_SECRET: SECRET }).sessionKeys).toEqual([{ id: 'v1', secret: SECRET }]);
     expect(() => loadConfig({ ...T, SESSION_KEYS: `v2:${NEW}`, SESSION_SECRET: SECRET })).toThrow(/set one, not both/);
@@ -583,7 +583,7 @@ describe('throttle-key lifecycle (THROTTLE_KEYS, independent of session keys)', 
     expect(test.throttleKeys).toHaveLength(1);
     // Explicit keys work everywhere and are never ephemeral.
     for (const env of ['production', 'development', 'test']) {
-      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, APP_ORIGIN: 'https://pappu.example.test' });
+      const c = loadConfig({ NODE_ENV: env, SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}`, APP_ORIGIN: 'https://pappu.example.test' });
       expect(c.throttleKeysEphemeral).toBe(false);
       expect(c.throttleKeys).toEqual([{ id: 't1', secret: THROTTLE_SECRET }]);
     }

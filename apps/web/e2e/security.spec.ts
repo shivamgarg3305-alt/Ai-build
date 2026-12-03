@@ -198,7 +198,11 @@ test('every route loads without a CSP violation, including the loading skeletons
   const skeletons = page.locator('.loading .skeleton');
   await expect(skeletons.first()).toBeVisible();
   const widths = await skeletons.evaluateAll((els) => els.map((el) => (el as HTMLElement).style.width));
-  expect(widths).toEqual(['45%', '90%', '70%', '82%']);
+  // Every loading card shows the same four widths (since F2.5 the health card, which walks the audit chain, may still be
+  // loading too, so more than one group can be on screen).
+  expect(widths.length % 4).toBe(0);
+  expect(widths.length).toBeGreaterThan(0);
+  for (let i = 0; i < widths.length; i += 4) expect(widths.slice(i, i + 4)).toEqual(['45%', '90%', '70%', '82%']);
   const ratio = await skeletons.first().evaluate((el) => el.getBoundingClientRect().width / el.parentElement!.getBoundingClientRect().width);
   expect(ratio).toBeGreaterThan(0.3);
   expect(ratio).toBeLessThan(0.6);
@@ -439,6 +443,23 @@ test('F2.4: the conversation is server-owned: the stored thread survives a reloa
   expect(probe.owned).toBe(400);
   for (const body of [probe.read[1], probe.cont[1]]) expect(String(body)).not.toContain('Other account secret words');
   await expectClean('server-owned conversation');
+});
+
+test('F2.5: the owner sees the audit log verified, and the database refuses to rewrite it', async () => {
+  await page.goto('/settings');
+  await expect(page.getByText(/\d+ entries, verified/)).toBeVisible();
+  const res = await page.request.get('/api/v1/health/details');
+  const body = (await res.json()) as { checks: { audit: { status: string; entries: number; failureCount: number } } };
+  expect(body.checks.audit).toMatchObject({ status: 'verified', failureCount: 0 });
+  expect(body.checks.audit.entries).toBeGreaterThan(1);
+  const text = JSON.stringify(body);
+  expect(text).not.toContain('e2e-synthetic-audit-key');
+  expect(text).not.toContain('owner@example.test');
+  const db = new DatabaseSync(DATABASE_PATH);
+  expect(() => db.prepare("UPDATE audit_logs SET metadata = '{}' WHERE chain_seq = 2").run()).toThrow(/append_only/);
+  expect(() => db.prepare('DELETE FROM audit_logs').run()).toThrow(/append_only/);
+  db.close();
+  await expectClean('audit verification');
 });
 
 test('signing out deletes the cookie, and the old token no longer works anywhere', async ({ playwright }) => {

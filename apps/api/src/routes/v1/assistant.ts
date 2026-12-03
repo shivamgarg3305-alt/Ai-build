@@ -94,7 +94,7 @@ export function assistantRoutes(services: Services) {
     const input = await parseJson(c, updatePersonalityRequestSchema);
     const now = new Date();
     const revision = await savePersonalitySettings(db, userId, { proactivity: input.proactivity }, now);
-    await recordAudit(db, { userId, event: 'assistant.personality_updated', metadata: { proactivity: input.proactivity, revision } }, now);
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.personality_updated', metadata: { proactivity: input.proactivity, revision } }, now);
     const body: PersonalityResponse = { settings: { proactivity: input.proactivity }, revision };
     return c.json(body);
   });
@@ -118,7 +118,7 @@ export function assistantRoutes(services: Services) {
     }
     const now = new Date();
     const preference = await addPreference(db, userId, text, now);
-    await recordAudit(db, { userId, event: 'assistant.preference_added', entityType: 'user_preference', entityId: preference.id }, now);
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.preference_added', entityType: 'user_preference', entityId: preference.id }, now);
     return c.json({ preference }, 201);
   });
 
@@ -126,7 +126,7 @@ export function assistantRoutes(services: Services) {
     const userId = userIdOf(c);
     const id = c.req.param('id');
     if (!(await removePreference(db, userId, id))) throw AppError.notFound('Preference not found.');
-    await recordAudit(db, { userId, event: 'assistant.preference_removed', entityType: 'user_preference', entityId: id }, new Date());
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.preference_removed', entityType: 'user_preference', entityId: id }, new Date());
     return c.body(null, 204);
   });
 
@@ -186,7 +186,7 @@ export function assistantRoutes(services: Services) {
     const userId = userIdOf(c);
     const id = c.req.param('id');
     if (!(await deleteConversation(db, userId, id))) throw AppError.notFound('Conversation not found.');
-    await recordAudit(db, { userId, event: 'assistant.conversation_deleted', entityType: 'conversation', entityId: id }, new Date());
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.conversation_deleted', entityType: 'conversation', entityId: id }, new Date());
     return c.body(null, 204);
   });
 

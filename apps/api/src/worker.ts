@@ -28,6 +28,7 @@ function getApp(env: WorkerEnv) {
     const config = loadConfig(env);
     const logger = createLogger({ level: config.logLevel, bindings: { service: 'api' } });
     if (config.deviceKeysEphemeral) logger.warn('DEVICE_KEYS is not set (NODE_ENV=test only): using a per-process key; trusted devices will not survive a restart');
+    if (config.auditKeysEphemeral) logger.warn('AUDIT_KEYS is not set (NODE_ENV=test only): using a per-instance key; the audit history will not verify after a restart');
     if (config.throttleKeysEphemeral) logger.warn('THROTTLE_KEYS is not set (NODE_ENV=test only): using a per-instance key; throttle state will not survive restarts');
     const ai = new AiProviderRegistry();
     registerAiProviders(ai, config);

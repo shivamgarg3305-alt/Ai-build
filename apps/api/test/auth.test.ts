@@ -114,7 +114,7 @@ describe('auth API', () => {
     await app.request(postJson('/api/v1/auth/login', { email: 'owner@example.test', password: 'wrong-password-1' }));
     await app.request(postJson('/api/v1/auth/login', { email: 'owner@example.test', password: PASSWORD }));
     await app.request(postJson('/api/v1/auth/logout', {}, sessionCookieHeader(token)));
-    const rows = await db.all<{ event: string; metadata: string }>('SELECT event, metadata FROM audit_logs ORDER BY rowid');
+    const rows = await db.all<{ event: string; metadata: string }>("SELECT event, metadata FROM audit_logs WHERE event <> 'audit.legacy_sealed' ORDER BY rowid"); // F2.5: entry 1 is the legacy seal
     // F2.1: individual failures go to logs only; audit rows record state transitions, and the successful sign-in
     // records how many failures preceded it.
     // F2.3: the first successful sign-in from a browser registers it as a trusted device.

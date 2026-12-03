@@ -103,10 +103,10 @@ export function authRoutes(services: Services) {
       throw tooManyAttempts(decision.retryAfterSeconds);
     }
     for (const key of decision.engaged) {
-      await recordAudit(db, { userId: key.kind === 'account' ? accountUserId : null, event: 'auth.throttle_engaged', metadata: { kind: key.kind, keyRef: keyRef(key) } }, now);
+      await recordAudit(db, config.auditKeys, { userId: key.kind === 'account' ? accountUserId : null, event: 'auth.throttle_engaged', metadata: { kind: key.kind, keyRef: keyRef(key) } }, now);
     }
     if (decision.globalEngaged) {
-      await recordAudit(db, { userId: null, event: 'auth.global_valve_engaged', metadata: { attemptsInWindow: decision.globalAttempts } }, now);
+      await recordAudit(db, config.auditKeys, { userId: null, event: 'auth.global_valve_engaged', metadata: { attemptsInWindow: decision.globalAttempts } }, now);
     }
   }
 
@@ -138,7 +138,7 @@ export function authRoutes(services: Services) {
     }
     await throttle.recordSuccess(null, ip);
     const session = await createSession(db, config.sessionKeys, user.id, config.session, now, { deviceLabel: deviceLabel(c.req.header('user-agent')) });
-    await recordAudit(db, { userId: user.id, event: 'auth.register', metadata: { ownerBound: true, passwordIterations: policy() } }, now);
+    await recordAudit(db, config.auditKeys, { userId: user.id, event: 'auth.register', metadata: { ownerBound: true, passwordIterations: policy() } }, now);
     issueCookie(c, session, now);
     const body: AuthSessionResponse = { expiresAt: session.expiresAt, user };
     return c.json(body, 201);
@@ -154,7 +154,7 @@ export function authRoutes(services: Services) {
     // instead of the account bucket, and is exempt from the global valve. The responses are identical either way.
     const presented = await presentDevice(db, config.deviceKeys, c.req.header('cookie'), now, config.devices);
     if (presented.status === 'replayed') {
-      await recordAudit(db, { userId: presented.userId, event: 'auth.device_revoked', metadata: { reason: 'reuse_detected' } }, now);
+      await recordAudit(db, config.auditKeys, { userId: presented.userId, event: 'auth.device_revoked', metadata: { reason: 'reuse_detected' } }, now);
     }
     const device = (presented.status === 'current' || presented.status === 'grace') && user && presented.userId === user.id ? presented : null;
     const keys = [ip, device ? await throttle.keyFor('device', device.deviceId) : await throttle.key('account', input.email)];
@@ -164,7 +164,7 @@ export function authRoutes(services: Services) {
     if (!user || !result.ok) {
       failed(c, keys);
       if (device && (await recordDeviceFailure(db, device, now, config.devices))) {
-        await recordAudit(db, { userId: device.userId, event: 'auth.device_revoked', metadata: { reason: 'failures' } }, now);
+        await recordAudit(db, config.auditKeys, { userId: device.userId, event: 'auth.device_revoked', metadata: { reason: 'failures' } }, now);
       }
       throw invalidCredentials();
     }
@@ -174,7 +174,7 @@ export function authRoutes(services: Services) {
       const upgraded = await hashPassword(input.password, policy());
       const { changes } = await db.run('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?', [upgraded, now.toISOString(), user.id, user.passwordHash]);
       if (changes === 1) {
-        await recordAudit(db, { userId: user.id, event: 'auth.password_rehashed', metadata: { fromFormat: result.parsed.format, fromIterations: result.parsed.iterations, toIterations: policy() } }, now);
+        await recordAudit(db, config.auditKeys, { userId: user.id, event: 'auth.password_rehashed', metadata: { fromFormat: result.parsed.format, fromIterations: result.parsed.iterations, toIterations: policy() } }, now);
       }
     }
     // The trusted device: rotated on every successful sign-in from it (only the winner of concurrent sign-ins gets
@@ -191,7 +191,7 @@ export function authRoutes(services: Services) {
     } else {
       issuedDevice = await issueDevice(db, config.deviceKeys, user.id, deviceLabel(c.req.header('user-agent')), now, config.devices);
       deviceId = issuedDevice.deviceId;
-      await recordAudit(db, { userId: user.id, event: 'auth.device_registered', entityType: 'trusted_device', entityId: deviceId }, now);
+      await recordAudit(db, config.auditKeys, { userId: user.id, event: 'auth.device_registered', entityType: 'trusted_device', entityId: deviceId }, now);
     }
     // Rotation on sign-in: a session this browser already carried is replaced, never reused (session fixation).
     const previous = await presentedSession(c, now);
@@ -203,7 +203,7 @@ export function authRoutes(services: Services) {
       deviceId,
     });
     if (previous) await revokeSession(db, previous.sessionId);
-    await recordAudit(db, { userId: user.id, event: 'auth.login', metadata: { priorFailures, rotated: previous !== null, trustedDevice: device !== null } }, now);
+    await recordAudit(db, config.auditKeys, { userId: user.id, event: 'auth.login', metadata: { priorFailures, rotated: previous !== null, trustedDevice: device !== null } }, now);
     issueCookie(c, session, now);
     if (issuedDevice) issueDeviceCookie(c, issuedDevice, now);
     const { passwordHash: _omit, ...publicUser } = user;
@@ -241,7 +241,7 @@ export function authRoutes(services: Services) {
       }
       throw sessionEnded();
     }
-    await recordAudit(db, { userId: auth.userId, event: 'auth.reauthenticated' }, now);
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.reauthenticated' }, now);
     issueCookie(c, rotated, now);
     return c.body(null, 204);
   });
@@ -268,7 +268,7 @@ export function authRoutes(services: Services) {
       throw new AppError(400, 'password_unchanged', 'Choose a new password that differs from the current one.');
     }
     const newHash = await hashPassword(input.newPassword, policy());
-    const outcome = await changePasswordAtomically(db, config.sessionKeys, auth, { verified: account.passwordHash, next: newHash }, now);
+    const outcome = await changePasswordAtomically(db, config.sessionKeys, auth, { verified: account.passwordHash, next: newHash }, now, config.auditKeys);
     // (The batch also revoked every trusted device except the one this change was made from.)
     if (outcome.status === 'session_gone') throw sessionEnded(); // revoked meanwhile: nothing was changed
     if (outcome.status === 'conflict') {
@@ -303,7 +303,7 @@ export function authRoutes(services: Services) {
     const current = id === auth.sessionId;
     if (!current && !isRecentlyAuthenticated(auth, services)) throw reauthRequired(services);
     if (!(await revokeUserSession(db, auth.userId, id))) throw AppError.notFound('Session not found.');
-    await recordAudit(db, { userId: auth.userId, event: 'auth.session_revoked', metadata: { current } }, nowOf(services));
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.session_revoked', metadata: { current } }, nowOf(services));
     if (current) c.header('set-cookie', clearedSessionCookie());
     return c.body(null, 204);
   });
@@ -328,7 +328,7 @@ export function authRoutes(services: Services) {
         ? { sql: 'DELETE FROM sessions WHERE user_id = ?', params: [auth.userId] }
         : { sql: 'DELETE FROM sessions WHERE user_id = ? AND id <> ?', params: [auth.userId, auth.sessionId] },
     ]);
-    await recordAudit(db, { userId: auth.userId, event: 'auth.sessions_revoked', metadata: { revoked, includeCurrent, devicesRevoked: devices.length } }, now);
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.sessions_revoked', metadata: { revoked, includeCurrent, devicesRevoked: devices.length } }, now);
     if (includeCurrent) {
       c.header('set-cookie', clearedSessionCookie(), { append: true });
       c.header('set-cookie', clearedDeviceCookie(), { append: true });
@@ -354,7 +354,7 @@ export function authRoutes(services: Services) {
     if (!current && !isRecentlyAuthenticated(auth, services)) throw reauthRequired(services);
     const now = nowOf(services);
     if ((await revokeDevices(db, auth.userId, { only: id }, 'owner', now)) === 0) throw AppError.notFound('Device not found.');
-    await recordAudit(db, { userId: auth.userId, event: 'auth.device_revoked', entityType: 'trusted_device', entityId: id, metadata: { reason: 'owner', current } }, now);
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.device_revoked', entityType: 'trusted_device', entityId: id, metadata: { reason: 'owner', current } }, now);
     if (current) {
       c.header('set-cookie', clearedSessionCookie(), { append: true });
       c.header('set-cookie', clearedDeviceCookie(), { append: true });
@@ -377,7 +377,7 @@ export function authRoutes(services: Services) {
     if (!auth) throw AppError.unauthorized();
     const now = nowOf(services);
     const batch = await generateRecoveryCodes(db, auth.userId, now);
-    await recordAudit(db, { userId: auth.userId, event: 'auth.recovery_generated', entityType: 'recovery_batch', entityId: batch.batchId, metadata: { count: batch.codes.length } }, now);
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.recovery_generated', entityType: 'recovery_batch', entityId: batch.batchId, metadata: { count: batch.codes.length } }, now);
     c.header('cache-control', 'no-store');
     return c.json({ codes: batch.codes, generatedAt: batch.createdAt }, 201);
   });
@@ -387,7 +387,7 @@ export function authRoutes(services: Services) {
     if (!auth) throw AppError.unauthorized();
     const now = nowOf(services);
     const { changes } = await db.run('UPDATE users SET recovery_notice_at = NULL WHERE id = ? AND recovery_notice_at IS NOT NULL', [auth.userId]);
-    if (changes > 0) await recordAudit(db, { userId: auth.userId, event: 'auth.recovery_notice_acknowledged' }, now);
+    if (changes > 0) await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.recovery_notice_acknowledged' }, now);
     return c.body(null, 204);
   });
 
@@ -410,7 +410,7 @@ export function authRoutes(services: Services) {
       failed(c, keys);
       throw invalidRecovery();
     }
-    const committed = await recoverWithCode(db, { userId: user.id, codeId: found.id, batchId: found.batchId, newPasswordHash: await hashPassword(input.newPassword, policy()) }, now);
+    const committed = await recoverWithCode(db, { userId: user.id, codeId: found.id, batchId: found.batchId, newPasswordHash: await hashPassword(input.newPassword, policy()) }, now, config.auditKeys);
     if (!committed) {
       failed(c, keys); // used by a concurrent attempt, or superseded meanwhile: nothing changed
       throw invalidRecovery();
@@ -428,7 +428,7 @@ export function authRoutes(services: Services) {
     const auth = c.get('auth');
     if (!auth) throw AppError.unauthorized();
     await revokeSession(db, auth.sessionId);
-    await recordAudit(db, { userId: auth.userId, event: 'auth.logout' }, nowOf(services));
+    await recordAudit(db, config.auditKeys, { userId: auth.userId, event: 'auth.logout' }, nowOf(services));
     c.header('set-cookie', clearedSessionCookie());
     return c.body(null, 204);
   });

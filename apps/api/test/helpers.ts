@@ -22,6 +22,8 @@ export const TEST_IP = '198.51.100.7';
 export const THROTTLE_SECRET = 'test-throttle-key-'.padEnd(48, 't');
 /** Synthetic trusted-device key (not a real credential). */
 export const DEVICE_SECRET = 'test-device-key-'.padEnd(48, 'd');
+/** F2.5 audit-chain key (its own secret, never shared with the others). */
+export const AUDIT_SECRET = 'test-audit-key-'.padEnd(48, 'a');
 /** The app origin in tests (the development default). */
 export const APP_ORIGIN = 'http://localhost:5173';
 /** What the PAPPU web client sends on every state-changing request (F2.2 CSRF defence). */
@@ -45,7 +47,7 @@ export function createTestApp(options: { migrate?: boolean; dbPath?: string; env
   const ai = new AiProviderRegistry();
   if (options.provider) ai.register(options.provider);
   const services: Services = {
-    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, APP_ORIGIN, ...options.env }),
+    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, APP_ORIGIN, ...options.env }),
     logger,
     db,
     ai,

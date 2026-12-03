@@ -36,6 +36,10 @@ const envSchema = z.object({
   // (the FIRST signs new and rotated device tokens; older keys keep existing devices valid until they rotate).
   // Required in every environment except NODE_ENV=test.
   DEVICE_KEYS: z.string().min(1).optional(),
+  // Audit-chain HMAC keys (F2.5), independent of every other secret: AUDIT_KEYS="id:secret,id:secret" (the FIRST signs
+  // new audit entries; EVERY key that ever signed an entry must stay listed, or verification of that history fails).
+  // Required in every environment except NODE_ENV=test.
+  AUDIT_KEYS: z.string().min(1).optional(),
   // One-time secret required to create the owner account. Registration is refused when it is not set.
   BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
   // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
@@ -228,6 +232,10 @@ export interface AppConfig {
   deviceKeys: SessionKey[];
   /** True only when NODE_ENV=test and DEVICE_KEYS is unset (a per-process random key). */
   deviceKeysEphemeral: boolean;
+  /** Audit-chain HMAC keys (F2.5), independent of all other secrets; index 0 signs new entries. Never logged or returned. */
+  auditKeys: SessionKey[];
+  /** True only when NODE_ENV=test and AUDIT_KEYS is unset (a per-process random key). */
+  auditKeysEphemeral: boolean;
   devices: DevicePolicy;
   /** Absent: registration is refused. */
   bootstrapToken: string | undefined;
@@ -258,6 +266,10 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const baseUrl = validateBaseUrl(e.GEMINI_BASE_URL, e.NODE_ENV, extra);
   const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
   const device = parseThrottleKeys(e.DEVICE_KEYS, e.NODE_ENV, extra, 'DEVICE_KEYS', 'd1');
+  const audit = parseThrottleKeys(e.AUDIT_KEYS, e.NODE_ENV, extra, 'AUDIT_KEYS', 'a1');
+  // The audit key must be its own secret: never a session, throttle or device secret (or the bootstrap token).
+  const otherSecrets = new Set([...sessionKeys, ...throttle.keys, ...device.keys].map((k) => k.secret).concat(e.BOOTSTRAP_TOKEN ?? []));
+  if (audit.keys.some((k) => otherSecrets.has(k.secret))) extra.push('AUDIT_KEYS: must not reuse a session, throttle, device or bootstrap secret');
   const appOrigin = parseAppOrigin(e.APP_ORIGIN, e.NODE_ENV, extra);
   const password: PasswordPolicy = { iterations: e.PASSWORD_PBKDF2_ITERATIONS };
   try {
@@ -289,6 +301,8 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     throttleKeysEphemeral: throttle.ephemeral,
     deviceKeys: device.keys,
     deviceKeysEphemeral: device.ephemeral,
+    auditKeys: audit.keys,
+    auditKeysEphemeral: audit.ephemeral,
     devices: { ...DEVICE_POLICY },
     session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,

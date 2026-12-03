@@ -30,6 +30,7 @@ const serverEnv: Record<string, string> = {
   SESSION_SECRET: 'e2e-synthetic-session-secret-'.padEnd(48, 's'),
   THROTTLE_KEYS: `t1:${'e2e-synthetic-throttle-key-'.padEnd(48, 't')}`,
   DEVICE_KEYS: `d1:${'e2e-synthetic-device-key-'.padEnd(48, 'd')}`,
+  AUDIT_KEYS: `a1:${'e2e-synthetic-audit-key-'.padEnd(48, 'a')}`,
   BOOTSTRAP_TOKEN,
   AI_ENABLED: 'false',
 };

@@ -259,7 +259,8 @@ describe('R4: no session outlives the 30-day absolute limit, including legacy se
   });
 
   it('rotating a legacy session cannot carry its old expiry forward', async () => {
-    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql']);
+    // 0006 deliberately missing (the runtime cap is under test); F2.5's audit chain (0010) is a prerequisite of the code.
+    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql', '0010_audit_chain.sql']);
     const { app, clock } = setup({ db });
     await register(app);
     const owner = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding'))!.user_id;

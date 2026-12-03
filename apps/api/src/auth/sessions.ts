@@ -2,6 +2,7 @@ import type { SessionInfo } from '@assistant/shared';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { AuthContext } from '../app-env';
 import type { SessionKey, SessionPolicy } from '../env';
+import { withAuditChain } from './audit';
 
 const encoder = new TextEncoder();
 
@@ -266,39 +267,41 @@ export async function changePasswordAtomically(
   current: { sessionId: string; userId: string; deviceId?: string | null },
   hashes: { verified: string; next: string },
   now: Date,
+  auditKeys: readonly SessionKey[],
 ): Promise<PasswordChangeOutcome> {
   const key = keys[0];
   if (!key) throw new Error('no session key configured');
-  const token = generateToken();
-  const sessionId = crypto.randomUUID();
   const ts = now.toISOString();
   const applied = { sql: 'EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)', params: [current.userId, hashes.next] as SqlValue[] };
-  const others = await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND id <> ?', [current.userId, current.sessionId]);
-  const revokedOthers = others?.n ?? 0;
-  const auditId = crypto.randomUUID();
-  await db.batch([
-    {
-      sql: `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?
-            AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)`,
-      params: [hashes.next, ts, current.userId, hashes.verified, current.sessionId, current.userId],
-    },
-    {
-      sql: `INSERT INTO audit_logs (id, user_id, event, entity_type, entity_id, metadata, created_at)
-            SELECT ?, ?, 'auth.password_changed', NULL, NULL, ?, ? WHERE ${applied.sql}`,
-      params: [auditId, current.userId, JSON.stringify({ revokedSessions: revokedOthers }), ts, ...applied.params],
-    },
-    rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
-    // F2.3: every trusted device except the one this change is made from is revoked, in the same batch.
-    {
-      sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'password_change'
-            WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR id <> ?) AND ${applied.sql}`,
-      params: [ts, current.userId, current.deviceId ?? null, current.deviceId ?? null, ...applied.params],
-    },
-    {
-      sql: `DELETE FROM sessions WHERE user_id = ? AND id <> ? AND ${applied.sql}`,
-      params: [current.userId, sessionId, ...applied.params],
-    },
-  ]);
+  // F2.5: the audit entry is a chain entry. If another audit write takes its chain position first, the WHOLE batch
+  // aborts and is rebuilt (new token, new ids), so a change and its audit entry still commit together or not at all.
+  const { token, sessionId, auditId, revokedOthers } = await withAuditChain(db, auditKeys, async (link) => {
+    const token = generateToken();
+    const sessionId = crypto.randomUUID();
+    const others = await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND id <> ?', [current.userId, current.sessionId]);
+    const revokedOthers = others?.n ?? 0;
+    const audit = await link.insert({ userId: current.userId, event: 'auth.password_changed', metadata: { revokedSessions: revokedOthers } }, now, { condition: applied });
+    const statements: SqlStatement[] = [
+      {
+        sql: `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?
+              AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)`,
+        params: [hashes.next, ts, current.userId, hashes.verified, current.sessionId, current.userId],
+      },
+      audit.statement,
+      rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
+      // F2.3: every trusted device except the one this change is made from is revoked, in the same batch.
+      {
+        sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'password_change'
+              WHERE user_id = ? AND revoked_at IS NULL AND (? IS NULL OR id <> ?) AND ${applied.sql}`,
+        params: [ts, current.userId, current.deviceId ?? null, current.deviceId ?? null, ...applied.params],
+      },
+      {
+        sql: `DELETE FROM sessions WHERE user_id = ? AND id <> ? AND ${applied.sql}`,
+        params: [current.userId, sessionId, ...applied.params],
+      },
+    ];
+    return { statements, result: { token, sessionId, auditId: audit.id, revokedOthers } };
+  });
   // The outcome comes from the batch's own audit row (written iff the change committed), not from the session.
   const committed = await db.first<{ id: string }>('SELECT id FROM audit_logs WHERE id = ?', [auditId]);
   if (committed) {

@@ -32,10 +32,11 @@ npx wrangler d1 create assistant                 # prints a database_id
 Edit `wrangler.toml`: set `database_id`, and `APP_ORIGIN` to the exact https origin the Worker will serve (a custom domain or the `workers.dev` URL).
 
 ```bash
-npx wrangler d1 migrations apply DB --remote     # 0001 to 0009
+npx wrangler d1 migrations apply DB --remote     # 0001 to 0010
 openssl rand -base64 48 | npx wrangler secret put SESSION_SECRET
 printf 't1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put THROTTLE_KEYS
 printf 'd1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put DEVICE_KEYS
+printf 'a1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put AUDIT_KEYS   # back it up separately (docs/AUDIT.md)
 openssl rand -base64 48 | npx wrangler secret put BOOTSTRAP_TOKEN
 npx wrangler deploy
 curl -s https://<your origin>/api/v1/health         # {"status":"ok"}: liveness only
@@ -55,7 +56,7 @@ The Node server can serve the built PWA and the API from one origin (`WEB_DIST_D
 npm ci
 npm run build
 export NODE_ENV=production APP_ORIGIN=https://pappu.example.com WEB_DIST_DIR=../web/dist \
-       SESSION_SECRET=<32+ random chars> THROTTLE_KEYS=t1:<32+ random chars> DEVICE_KEYS=d1:<32+ random chars> BOOTSTRAP_TOKEN=<32+ random chars> \
+       SESSION_SECRET=<32+ random chars> THROTTLE_KEYS=t1:<32+ random chars> DEVICE_KEYS=d1:<32+ random chars> AUDIT_KEYS=a1:<32+ random chars> BOOTSTRAP_TOKEN=<32+ random chars> \
        DATABASE_PATH=/var/lib/assistant/assistant.db STORAGE_DIR=/var/lib/assistant/storage API_HOST=127.0.0.1
 npm run db:migrate
 npm run start -w @assistant/api
@@ -74,8 +75,9 @@ Add the next numbered migration file, apply it to the target database (`db:migra
 ## Production checklist
 
 - [ ] `NODE_ENV=production` and `APP_ORIGIN` set to the exact https origin users open
-- [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each
-- [ ] Migrations `0001` to `0009` applied before the new code is deployed (0009 adds owner-scope triggers and `messages.user_id`; upgrade-safe, no row deleted)
+- [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each, all different; `AUDIT_KEYS` backed up separately from the database
+- [ ] Migrations `0001` to `0010` applied before the new code is deployed (0010: audit chain; upgrade-safe, legacy audit rows kept and sealed on first start)
+- [ ] Settings health shows the audit log as verified (0009 adds owner-scope triggers and `messages.user_id`; upgrade-safe, no row deleted)
 - [ ] `GET /api/v1/health` returns `{"status":"ok"}`; Settings shows the detailed report as healthy
 - [ ] In a browser: the cookie is `__Host-pappu_session`, HttpOnly, Secure, SameSite=Strict; the response headers match `security-headers.ts`; no CSP violations in the console
 - [ ] Owner account created, `BOOTSTRAP_TOKEN` removed, and a second registration refused (403)

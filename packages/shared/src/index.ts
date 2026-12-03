@@ -54,6 +54,15 @@ export const healthResponseSchema = z.object({
       constitutionVersion: z.string(),
       personalityVersion: z.string(),
     }),
+    /** F2.5: the audit chain's verification result. Codes and positions only, never audit content. */
+    audit: z.object({
+      status: z.enum(['verified', 'failed', 'unsealed', 'error']),
+      entries: z.number().int().nonnegative(),
+      legacyRecords: z.number().int().nonnegative(),
+      legacySealed: z.boolean(),
+      failureCount: z.number().int().nonnegative(),
+      failures: z.array(z.object({ code: z.string(), seq: z.number().int().optional() })),
+    }),
   }),
 });
 export type HealthResponse = z.infer<typeof healthResponseSchema>;

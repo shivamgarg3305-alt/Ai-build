@@ -14,6 +14,8 @@
 //                and EVERY trusted device, and the audit entry (whose presence is the transactional proof of success).
 import type { RecoveryStatus } from '@assistant/shared';
 import type { Database, SqlStatement } from '../db/types';
+import type { SessionKey } from '../env';
+import { withAuditChain } from './audit';
 
 /** Crockford base32: no I, L, O or U, so codes are easy to read back and type. */
 const ALPHABET = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -94,33 +96,39 @@ export async function recoverWithCode(
   db: Database,
   input: { userId: string; codeId: string; batchId: string; newPasswordHash: string },
   now: Date,
+  auditKeys: readonly SessionKey[],
 ): Promise<boolean> {
   const ts = now.toISOString();
-  const claim = crypto.randomUUID();
-  const auditId = crypto.randomUUID();
-  const mine = { sql: 'EXISTS (SELECT 1 FROM recovery_codes WHERE id = ? AND used_claim = ?)', params: [input.codeId, claim] };
-  const remaining = (await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM recovery_codes WHERE batch_id = ? AND used_at IS NULL', [input.batchId]))?.n ?? 0;
-  await db.batch([
-    {
-      sql: `UPDATE recovery_codes SET used_at = ?, used_claim = ?
-            WHERE id = ? AND user_id = ? AND used_at IS NULL
-            AND EXISTS (SELECT 1 FROM recovery_batches WHERE id = recovery_codes.batch_id AND superseded_at IS NULL)`,
-      params: [ts, claim, input.codeId, input.userId],
-    },
-    {
-      sql: `UPDATE users SET password_hash = ?, recovery_notice_at = ?, updated_at = ? WHERE id = ? AND ${mine.sql}`,
-      params: [input.newPasswordHash, ts, ts, input.userId, ...mine.params],
-    },
-    { sql: `DELETE FROM sessions WHERE user_id = ? AND ${mine.sql}`, params: [input.userId, ...mine.params] },
-    {
-      sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'recovery' WHERE user_id = ? AND revoked_at IS NULL AND ${mine.sql}`,
-      params: [ts, input.userId, ...mine.params],
-    },
-    {
-      sql: `INSERT INTO audit_logs (id, user_id, event, entity_type, entity_id, metadata, created_at)
-            SELECT ?, ?, 'auth.recovery_used', 'recovery_code', ?, ?, ? WHERE ${mine.sql}`,
-      params: [auditId, input.userId, input.codeId, JSON.stringify({ remainingCodes: Math.max(0, remaining - 1) }), ts, ...mine.params],
-    },
-  ]);
+  // F2.5: the audit entry is a chain entry; if another audit write takes its position, the whole batch (claim
+  // included) rolls back and is rebuilt with a fresh claim, so the code is never consumed without its audit entry.
+  const auditId = await withAuditChain(db, auditKeys, async (link) => {
+    const claim = crypto.randomUUID();
+    const mine = { sql: 'EXISTS (SELECT 1 FROM recovery_codes WHERE id = ? AND used_claim = ?)', params: [input.codeId, claim] };
+    const remaining = (await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM recovery_codes WHERE batch_id = ? AND used_at IS NULL', [input.batchId]))?.n ?? 0;
+    const audit = await link.insert(
+      { userId: input.userId, event: 'auth.recovery_used', entityType: 'recovery_code', entityId: input.codeId, metadata: { remainingCodes: Math.max(0, remaining - 1) } },
+      now,
+      { condition: mine },
+    );
+    const statements: SqlStatement[] = [
+      {
+        sql: `UPDATE recovery_codes SET used_at = ?, used_claim = ?
+              WHERE id = ? AND user_id = ? AND used_at IS NULL
+              AND EXISTS (SELECT 1 FROM recovery_batches WHERE id = recovery_codes.batch_id AND superseded_at IS NULL)`,
+        params: [ts, claim, input.codeId, input.userId],
+      },
+      {
+        sql: `UPDATE users SET password_hash = ?, recovery_notice_at = ?, updated_at = ? WHERE id = ? AND ${mine.sql}`,
+        params: [input.newPasswordHash, ts, ts, input.userId, ...mine.params],
+      },
+      { sql: `DELETE FROM sessions WHERE user_id = ? AND ${mine.sql}`, params: [input.userId, ...mine.params] },
+      {
+        sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'recovery' WHERE user_id = ? AND revoked_at IS NULL AND ${mine.sql}`,
+        params: [ts, input.userId, ...mine.params],
+      },
+      audit.statement,
+    ];
+    return { statements, result: audit.id };
+  });
   return (await db.first<{ id: string }>('SELECT id FROM audit_logs WHERE id = ?', [auditId])) !== null;
 }

@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/env';
 import { ConfigError } from '../src/errors';
-import { DEVICE_SECRET, SECRET, THROTTLE_SECRET } from './helpers';
+import { DEVICE_SECRET, AUDIT_SECRET, SECRET, THROTTLE_SECRET } from './helpers';
 
 // Every non-test environment needs explicit throttle keys (F2.1), exactly like a real development .env.
-const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
+const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}` };
 
 describe('loadConfig', () => {
   it('applies secure defaults', () => {

@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server';
 import { AiProviderRegistry } from './ai/registry';
 import { registerAiProviders } from './ai/setup';
 import { createApp } from './app';
+import { sealLegacyAudit, verifyAuditChain } from './auth/audit';
 import { purgeExpiredSessions } from './auth/sessions';
 import { InstructionIntegrityError, ensureInstructionRevisions } from './assistant/ledger';
 import { SqliteDatabase } from './db/sqlite';
@@ -49,6 +50,17 @@ try {
     process.exit(1);
   }
   logger.warn('instruction ledger not ready; run `npm run db:migrate`', { err: error });
+}
+// F2.5: seal the pre-chain audit rows (once; a no-op afterwards) and verify the whole chain. A failure is logged loudly
+// and reported by the owner's health check; audit writes then refuse to run (fail closed) until the owner investigates.
+if (config.auditKeysEphemeral) logger.warn('AUDIT_KEYS is not set (NODE_ENV=test only): using a per-process key; the audit history will not verify after a restart');
+try {
+  if (await sealLegacyAudit(db, config.auditKeys, new Date())) logger.info('legacy audit records sealed into the audit chain');
+  const audit = await verifyAuditChain(db, config.auditKeys);
+  if (audit.status === 'verified') logger.info('audit chain verified', { entries: audit.entries, legacyRecords: audit.legacy.count });
+  else logger.error('audit chain NOT verified', { status: audit.status, failureCount: audit.failureCount, codes: audit.failures.map((f) => f.code) });
+} catch (error) {
+  logger.error('audit chain could not be sealed or verified', { err: error });
 }
 const services: Services = {
   config,

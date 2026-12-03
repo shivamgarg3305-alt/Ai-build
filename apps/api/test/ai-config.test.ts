@@ -5,9 +5,9 @@ import { registerAiProviders } from '../src/ai/setup';
 import { loadConfig } from '../src/env';
 import { ConfigError } from '../src/errors';
 import { createLogger } from '../src/logger';
-import { AI_KEY, DEVICE_SECRET, SECRET, THROTTLE_SECRET } from './helpers';
+import { AI_KEY, DEVICE_SECRET, AUDIT_SECRET, SECRET, THROTTLE_SECRET } from './helpers';
 
-const base = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}` };
+const base = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}` };
 const cfg = (env: Record<string, string> = {}) => loadConfig({ ...base, ...env });
 
 describe('AI configuration', () => {

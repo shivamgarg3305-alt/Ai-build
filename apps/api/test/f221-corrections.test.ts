@@ -71,10 +71,10 @@ describe('N1: the password-change outcome is grounded in the committed batch, an
   it('without a concurrent revocation: 204, a rotated cookie, exactly one audit entry written inside the batch', async () => {
     const { app, db } = setup();
     const token = sessionTokenOf(await register(app))!;
-    const batches: string[][] = [];
+    const batches: { sql: string; params: unknown[] }[][] = [];
     const original = db.batch.bind(db);
     db.batch = async (statements) => {
-      batches.push(statements.map((s) => s.sql));
+      batches.push(statements.map((s) => ({ sql: s.sql, params: s.params ?? [] })));
       return original(statements);
     };
     const res = await client(app, token)('POST', '/auth/password', { currentPassword: PASSWORD, newPassword: NEW_PASSWORD });
@@ -85,7 +85,8 @@ describe('N1: the password-change outcome is grounded in the committed batch, an
     expect(await passwordAudits(db)).toHaveLength(1);
     // The audit insert is part of the password batch itself (not a second write after it).
     expect(batches).toHaveLength(1);
-    expect(batches[0]!.some((sql) => sql.includes('INSERT INTO audit_logs') && sql.includes('auth.password_changed'))).toBe(true);
+    // (F2.5: the event is now a bound parameter of the chained insert.)
+    expect(batches[0]!.some((s) => s.sql.includes('INSERT INTO audit_logs') && s.params.includes('auth.password_changed'))).toBe(true);
   });
 
   it('a session revoked BEFORE the batch changes nothing: 401, no audit entry, old password kept', async () => {

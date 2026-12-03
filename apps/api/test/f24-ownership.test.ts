@@ -277,7 +277,8 @@ describe('F2.4 the database refuses cross-owner references and ownership changes
       await call('PUT', '/assistant/personality', { proactivity: 'active' });
       await db.run("INSERT INTO ai_usage (id, user_id, request_id, provider, model, status, day, created_at) VALUES ('u', ?, 'r', 'p', 'm', 'completed', 'd', 'now')", [owner]);
       expect((await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE user_id = ?`, [owner]))!.n, table).toBeGreaterThan(0);
-      await expect(db.run(`UPDATE ${table} SET user_id = ? WHERE user_id = ?`, [OTHER, owner])).rejects.toThrow(/owner_immutable|owner_mismatch/);
+      // (F2.5: audit_logs is now fully append-only, so its refusal is 'append_only'.)
+      await expect(db.run(`UPDATE ${table} SET user_id = ? WHERE user_id = ?`, [OTHER, owner])).rejects.toThrow(/owner_immutable|owner_mismatch|append_only/);
     },
   );
 
@@ -370,9 +371,9 @@ describe('F2.4 migration 0009 on an existing database', () => {
   it('backfills message owners and preserves accounts, sessions, devices and recovery data', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'pappu-0009-'));
     temps.push(dir);
-    const files = readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{4}_.+\.sql$/.test(f)).sort();
-    expect(files.at(-1)).toBe('0009_ownership.sql');
-    for (const f of files.slice(0, -1)) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    const files = readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{4}_.+\.sql$/.test(f) && f < '0009').sort();
+    expect(files.at(-1)).toBe('0008_devices_recovery.sql');
+    for (const f of files) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     const db = SqliteDatabase.open(join(dir, 'legacy.db'));
     expect(migrateSqlite(db, dir).applied).toHaveLength(8);
 
