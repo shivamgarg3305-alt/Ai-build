@@ -160,6 +160,17 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Deletion needs re-authentication.
   - No cloud sync service; encryption at rest is designed but not implemented (decisions needed).
   - See [docs/CONVERSATIONS.md](docs/CONVERSATIONS.md) and [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
+- **Digital operator and controlled actions (F9, local synthetic executors only):**
+  - Tasks: EVIE understands a request (deterministically; no AI), states the outcome, breaks it into separate retrieve, analyse, prepare, approve and execute steps, names the permissions each needs, and prepares a structured action with an explanation: what, why, where, exactly what changes, whether it is reversible, and the risks.
+  - **Understanding is not authority.** Approval is the owner's, with a password, for the exact payload hash. Execution is started by the owner and runs once.
+  - Extends the F2.6 lifecycle:
+    - execution records with idempotency keys and a lease;
+    - interrupted or uncertain outcomes reconciled by lookup or by the owner, never repeated;
+    - revocation cancels pending approvals at once;
+    - the emergency switch is re-checked immediately before the effect;
+    - a live session is required for the approving lineage.
+  - Requests to approve, run, grant, change security, connect accounts, send or pay are refused whole. Quoted text, imported records, memories and payload text never act (tested against the whole pipeline).
+  - Executors are internal or a local synthetic sandbox; **no external executor exists**, and no unattended or pre-authorised execution. See [docs/OPERATOR.md](docs/OPERATOR.md).
 - **Integration framework and notifications (F8, local mock providers only):**
   - A provider-independent framework: unique connection identity, status, owner authorisation (recent password), a credential **reference** shown only as a fingerprint, health checks, expired and rejected states, reconnection, and disconnection that revokes every permission for the provider. Every change is in the audit chain.
   - Granular permissions are F2.6 permissions on exact scopes (`integration.mock_calendar.events`), with no wildcard: read (import), analyse (deterministic counts, no AI) and prepare (an unsent preview). **Execute cannot be granted; nothing can be executed.**
@@ -192,7 +203,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 - Long-term memory and personal understanding; the Memory and Tasks screens are empty states.
 - Live AI use (blocked until the provider's terms, age/access requirements and privacy implications are resolved), streaming replies.
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
-- Attachments and document ingestion, real integrations (email, calendar, any real account: F8 has local mock providers only), Digital Operator actions.
+- Attachments and document ingestion, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
 - Background jobs, reminders, push notifications (F8 notifications are in-app only); backup tooling.
 - Recording of any kind (disabled; see docs/RECORDING.md).
 - Passkeys (deferred).

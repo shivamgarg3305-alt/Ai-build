@@ -69,6 +69,14 @@ Run `npm run security:keys -w @assistant/api` **[host]** before and after to con
 - Integrations (F8) are local mock providers only and off by default. To cut a connection completely, **[app]** Settings → Connections → Disconnect: this revokes every permission for it and withdraws its credential, and works even while the switch is off.
 - Recording does not exist; its switch is permanently off (RECORDING.md).
 
+## 6a. An action needs reconciliation (F9)
+
+Tasks shows "Needs your check" when EVIE cannot tell whether an action happened (it was interrupted, or the executor failed in an unknown way). EVIE never runs it again by itself.
+
+1. **[app]** Check the result yourself. For the synthetic executors, look at the Sandbox list on Tasks; for preferences, Settings.
+2. **[app]** Choose "It happened" or "It did not happen". This asks for your password and is recorded in the audit chain.
+3. To try again, ask EVIE again and approve the new action. The old approval can never be reused.
+
 ## 7. Recovering from an accidental configuration change
 
 1. **[host]** Run `npm run security:keys -w @assistant/api`. It names exactly what is wrong (missing key, reused secret, unknown switch name) without printing values. The server refuses to start in the same cases.

@@ -75,7 +75,8 @@ Every change is written in one batch with its F2.5 audit-chain entry: `permissio
 
 ## Limits
 
-- The only executors are internal (adding or removing the owner's own preferences). F8 integrations are local mocks with read, analyse and prepare only: **no integration can execute anything** (INTEGRATIONS.md).
-- If the process stops between `executing` and the final state, the action stays `executing`: it is never retried automatically (no double execution), and the owner sees it unfinished.
+- Executors are internal (the owner's preferences) or, from F9, **synthetic** (a local sandbox calendar and task list). There is no external executor. F8 integrations are local mocks with read, analyse and prepare only: **no integration can execute anything** (INTEGRATIONS.md).
+- F9 extends this lifecycle (it does not replace it): execution records with idempotency keys and reconciliation of uncertain outcomes, revocation that cancels pending approvals at once, a switch check immediately before the effect, and the digital operator that plans and prepares. See OPERATOR.md.
+- If the process stops between `executing` and the final state, the action is never retried automatically (no double execution). F9: once its 2-minute lease has passed, the executor is asked what happened under the idempotency key; if it cannot tell, the owner reconciles it (OPERATOR.md).
 - The legacy `permissions` and `actions` tables from 0001 are left untouched and unused.
 - Verified on local SQLite only. The triggers, conditional inserts and batch semantics are standard SQLite and expected to match Cloudflare D1, but D1 behaviour is **unverified**.
