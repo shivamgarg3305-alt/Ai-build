@@ -26,10 +26,15 @@ The manifest names the app **EVIE**, with `id`, `start_url` and `scope` set to `
 
 Icons:
 
-- `icon.svg` (any size), plus PNG icons at 192 and 512 pixels and a maskable PNG at 512 pixels;
+- PNG icons at 192 and 512 pixels and a maskable PNG at 512 pixels;
 - a 180-pixel `apple-touch-icon` for the iPhone home screen.
 
-The PNGs are rasterised from the **unchanged** placeholder `icon.svg`; nothing is redrawn. The maskable and Apple icons only add white padding, so launchers and iOS can crop them safely. When the owner supplies the approved logo, regenerate them from it (docs/DESIGN.md).
+**Strict monochrome (F7 follow-up).** Every pixel of every installation icon is exactly `#FFFFFF` or `#000000`, fully opaque: no grey, tint, gradient, transparency or shadow. `apps/web/scripts/generate-icons.mjs` computes the pixels directly (no anti-aliasing) and `src/f7-pwa.test.ts` decodes the committed PNGs and checks every pixel, the white border, and that the files are exactly what the script produces.
+
+- **Mark:** a plain black disc on white. It is a stand-in: the approved robot mascot with its orbital ring is not in the repository, so it is neither drawn nor imitated. When the owner supplies it, render it in black and white into the same sizes and safe zones with the same script and tests.
+- **Maskable:** full-bleed white, with the artwork within 27% of the size from the centre, well inside the 40% safe circle launchers keep.
+- **Apple:** full-bleed white (iOS fills transparency with black) and the mark clear of the corners iOS rounds.
+- The coloured placeholder `icon.svg` is no longer listed in the manifest. It stays, unchanged, only as the browser-tab favicon.
 
 | Platform | How it installs |
 |---|---|
@@ -138,7 +143,12 @@ The F2.2 and F2.3 controls are unchanged, and nothing was relaxed:
 
 - **Ended elsewhere.** A session can expire, be revoked from another device, or end with a password reset. The next request from that device gets 401. The app confirms the 401 with the server, then shows sign-in with: "Your session on this device has ended. It expired, or this device was signed out from another device or with a password reset."
 - **No sign-in in the background.** Nothing private stays on screen behind the sign-in page, and nothing is kept on the device.
-- **Leftover cookie.** The revoked browser may keep its now-useless HttpOnly cookie until it expires or the next sign-in replaces it. The server refuses that token everywhere (tested).
+- **Leftover cookie (F7 follow-up).** When the server refuses a revoked, expired, password-reset or unknown session, it also deletes the cookie (`__Host-pappu_session=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Strict`), but only when it can prove that this browser holds no newer session:
+  - the request carries this browser's trusted-device cookie, and its secret matches (the device may itself be revoked);
+  - no session belonging to that device still exists;
+  - the owner has had no sign-in, re-authentication or rotation in the last minute.
+
+  Otherwise the cookie is left alone, so a request that raced a token rotation can never delete the new cookie (F2.2). The 401 body is identical either way, and without the device secret nothing is revealed. Limits: a browser with no trusted-device cookie (one signed in only by registration or recovery) keeps the useless cookie until it expires or the next sign-in replaces it; and clearing waits until a minute after the owner's latest sign-in or rotation. The server refuses the token everywhere regardless (tested).
 
 ## Mobile layout
 
@@ -156,7 +166,7 @@ The F2.2 and F2.3 controls are unchanged, and nothing was relaxed:
 
 | Check | How | Real device? |
 |---|---|---|
-| Manifest, icons (real PNG sizes), Apple meta tags | Unit test | n/a |
+| Manifest, icons (real PNG sizes; every decoded pixel `#000000` or `#FFFFFF`; maskable safe zone), Apple meta tags | Unit test | n/a |
 | Service worker caching rules, `/api` bypass, offline fallback, cache cleanup, update consent | Unit test (Node `vm` with a Cache Storage fake), plus the real worker in Chromium (e2e) | Chromium only |
 | Registration under the production CSP and Trusted Types, cache contents, no browser storage | e2e, desktop Chromium | No |
 | Offline banner, offline page, recovery | e2e (`setOffline`) | No |
