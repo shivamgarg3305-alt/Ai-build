@@ -195,6 +195,16 @@ const wipe = (raws: Iterable<Uint8Array>) => {
  * authentication_failed / key_check_failed (a damaged or substituted copy), or canary_failed.
  */
 export async function loadKeyHierarchy(ctx: Pick<KeyStoreContext, 'db' | 'userId' | 'wrapKeys'>): Promise<KeyHierarchy> {
+  const { keys, raws } = await unwrapAllWithServerKey(ctx);
+  wipe(raws.values());
+  return keys;
+}
+
+/**
+ * Every version unwrapped from its SERVER copy (each one independently) and checked against its key-check value, plus
+ * the structure and the canary. Writes nothing. Returns the raw keys too (the caller wipes them).
+ */
+async function unwrapAllWithServerKey(ctx: Pick<KeyStoreContext, 'db' | 'userId' | 'wrapKeys'>): Promise<{ hierarchy: HierarchyRow; versions: VersionRow[]; raws: Map<string, Uint8Array>; keys: KeyHierarchy }> {
   const { hierarchy, versions, copies } = await readRecords(ctx.db, ctx.userId);
   if (!hierarchy) {
     if (versions.length > 0 || copies.length > 0) throw new CryptoError('inconsistent_key_records');
@@ -210,9 +220,10 @@ export async function loadKeyHierarchy(ctx: Pick<KeyStoreContext, 'db' | 'userId
     }
     const keys = await ringsFrom(ctx.userId, versions, raws);
     await verifyCanary(hierarchy, keys);
-    return keys;
-  } finally {
+    return { hierarchy, versions, raws, keys };
+  } catch (error) {
     wipe(raws.values());
+    throw error;
   }
 }
 
@@ -464,42 +475,89 @@ export async function replaceRecoveryKey(ctx: KeyStoreContext, currentRecoveryKe
   await loadKeyHierarchy(ctx);
   const { hierarchy, versions, raws } = await unwrapAllWithRecoveryKey(ctx, currentRecoveryKey);
   try {
-    const newRk = await importRecoveryWrappingKey(newRecoveryKey);
-    const newKcv = await keyCheckValue(newRecoveryKey, 'rk', 'rk');
-    if (newKcv === hierarchy.recovery_kcv) throw new CryptoError('key_conflict'); // the "new" key is the current one
-    const generation = hierarchy.recovery_generation + 1;
-    const newCopies = new Map<string, string>();
-    for (const v of versions) {
-      const meta = { purpose: v.purpose, ownerId: ctx.userId, version: v.version };
-      const copy = await wrapKey(raws.get(v.id)!, meta, newRk);
-      // Verified before anything is written: the new copy must unwrap to the same key (same key-check value).
-      (await unwrapWithRecoveryKey({ ...meta, serverCopies: {}, recoveryCopy: copy, kcv: v.kcv }, newRk)).fill(0);
-      newCopies.set(v.id, copy);
-    }
-    const statements: SqlStatement[] = [
-      {
-        sql: 'UPDATE content_key_hierarchy SET recovery_kcv = ?, recovery_generation = ? WHERE user_id = ? AND recovery_generation = ? AND recovery_kcv = ?',
-        params: [newKcv, generation, ctx.userId, hierarchy.recovery_generation, hierarchy.recovery_kcv],
-      },
-      ...versions.map((v) => ({
-        sql: 'UPDATE content_key_versions SET recovery_copy = ?, recovery_generation = ? WHERE id = ? AND user_id = ? AND recovery_generation = ?',
-        params: [newCopies.get(v.id)!, generation, v.id, ctx.userId, hierarchy.recovery_generation],
-      })),
-    ];
-    const auditId = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
-      // Recorded only if THIS replacement took effect (the new key-check value is unique to this attempt).
-      const audit = await link.insert(
-        { userId: ctx.userId, event: 'encryption.recovery_key_replaced', entityType: 'encryption_keys', entityId: ctx.userId, metadata: { recoveryGeneration: generation, versionsRewrapped: versions.length } },
-        ctx.now,
-        { condition: { sql: 'EXISTS (SELECT 1 FROM content_key_hierarchy WHERE user_id = ? AND recovery_kcv = ? AND recovery_generation = ?)', params: [ctx.userId, newKcv, generation] } },
-      );
-      return { statements: [...statements, audit.statement], result: audit.id };
-    }).catch(refused);
-    if (!(await ctx.db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId]))) throw new CryptoError('key_conflict');
+    await commitNewRecoveryGeneration(ctx, hierarchy, versions, raws, newRecoveryKey, (generation) => ({
+      event: 'encryption.recovery_key_replaced',
+      metadata: { recoveryGeneration: generation, versionsRewrapped: versions.length },
+    }));
   } finally {
     wipe(raws.values());
   }
-  // The new recovery key must now verify everything on its own; the server path must still load.
+  return confirmNewRecoveryGeneration(ctx, newRecoveryKey);
+}
+
+/**
+ * F10.4: replaces a LOST recovery key, without it, using the server wrapping key (docs/ENCRYPTION.md section 10,
+ * "Recovery key lost, wrapping key intact"). Every version is unwrapped from its own server copy and checked against
+ * its key-check value, the structure and the canary are verified, and every version is wrapped under the new recovery
+ * key and verified, all BEFORE anything is written. Then one atomic batch advances the recovery generation by exactly
+ * one, with a metadata-only audit entry. The data, index and lookup keys, and every server copy, are unchanged. Any
+ * missing or damaged server copy, any failed check, or a concurrent replacement aborts with nothing written, so the
+ * previous recovery generation stays valid. Nothing is ever regenerated: a key that cannot be unwrapped stops it.
+ */
+export async function replaceLostRecoveryKey(ctx: KeyStoreContext, newRecoveryKey: Uint8Array): Promise<{ versions: number; generation: number }> {
+  const { hierarchy, versions, raws } = await unwrapAllWithServerKey(ctx);
+  try {
+    await commitNewRecoveryGeneration(ctx, hierarchy, versions, raws, newRecoveryKey, (generation) => ({
+      event: 'encryption.lost_recovery_key_replaced',
+      metadata: { recoveryGeneration: generation, versionsRewrapped: versions.length, method: 'server_wrapping_key' },
+    }));
+  } finally {
+    wipe(raws.values());
+  }
+  return confirmNewRecoveryGeneration(ctx, newRecoveryKey);
+}
+
+/**
+ * Wraps every version under the new recovery key, verifies each new copy, then writes the whole new generation in ONE
+ * atomic batch whose audit entry exists only if THIS batch took effect (the new key-check value is unique to it).
+ */
+async function commitNewRecoveryGeneration(
+  ctx: KeyStoreContext,
+  hierarchy: HierarchyRow,
+  versions: VersionRow[],
+  raws: Map<string, Uint8Array>,
+  newRecoveryKey: Uint8Array,
+  describe: (generation: number) => { event: string; metadata: Record<string, unknown> },
+): Promise<void> {
+  const newRk = await importRecoveryWrappingKey(newRecoveryKey);
+  const newKcv = await keyCheckValue(newRecoveryKey, 'rk', 'rk');
+  if (newKcv === hierarchy.recovery_kcv) throw new CryptoError('key_conflict'); // the "new" key is the current one
+  const generation = hierarchy.recovery_generation + 1;
+  const newCopies = new Map<string, string>();
+  for (const v of versions) {
+    const raw = raws.get(v.id);
+    if (!raw) throw new CryptoError('inconsistent_key_records');
+    const meta = { purpose: v.purpose, ownerId: ctx.userId, version: v.version };
+    const copy = await wrapKey(raw, meta, newRk);
+    // Verified before anything is written: the new copy must unwrap to the same key (same key-check value).
+    (await unwrapWithRecoveryKey({ ...meta, serverCopies: {}, recoveryCopy: copy, kcv: v.kcv }, newRk)).fill(0);
+    newCopies.set(v.id, copy);
+  }
+  if (newCopies.size !== versions.length) throw new CryptoError('inconsistent_key_records');
+  const statements: SqlStatement[] = [
+    {
+      sql: 'UPDATE content_key_hierarchy SET recovery_kcv = ?, recovery_generation = ? WHERE user_id = ? AND recovery_generation = ? AND recovery_kcv = ?',
+      params: [newKcv, generation, ctx.userId, hierarchy.recovery_generation, hierarchy.recovery_kcv],
+    },
+    ...versions.map((v) => ({
+      sql: 'UPDATE content_key_versions SET recovery_copy = ?, recovery_generation = ? WHERE id = ? AND user_id = ? AND recovery_generation = ?',
+      params: [newCopies.get(v.id)!, generation, v.id, ctx.userId, hierarchy.recovery_generation],
+    })),
+  ];
+  const { event, metadata } = describe(generation);
+  const auditId = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
+    const audit = await link.insert(
+      { userId: ctx.userId, event, entityType: 'encryption_keys', entityId: ctx.userId, metadata },
+      ctx.now,
+      { condition: { sql: 'EXISTS (SELECT 1 FROM content_key_hierarchy WHERE user_id = ? AND recovery_kcv = ? AND recovery_generation = ?)', params: [ctx.userId, newKcv, generation] } },
+    );
+    return { statements: [...statements, audit.statement], result: audit.id };
+  }).catch(refused);
+  if (!(await ctx.db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId]))) throw new CryptoError('key_conflict');
+}
+
+/** After a replacement: the new recovery key must verify everything on its own, and the server path must still load. */
+async function confirmNewRecoveryGeneration(ctx: KeyStoreContext, newRecoveryKey: Uint8Array): Promise<{ versions: number; generation: number }> {
   const after = await unwrapAllWithRecoveryKey(ctx, newRecoveryKey);
   wipe(after.raws.values());
   await loadKeyHierarchy(ctx);

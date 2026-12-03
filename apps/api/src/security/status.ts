@@ -20,7 +20,7 @@ async function encryptionStatus(db: Database, config: AppConfig, ownerId: string
   const status = await keyHierarchyStatus({ db, userId: ownerId, wrapKeys });
   const generation = await db.first<{ g: number }>('SELECT recovery_generation AS g FROM content_key_hierarchy WHERE user_id = ?', [ownerId]).catch(() => null);
   const checked = await db
-    .first<{ at: string | null }>("SELECT MAX(created_at) AS at FROM audit_logs WHERE user_id = ? AND event IN ('encryption.recovery_key_verified', 'encryption.initialised', 'encryption.recovery_key_replaced')", [ownerId])
+    .first<{ at: string | null }>("SELECT MAX(created_at) AS at FROM audit_logs WHERE user_id = ? AND event IN ('encryption.recovery_key_verified', 'encryption.initialised', 'encryption.recovery_key_replaced', 'encryption.lost_recovery_key_replaced')", [ownerId])
     .catch(() => null);
   return {
     initialised: status.initialised,

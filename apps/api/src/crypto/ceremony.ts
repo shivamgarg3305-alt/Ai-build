@@ -10,13 +10,16 @@
 //             verified through the recovery path. Nothing changes; one metadata-only audit entry records the outcome.
 //   replace   the owner's account password and the CURRENT recovery key (fully verified first); a new key shown once,
 //             acknowledged, cleared, typed back; then one atomic replacement (F10.3 migration 0019). Any failure leaves
-//             the current recovery key valid. A LOST recovery key is not replaced here (see the runbook).
+//             the current recovery key valid.
+//   replace-lost  (F10.4) the owner's account password and an explicit statement that the key is lost, WITHOUT the lost
+//             key: every version is recovered and verified through the server wrapping key first; then the same
+//             one-time reveal and type-back; then one atomic replacement. Any failure leaves the previous generation.
 //
 // The terminal is abstracted (CeremonyIO) so the flows are tested with a scripted terminal; production randomness is
 // never replaced (tests read the key from the captured screen, like the owner would).
 import { CryptoError, constantTimeEqual, toHex } from './content-crypto';
 import { decodeRecoveryKey, encodeRecoveryKey, generateRecoveryKey } from './key-wrapping';
-import { initialiseKeyHierarchy, keyHierarchyStatus, replaceRecoveryKey, verifyWithRecoveryKey, type KeyStoreContext } from './key-store';
+import { initialiseKeyHierarchy, keyHierarchyStatus, loadKeyHierarchy, replaceLostRecoveryKey, replaceRecoveryKey, verifyWithRecoveryKey, type KeyStoreContext } from './key-store';
 
 export interface CeremonyIO {
   write(text: string): void;
@@ -44,7 +47,8 @@ export type CeremonyOutcome =
   | 'invalid_recovery_key'
   | 'verification_failed'
   | 'superseded'
-  | 'replacement_failed';
+  | 'replacement_failed'
+  | 'intent_not_confirmed';
 
 export const ACKNOWLEDGEMENT = 'I HAVE WRITTEN IT DOWN';
 const ATTEMPTS = 3;
@@ -227,6 +231,66 @@ export async function runReplaceCeremony(deps: CeremonyDeps): Promise<CeremonyOu
     }
   } finally {
     current.fill(0);
+    next.fill(0);
+  }
+}
+
+export const LOST_KEY_STATEMENT = 'MY RECOVERY KEY IS LOST';
+
+/**
+ * F10.4: replaces a LOST recovery key without it, through the server wrapping key. Nothing is shown or changed unless
+ * the password is right, the owner states that the key is lost, and every key version, its key-check value and the
+ * canary verify through the server copies. Any failure leaves the previous recovery generation in force.
+ */
+export async function runReplaceLostCeremony(deps: CeremonyDeps): Promise<CeremonyOutcome> {
+  const { io, ctx } = deps;
+  if (!(await keyHierarchyStatus(ctx)).initialised) {
+    io.write('Encryption keys are not set up yet. Run "setup".\n');
+    return 'not_initialised';
+  }
+  if (!(await authenticate(deps))) return 'authentication_failed';
+  io.write(
+    [
+      '',
+      'Use this ONLY if your recovery key is lost. If you still have it, use "replace" instead.',
+      'Your keys will be recovered through the server wrapping key, and a NEW recovery key will replace the lost one.',
+      'The lost key stops working for this database. Backups made before now still open with the lost key:',
+      'if it could be found by someone else, treat those backups as exposed, and destroy them.',
+      '',
+    ].join('\n'),
+  );
+  if ((await io.prompt(`To continue, type "${LOST_KEY_STATEMENT}": `, false)).trim().toUpperCase() !== LOST_KEY_STATEMENT) {
+    io.write('Stopped. Nothing was changed.\n');
+    return 'intent_not_confirmed';
+  }
+  try {
+    await loadKeyHierarchy(ctx); // every version, its key-check value and the canary, through the server copies
+  } catch (error) {
+    io.write(`Stopped before any change: ${explain(error)} The keys cannot be recovered through the server wrapping key, so no new recovery key was made.\n`);
+    return 'verification_failed';
+  }
+  const next = generateRecoveryKey();
+  try {
+    const confirmed = await revealAndConfirm(deps, next, 'NEW EVIE RECOVERY KEY');
+    if (confirmed !== 'ok') {
+      io.write('Nothing was replaced.\n');
+      return confirmed;
+    }
+    try {
+      const result = await replaceLostRecoveryKey(ctx, next);
+      io.write(
+        [
+          `Replaced: all ${result.versions} key versions are now recoverable with the new key (generation ${result.generation}), and they were verified.`,
+          'The lost key no longer opens this database. Check the new copies with "verify".',
+          '',
+        ].join('\n'),
+      );
+      return 'completed';
+    } catch (error) {
+      io.write(`Not replaced: ${explain(error)} The previous recovery key generation is unchanged; the new key shown is useless, destroy it.\n`);
+      return 'replacement_failed';
+    }
+  } finally {
     next.fill(0);
   }
 }

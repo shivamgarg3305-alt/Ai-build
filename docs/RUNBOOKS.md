@@ -79,8 +79,15 @@ All of these run **on the server**, in an interactive terminal: `npm run securit
 | `setup` **[host]** | Once, before EVIE holds real data (encryption is not in use yet) | Needs `CONTENT_WRAP_KEYS` configured first. The key is shown **once**: write it on paper, twice, and keep the copies apart. Type the acknowledgement phrase, then type the key back from the paper. If anything fails or is interrupted, nothing is stored: destroy that paper and run `setup` again (it shows a new key). |
 | `verify` **[host]** | Once a year (Settings → Security reminds you), and after moving the paper copies | Type the key. It checks every key version and changes nothing. |
 | `replace` **[host]** | If a paper copy may have been seen by someone, or as routine | Needs the **current** key. The new key is shown once and must be typed back. Then destroy the old paper. Backups made earlier still open with the old key. |
+| `replace-lost` **[host]** | The recovery key is lost (F10.4) | Does not need the lost key: it recovers every key through the server wrapping key first, then shows a new key once, which must be typed back. |
 
-**If the recovery key is lost:** EVIE cannot replace a lost recovery key yet (ENCRYPTION.md, F10.3 status). Keep the server wrapping key and its offline backup safe. If **both** are lost, the encrypted archive cannot be recovered.
+**If the recovery key is lost** (F10.4): run `replace-lost` **[host]** at once, while the server wrapping key still works.
+
+- **What it asks for:** your account password and the statement "MY RECOVERY KEY IS LOST".
+- **What it checks first:** it recovers and verifies every key through the server wrapping key **before** showing a new key. If any check fails, it stops and changes nothing; do not re-create keys, and follow the encryption runbooks instead.
+- **What you do:** write the new key down and type it back. The new key works at once.
+- **Older backups:** they still open with the lost key. If it could be found, treat them as exposed and destroy them.
+- **If both are lost:** if **both** the recovery key and the server wrapping key are lost, the encrypted archive cannot be recovered.
 
 ## 6a. An action needs reconciliation (F9)
 

@@ -50,7 +50,18 @@ The security status (web) shows only:
 
 **No web route handles a recovery key.**
 
-**Not implemented: replacing a LOST recovery key** (re-wrapping under a new recovery key with the server wrapping key alone, section 10, scenario 2). The F10.3 brief requires the current recovery key, so a lost key is never replaced silently. The lost-key procedure needs its own decision and stage. Until then, a lost recovery key means: keep the server wrapping key safe, and plan the procedure.
+**F10.4 (implemented): replacing a LOST recovery key** (section 10, "Recovery key lost, wrapping key intact"). The command is `npm run security:recovery-key -w @assistant/api -- replace-lost`: host-side, interactive terminal, the owner's account password, and the typed statement "MY RECOVERY KEY IS LOST". The lost key itself is not needed.
+
+1. **Verify through the server path before anything is shown.** Every key version is unwrapped from its own server copy and checked against its key-check value. The structure and the canary are verified too. Any missing or damaged server copy, missing version, wrong key-check value or failed canary **stops it before a new key is shown**. Nothing is ever regenerated.
+2. **Show the new key.** A fresh key is shown once, then acknowledged, the screen is cleared, and the key is typed back (as in setup).
+3. **Write the new generation.** Every version is wrapped under the new key and each copy is verified. Then one atomic batch advances the recovery generation by exactly one, with a metadata-only audit entry: `encryption.lost_recovery_key_replaced`, with method `server_wrapping_key`.
+4. **Confirm.** Success is reported only after the new key verifies every version and the server path still loads.
+
+What stays the same, and what doesn't:
+
+- **Unchanged:** the data, index and lookup keys, and every server copy.
+- **On failure:** a failure, an interruption or a concurrent replacement writes nothing, and the previous generation stays valid.
+- **The lost key:** it stops opening the current database. **Backups made before the replacement still open with the lost key.** Treat them as exposed if it could be found.
 
 **Still not done:**
 

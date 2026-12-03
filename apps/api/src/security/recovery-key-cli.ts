@@ -1,4 +1,4 @@
-// `npm run security:recovery-key -w @assistant/api -- <setup | verify | replace | status>` (F10.3).
+// `npm run security:recovery-key -w @assistant/api -- <setup | verify | replace | replace-lost | status>` (F10.3, F10.4).
 // HOST-SIDE ONLY, by design (docs/ENCRYPTION.md section 10): the recovery key never crosses the network and never
 // enters the web app. It must run in an INTERACTIVE terminal: it refuses when input or output is redirected, so the key
 // cannot end up in a file, a pipe or a log. It asks for the owner's account password, and typed secrets are not echoed.
@@ -8,15 +8,15 @@ import { createInterface } from 'node:readline';
 import { verifyPassword } from '../auth/password';
 import { loadServerWrappingKeys } from '../crypto/key-wrapping';
 import { keyHierarchyStatus } from '../crypto/key-store';
-import { runReplaceCeremony, runSetupCeremony, runVerifyCeremony, type CeremonyDeps, type CeremonyIO } from '../crypto/ceremony';
+import { runReplaceCeremony, runReplaceLostCeremony, runSetupCeremony, runVerifyCeremony, type CeremonyDeps, type CeremonyIO } from '../crypto/ceremony';
 import { SqliteDatabase } from '../db/sqlite';
 import { loadConfig } from '../env';
 import { ConfigError } from '../errors';
 import { loadDotEnv } from '../load-env';
 
 const command = process.argv[2];
-if (!['setup', 'verify', 'replace', 'status'].includes(command ?? '')) {
-  console.error('Usage: npm run security:recovery-key -w @assistant/api -- <setup | verify | replace | status>');
+if (!['setup', 'verify', 'replace', 'replace-lost', 'status'].includes(command ?? '')) {
+  console.error('Usage: npm run security:recovery-key -w @assistant/api -- <setup | verify | replace | replace-lost | status>');
   process.exit(2);
 }
 if (command !== 'status' && (!process.stdin.isTTY || !process.stdout.isTTY)) {
@@ -80,7 +80,11 @@ const deps: CeremonyDeps = {
   io,
   checkOwnerPassword: async (password) => (await verifyPassword(password, owner.password_hash, config.password.iterations)).ok,
 };
-const outcome = command === 'setup' ? await runSetupCeremony(deps) : command === 'verify' ? await runVerifyCeremony(deps) : await runReplaceCeremony(deps);
+const outcome =
+  command === 'setup' ? await runSetupCeremony(deps)
+  : command === 'verify' ? await runVerifyCeremony(deps)
+  : command === 'replace' ? await runReplaceCeremony(deps)
+  : await runReplaceLostCeremony(deps);
 rl.close();
 await db.close();
 process.exit(outcome === 'completed' ? 0 : 1);
