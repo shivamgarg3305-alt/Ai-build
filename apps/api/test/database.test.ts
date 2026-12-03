@@ -4,11 +4,11 @@ import { SqliteDatabase } from '../src/db/sqlite';
 import { MIGRATIONS_DIR } from './helpers';
 
 const EXPECTED_TABLES = [
-  'actions', 'ai_usage', 'attachments', 'audit_logs', 'conversations', 'instruction_revisions', 'memories',
-  'messages', 'permissions', 'personality_settings', 'projects', 'sessions', 'tasks',
+  'actions', 'ai_usage', 'attachments', 'audit_logs', 'auth_throttle', 'conversations', 'instruction_revisions', 'memories',
+  'messages', 'owner_binding', 'permissions', 'personality_settings', 'projects', 'sessions', 'tasks',
   'user_preferences', 'users',
 ];
-const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql'];
+const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql'];
 
 describe('migrations', () => {
   it('create every table and are idempotent', async () => {

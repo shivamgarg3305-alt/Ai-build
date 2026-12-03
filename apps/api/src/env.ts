@@ -26,7 +26,25 @@ const envSchema = z.object({
   DATABASE_PATH: z.string().min(1).default('./data/assistant.db'),
   STORAGE_DIR: z.string().min(1).default('./data/storage'),
   CORS_ORIGINS: csv.default(['http://localhost:5173']),
-  SESSION_SECRET: z.string().min(32, 'must be at least 32 characters'),
+  // Session-token HMAC keys. SESSION_KEYS="id:secret,id:secret" (the FIRST is current; the others only verify
+  // existing sessions until removed). SESSION_SECRET alone is the legacy single key, exposed as key id "v1".
+  SESSION_SECRET: z.string().min(32, 'must be at least 32 characters').optional(),
+  SESSION_KEYS: z.string().min(1).optional(),
+  // Throttle-key HMAC keys, INDEPENDENT of the session keys: THROTTLE_KEYS="id:secret,id:secret" (the FIRST is
+  // current; older keys keep existing throttle records reachable during rotation). Required in every environment
+  // except NODE_ENV=test.
+  THROTTLE_KEYS: z.string().min(1).optional(),
+  // One-time secret required to create the owner account. Registration is refused when it is not set.
+  BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
+  // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
+  // guidance). A lower value is REJECTED at startup, never clamped or rewritten; higher values are accepted up to the
+  // resource-safety bound. Stored hashes keep their own count and are upgraded on the next successful sign-in.
+  PASSWORD_PBKDF2_ITERATIONS: z.coerce
+    .number()
+    .int()
+    .min(600_000, 'must be at least 600000 (the approved minimum; it is never lowered automatically)')
+    .max(10_000_000)
+    .default(600_000),
   SESSION_TTL_HOURS: z.coerce
     .number()
     .int()
@@ -54,6 +72,78 @@ const envSchema = z.object({
   AI_QUOTA_TIMEZONE: z.string().min(1).default('America/Los_Angeles'),
 });
 
+export interface SessionKey {
+  id: string;
+  secret: string;
+}
+
+export interface PasswordPolicy {
+  /** Iterations used for new hashes, identical on every runtime. Never lowered automatically. */
+  iterations: number;
+}
+
+/** Login-throttle constants from the approved F2 v2/v2.1 design. Not environment-configurable. */
+export interface AuthThrottleConfig {
+  ip: { free: number; windowMs: number; baseMs: number; capMs: number };
+  account: { free: number; windowMs: number; baseMs: number; capMs: number };
+  global: { threshold: number; windowMs: number; unknownDeviceSpacingMs: number };
+  maxRows: number;
+  cleanupEvery: number;
+  idleMs: number;
+}
+
+export const AUTH_THROTTLE_DEFAULTS: AuthThrottleConfig = {
+  ip: { free: 10, windowMs: 15 * 60_000, baseMs: 2_000, capMs: 60 * 60_000 },
+  account: { free: 5, windowMs: 24 * 60 * 60_000, baseMs: 1_000, capMs: 15 * 60_000 },
+  global: { threshold: 300, windowMs: 60_000, unknownDeviceSpacingMs: 5_000 },
+  maxRows: 20_000,
+  cleanupEvery: 50,
+  idleMs: 24 * 60 * 60_000,
+};
+
+const SESSION_KEY_ID = /^[a-z0-9]{1,16}$/;
+
+function parseKeyList(name: string, keys: string, problems: string[]): SessionKey[] {
+  const parsed: SessionKey[] = [];
+  for (const entry of keys.split(',')) {
+    const at = entry.indexOf(':');
+    const id = entry.slice(0, at).trim();
+    const value = entry.slice(at + 1).trim();
+    if (at < 1 || !SESSION_KEY_ID.test(id)) problems.push(`${name}: each entry must be id:secret with an id of 1-16 lowercase letters or digits`);
+    else if (value.length < 32) problems.push(`${name}: the secret for key "${id}" must be at least 32 characters`);
+    else if (parsed.some((k) => k.id === id)) problems.push(`${name}: key id "${id}" is listed twice`);
+    else parsed.push({ id, secret: value });
+  }
+  return parsed;
+}
+
+/**
+ * Throttle keys. THROTTLE_KEYS is required in development AND production (fail safe: the API does not start without
+ * it, so a self-hosted server whose NODE_ENV defaulted to "development" cannot silently run on a throwaway key).
+ * Only NODE_ENV=test may fall back to a per-process random key (reported through `ephemeral`).
+ */
+function parseThrottleKeys(keys: string | undefined, env: string, problems: string[]): { keys: SessionKey[]; ephemeral: boolean } {
+  if (keys !== undefined) return { keys: parseKeyList('THROTTLE_KEYS', keys, problems), ephemeral: false };
+  if (env !== 'test') {
+    problems.push(`THROTTLE_KEYS: required (NODE_ENV=${env}); for example t1:<at least 32 random characters>. Run \`npm run setup\` for a local .env`);
+    return { keys: [], ephemeral: false };
+  }
+  const random = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+  return { keys: [{ id: 'ephemeral', secret: random }], ephemeral: true };
+}
+
+function parseSessionKeys(keys: string | undefined, secret: string | undefined, problems: string[]): SessionKey[] {
+  if (keys !== undefined && secret !== undefined) {
+    problems.push('SESSION_KEYS and SESSION_SECRET: set one, not both (move the old secret into SESSION_KEYS as v1)');
+    return [];
+  }
+  if (keys === undefined) {
+    if (secret === undefined) problems.push('SESSION_SECRET: one of SESSION_KEYS or SESSION_SECRET is required');
+    return secret === undefined ? [] : [{ id: 'v1', secret }];
+  }
+  return parseKeyList('SESSION_KEYS', keys, problems);
+}
+
 export interface AppConfig {
   env: 'development' | 'test' | 'production';
   logLevel: 'debug' | 'info' | 'warn' | 'error' | 'silent';
@@ -62,8 +152,17 @@ export interface AppConfig {
   databasePath: string;
   storageDir: string;
   corsOrigins: string[];
-  sessionSecret: string;
+  /** Session-token HMAC keys; index 0 is the current key. Never logged or returned. */
+  sessionKeys: SessionKey[];
   sessionTtlHours: number;
+  /** Throttle-key HMAC keys, independent of sessionKeys; index 0 is current. Never logged or returned. */
+  throttleKeys: SessionKey[];
+  /** True only when NODE_ENV=test and THROTTLE_KEYS is unset (a per-process random key). */
+  throttleKeysEphemeral: boolean;
+  /** Absent: registration is refused. */
+  bootstrapToken: string | undefined;
+  password: PasswordPolicy;
+  authThrottle: AuthThrottleConfig;
   ai: AiConfig;
   version: string;
 }
@@ -85,7 +184,10 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const e = parsed.data;
 
   const extra: string[] = [];
+  const sessionKeys = parseSessionKeys(e.SESSION_KEYS, e.SESSION_SECRET, extra);
   const baseUrl = validateBaseUrl(e.GEMINI_BASE_URL, e.NODE_ENV, extra);
+  const throttle = parseThrottleKeys(e.THROTTLE_KEYS, e.NODE_ENV, extra);
+  const password: PasswordPolicy = { iterations: e.PASSWORD_PBKDF2_ITERATIONS };
   try {
     new Intl.DateTimeFormat('en-CA', { timeZone: e.AI_QUOTA_TIMEZONE });
   } catch {
@@ -109,8 +211,13 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     databasePath: e.DATABASE_PATH,
     storageDir: e.STORAGE_DIR,
     corsOrigins: e.CORS_ORIGINS,
-    sessionSecret: e.SESSION_SECRET,
+    sessionKeys,
+    throttleKeys: throttle.keys,
+    throttleKeysEphemeral: throttle.ephemeral,
     sessionTtlHours: e.SESSION_TTL_HOURS,
+    bootstrapToken: e.BOOTSTRAP_TOKEN,
+    password,
+    authThrottle: structuredClone(AUTH_THROTTLE_DEFAULTS),
     ai: {
       provider: e.AI_PROVIDER,
       activation,

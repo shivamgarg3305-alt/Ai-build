@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { ChatIcon } from '../components/icons';
 import { MessageBubble } from '../components/MessageBubble';
 import { StatePanel } from '../components/StatePanel';
 import { useAiStatus, type AiState } from '../hooks/useAiStatus';
@@ -68,7 +69,7 @@ export function ConversationPage() {
         {messages.length === 0 ? (
           <div className="thread-empty">
             <StatePanel
-              visual={<div className="lantern" aria-hidden="true" />}
+              visual={<span className="state-mark" aria-hidden="true"><ChatIcon /></span>}
               title="Your conversation will live here"
               description="This conversation is not stored yet: it is cleared when you reload the page, and the assistant only knows what is shown here."
             />
@@ -97,7 +98,7 @@ export function ConversationPage() {
       ) : null}
       {hasFailed && !thinking ? <p className="notice" role="status">Retry or edit the message above before sending another.</p> : null}
 
-      <form className="composer panel" onSubmit={submit}>
+      <form className={canType ? 'composer panel' : 'composer panel is-disabled'} onSubmit={submit}>
         <label className="visually-hidden" htmlFor="message">Message</label>
         <textarea
           id="message"

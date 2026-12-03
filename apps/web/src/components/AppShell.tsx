@@ -12,15 +12,12 @@ const items: { to: string; label: string; icon: ReactNode; end?: boolean }[] = [
 export function AppShell() {
   return (
     <div className="shell">
-      <div className="backdrop" aria-hidden="true" />
       <a className="skip-link" href="#main">
         Skip to content
       </a>
       <aside className="rail">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true" />
-          Assistant
-        </div>
+        {/* Text only: the approved PAPPU logo is not in the repository yet, so no mark is shown here. */}
+        <div className="brand">Assistant</div>
         <nav className="nav" aria-label="Primary">
           {items.map((item) => (
             <NavLink

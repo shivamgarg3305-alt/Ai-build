@@ -16,8 +16,11 @@ let app: ReturnType<typeof createApp> | undefined;
 
 function getApp(env: WorkerEnv) {
   if (!app) {
+    // The same PBKDF2 policy as every other runtime. If the platform refuses a derivation, authentication fails
+    // loudly (503 authentication_unavailable, logged); the iteration count is never lowered automatically.
     const config = loadConfig(env);
     const logger = createLogger({ level: config.logLevel, bindings: { service: 'api' } });
+    if (config.throttleKeysEphemeral) logger.warn('THROTTLE_KEYS is not set (NODE_ENV=test only): using a per-instance key; throttle state will not survive restarts');
     const ai = new AiProviderRegistry();
     registerAiProviders(ai, config);
     app = createApp({
@@ -26,6 +29,8 @@ function getApp(env: WorkerEnv) {
       db: new D1Adapter(env.DB),
       ai,
       jobs: new InProcessJobRunner(logger),
+      // Set by Cloudflare's edge; a client cannot override it.
+      clientIp: (c) => c.req.header('cf-connecting-ip') ?? null,
     });
   }
   return app;

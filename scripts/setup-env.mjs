@@ -1,4 +1,4 @@
-// Creates .env from .env.example with a freshly generated SESSION_SECRET.
+// Creates .env from .env.example with a freshly generated SESSION_SECRET and BOOTSTRAP_TOKEN.
 // Never overwrites an existing .env and never prints the generated secret.
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
@@ -25,5 +25,11 @@ if (!/^SESSION_SECRET=.*$/m.test(template)) {
 }
 
 const secret = randomBytes(48).toString('base64url');
-writeFileSync(target, template.replace(/^SESSION_SECRET=.*$/m, `SESSION_SECRET=${secret}`), { mode: 0o600, flag: 'wx' });
-console.log('Created .env with a new SESSION_SECRET (value not shown).');
+const bootstrap = randomBytes(32).toString('base64url');
+const throttle = `t1:${randomBytes(32).toString('base64url')}`;
+let env = template.replace(/^SESSION_SECRET=.*$/m, `SESSION_SECRET=${secret}`);
+// The owner registers once with this token (read it from .env); older templates without the line are left as is.
+if (/^BOOTSTRAP_TOKEN=.*$/m.test(env)) env = env.replace(/^BOOTSTRAP_TOKEN=.*$/m, `BOOTSTRAP_TOKEN=${bootstrap}`);
+if (/^THROTTLE_KEYS=.*$/m.test(env)) env = env.replace(/^THROTTLE_KEYS=.*$/m, `THROTTLE_KEYS=${throttle}`);
+writeFileSync(target, env, { mode: 0o600, flag: 'wx' });
+console.log('Created .env with a new SESSION_SECRET, BOOTSTRAP_TOKEN and THROTTLE_KEYS (values not shown; the setup token is in .env).');

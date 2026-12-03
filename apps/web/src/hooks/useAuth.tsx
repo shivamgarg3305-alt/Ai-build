@@ -12,7 +12,7 @@ export type AuthState =
 interface AuthContextValue {
   state: AuthState;
   signIn(email: string, password: string): Promise<void>;
-  signUp(email: string, displayName: string, password: string): Promise<void>;
+  signUp(email: string, displayName: string, password: string, bootstrapToken: string): Promise<void>;
   signOut(): Promise<void>;
   recheck(): void;
 }
@@ -50,8 +50,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setState({ status: 'signedIn', user: session.user });
   }, []);
 
-  const signUp = useCallback(async (email: string, displayName: string, password: string) => {
-    const session = await register(email, displayName, password);
+  const signUp = useCallback(async (email: string, displayName: string, password: string, bootstrapToken: string) => {
+    const session = await register(email, displayName, password, bootstrapToken);
     setToken(session.token);
     setState({ status: 'signedIn', user: session.user });
   }, []);

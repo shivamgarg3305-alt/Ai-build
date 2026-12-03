@@ -17,24 +17,35 @@ const toPublic = (row: UserRow): PublicUser => ({
 });
 
 /**
- * This is a single-owner assistant: the first registration wins and every later
- * attempt is refused. The INSERT ... WHERE NOT EXISTS makes that check atomic,
- * so two simultaneous registrations cannot both succeed. Returns null if closed.
+ * Bootstrap registration of the single PAPPU owner. The user row and the owner binding are written in ONE atomic
+ * batch (a transaction on SQLite, a D1 batch on Workers): either both exist afterwards or neither does. The guarded
+ * INSERT ... WHERE NOT EXISTS makes "first registration wins" atomic, so concurrent attempts cannot both succeed,
+ * and the binding INSERT selects the new row by id, so it binds nothing when the user INSERT inserted nothing.
+ * Returns null when registration is closed (an account or a binding already exists).
  */
-export async function registerFirstUser(
+export async function registerOwner(
   db: Database,
   input: { email: string; displayName: string; passwordHash: string },
   now: Date,
 ): Promise<PublicUser | null> {
   const id = crypto.randomUUID();
   const ts = now.toISOString();
-  const { changes } = await db.run(
-    `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at)
-     SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users)`,
-    [id, input.email, input.displayName, input.passwordHash, ts, ts],
-  );
-  if (changes === 0) return null;
+  await db.batch([
+    {
+      sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at)
+            SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
+      params: [id, input.email, input.displayName, input.passwordHash, ts, ts],
+    },
+    { sql: 'INSERT INTO owner_binding (id, user_id, bound_at) SELECT 1, id, ? FROM users WHERE id = ?', params: [ts, id] },
+  ]);
+  const bound = await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1 AND user_id = ?', [id]);
+  if (!bound) return null;
   return { id, email: input.email, displayName: input.displayName, createdAt: ts };
+}
+
+export async function findPasswordHash(db: Database, userId: string): Promise<{ email: string; passwordHash: string } | null> {
+  const row = await db.first<{ email: string; password_hash: string }>('SELECT email, password_hash FROM users WHERE id = ?', [userId]);
+  return row ? { email: row.email, passwordHash: row.password_hash } : null;
 }
 
 export async function findUserByEmail(

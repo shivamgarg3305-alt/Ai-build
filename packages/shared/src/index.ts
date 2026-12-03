@@ -48,6 +48,8 @@ export const registerRequestSchema = z.object({
   email: emailSchema,
   displayName: z.string().trim().min(1).max(80),
   password: passwordSchema,
+  /** The one-time setup token configured on the server (BOOTSTRAP_TOKEN). Without it, registration is refused. */
+  bootstrapToken: z.string().min(1).max(256),
 });
 export type RegisterRequest = z.infer<typeof registerRequestSchema>;
 
@@ -56,6 +58,12 @@ export const loginRequestSchema = z.object({
   password: z.string().min(1).max(128),
 });
 export type LoginRequest = z.infer<typeof loginRequestSchema>;
+
+export const changePasswordRequestSchema = z.object({
+  currentPassword: z.string().min(1).max(128),
+  newPassword: passwordSchema,
+});
+export type ChangePasswordRequest = z.infer<typeof changePasswordRequestSchema>;
 
 export const publicUserSchema = z.object({
   id: z.string(),

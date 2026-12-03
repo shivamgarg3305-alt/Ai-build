@@ -38,7 +38,7 @@ No accounts, API keys, Docker or paid services are needed to run PAPPU locally.
 ```bash
 git clone <repository-url> pappu && cd pappu
 npm ci               # install exactly what package-lock.json specifies
-npm run setup        # create .env from .env.example with a random SESSION_SECRET
+npm run setup        # create .env from .env.example with a random SESSION_SECRET and BOOTSTRAP_TOKEN
 npm run db:migrate   # create the local SQLite database (apps/api/data/assistant.db)
 npm run dev          # API on http://127.0.0.1:8787, web on http://localhost:5173
 ```
@@ -53,7 +53,7 @@ Without `db:migrate`, the health check returns HTTP 503 with `"schema":"missing"
 
 ## Environment configuration
 
-- `npm run setup` copies [`.env.example`](.env.example) to `.env` and generates `SESSION_SECRET`. It never overwrites an existing `.env` and never prints the secret.
+- `npm run setup` copies [`.env.example`](.env.example) to `.env` and generates `SESSION_SECRET` and `BOOTSTRAP_TOKEN`. It never overwrites an existing `.env` and never prints either value. To create the owner account, enter the `BOOTSTRAP_TOKEN` from `.env` as the setup token.
 - `.env` is git-ignored. Never commit it, and never put real values in `.env.example`.
 - The API reads `.env` from its working directory or the repository root, and validates every value at startup (`apps/api/src/env.ts`). Invalid configuration stops the API; error messages name the variable but never echo its value.
 - `VITE_API_BASE_URL` (web, build time only) is read by Vite from the shell or `apps/web/.env*`, not from the root `.env`. Leave it unset in development.
@@ -61,7 +61,11 @@ Without `db:migrate`, the health check returns HTTP 503 with `"schema":"missing"
 
 | Variable | Default | Notes |
 | --- | --- | --- |
-| `SESSION_SECRET` | none, **required** | 32+ characters; changing it signs everyone out |
+| `SESSION_SECRET` | none | 32+ characters; the single session key (id `v1`). Required unless `SESSION_KEYS` is set; never set both |
+| `SESSION_KEYS` | none | Rotation: `v2:<new>,v1:<old>`; the first key signs new sessions, the others keep existing sessions valid until removed |
+| `BOOTSTRAP_TOKEN` | none | 32+ characters; required once to create the owner account. Registration is refused while unset and closed once the owner exists |
+| `PASSWORD_PBKDF2_ITERATIONS` | `600000` | PBKDF2-SHA256 iterations for new hashes. **Minimum 600000**: a lower value stops the API at startup (never clamped); higher values are accepted up to 10000000. The same on every runtime |
+| `THROTTLE_KEYS` | none, **required** (except `NODE_ENV=test`) | Login-throttle HMAC keys, independent of the session keys: `t2:<new>,t1:<old>` (first is current). Required in development and production, so a server whose `NODE_ENV` defaulted to development cannot run on a throwaway key. When rotating, keep the old key listed for at least 25 hours |
 | `NODE_ENV` | `development` | `development`, `test` or `production` |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error`, `silent` |
 | `API_HOST` / `API_PORT` | `127.0.0.1` / `8787` | Loopback by default |
@@ -76,7 +80,7 @@ Without `db:migrate`, the health check returns HTTP 503 with `"schema":"missing"
 | Command | What it does |
 | --- | --- |
 | `npm ci` | Install dependencies exactly as locked |
-| `npm run setup` | Create `.env` from `.env.example` with a random `SESSION_SECRET` |
+| `npm run setup` | Create `.env` from `.env.example` with a random `SESSION_SECRET` and `BOOTSTRAP_TOKEN` |
 | `npm run db:migrate` | Apply pending migrations to the local SQLite database |
 | `npm run dev` | API (watch mode) and web dev server together; `npm run dev:api` / `npm run dev:web` run one |
 | `npm run typecheck` | Strict TypeScript check of every workspace |
@@ -113,7 +117,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 ### Implemented (tested with mocks and local runs)
 
 - **API:** `GET /api/v1/health`; `POST /api/v1/auth/register | login | logout`; `GET /api/v1/auth/me`; assistant routes for identity (read-only), personality setting, preferences, instruction preview, AI status and `POST /assistant/respond`. Zod validation, one JSON error shape, request ids, structured logs with secret redaction, CORS allow-list, secure headers, 1 MB body limit.
-- **Authentication:** single owner (the first account; later registrations get 403), PBKDF2-SHA256 password hashing, opaque bearer sessions stored only as keyed hashes, audit records for auth events.
+- **Authentication:** a single owner, created once with the one-time `BOOTSTRAP_TOKEN` and bound permanently in `owner_binding` (every assistant route requires that owner); progressive login throttling per IP, per account and globally, with generic errors and no permanent lockout; versioned PBKDF2-SHA256 password hashing (600,000 iterations by default, upgraded on sign-in); password change that requires the current password and signs out every other session; opaque bearer sessions stored only as keyed hashes under versioned session keys; audit records for auth events and throttle transitions.
 - **Identity system:** six instruction layers (identity, constitution, personality, user preferences, session context, task instructions). Layers 1–3 are versioned, hash-locked code with a tamper-evident ledger; "Sir" is the fixed address term. See docs/IDENTITY.md.
 - **AI provider layer:** provider interface and registry, a Gemini provider over REST, normalized errors, usage limits and cool-downs, response traces. **Off by default and never tested against Google.**
 - **Web app:** sign-in and owner creation, a Conversation screen (send, thinking state, errors, retry, stop), Settings with live API and AI status, a responsive shell, a PWA manifest.
@@ -127,17 +131,22 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
 - Attachments and document ingestion, integrations (email, calendar), Digital Operator actions and approvals.
 - Background jobs, reminders and notifications; data export, deletion and backup tooling.
-- Login rate limiting, passkeys, device management, a hardened session cookie (see Known limitations).
+- Passkeys, trusted devices and recovery codes, device management, a hardened session cookie (planned in F2; see Known limitations).
 - Any deployment: the Cloudflare configuration has placeholders and has never been deployed.
 
 ## Known limitations
 
-1. **No brute-force protection on login** yet.
-2. **Password hashing:** PBKDF2 at 100,000 iterations (the Workers WebCrypto ceiling, per the project's notes), below current OWASP guidance; whether it fits the Workers Free CPU limit is unmeasured.
+1. **Login throttling can delay the owner during an attack, and is local-tested only.** Per-IP and per-account limits are admitted atomically before any password check (tested locally; not exercised on Cloudflare).
+   - The 15-minute account wait is a **per-attempt maximum, not a guarantee** that the owner can sign in after 15 minutes. An attacker who knows the owner's email can renew the account throttle by sending a guess each time a wait expires. While that continues, **new owner sign-ins and password changes may keep being refused** (HTTP 429).
+   - **Existing signed-in sessions are not affected.** The throttle recovers once the attack stops and its state decays; nothing is permanent.
+   - Trusted devices, which would let the owner's known devices bypass the account throttle, are **planned for F2.3 and not implemented**.
+   - A successful sign-in intentionally **clears the account counter** (proving the password restores access); failed attempts stay counted by the per-IP throttle.
+   - The global valve is **advisory**: under load it spaces attempts per address but does **not** cap aggregate traffic across many addresses. An aggregate cap is deferred to F2.3 for a separate decision.
+2. **Password hashing on Cloudflare is unverified, and no production host is chosen.** The policy is 600,000 PBKDF2-SHA256 iterations on every runtime, enforced as a minimum (measured locally: about 100 ms per hash on Node; local workerd accepted it, which says nothing about production limits). The Workers Free plan documents 10 ms of CPU per request; whether Cloudflare's production runtime can run this policy (its PBKDF2 iteration cap and real CPU cost) is **unverified**, and the policy will not be lowered to fit a provider. If a runtime refuses a derivation, sign-in fails with `503 authentication_unavailable` (logged), never as a wrong password. Node is a candidate for later hosting evaluation, not an approved production deployment.
 3. **The session token is kept in `localStorage`** and there is no Content Security Policy yet.
-4. **First-registration claims ownership:** a freshly deployed instance must be registered by the owner immediately.
+4. **Owner bootstrap needs the setup token:** registration requires `BOOTSTRAP_TOKEN` and binds the single owner permanently (`owner_binding`); losing the token before registering means setting a new one on the server.
 5. **Expired sessions** are removed only when presented; jobs are not durable; only local file storage exists.
-6. **The UI does not yet follow the strict black-and-white design rule** (docs/DESIGN.md).
+6. **The UI follows the strict black-and-white design rule** (docs/DESIGN.md), except the coloured placeholder `apps/web/public/icon.svg`: the approved PAPPU logo is not in the repository yet.
 7. **PWA is partial** (no service worker, no PNG icons), and the UI has not been verified on real devices.
 8. **`node:sqlite` is experimental** in Node 22.
 9. **The health endpoint is public** and reports version and environment.

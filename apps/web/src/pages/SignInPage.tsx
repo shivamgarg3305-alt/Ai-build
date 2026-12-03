@@ -10,6 +10,7 @@ export function SignInPage() {
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [setupToken, setSetupToken] = useState('');
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -17,7 +18,7 @@ export function SignInPage() {
     setBusy(true);
     setError(null);
     try {
-      if (creating) await signUp(email, displayName, password);
+      if (creating) await signUp(email, displayName, password, setupToken);
       else await signIn(email, password);
     } catch (caught) {
       setError(caught instanceof ApiError ? caught.message : 'Something went wrong. Please try again.');
@@ -27,7 +28,6 @@ export function SignInPage() {
 
   return (
     <main className="signin">
-      <div className="backdrop" aria-hidden="true" />
       <form className="panel signin-card" onSubmit={submit} aria-labelledby="signin-title">
         <h1 id="signin-title">{creating ? 'Create the owner account' : 'Sign in'}</h1>
         <p className="state-text">{creating ? 'There can be only one owner. Registration closes after this.' : 'Your assistant is private to you.'}</p>
@@ -48,8 +48,16 @@ export function SignInPage() {
           {creating ? <span className="hint">At least 12 characters.</span> : null}
         </div>
 
+        {creating ? (
+          <div className="field">
+            <label htmlFor="setupToken">Setup token</label>
+            <input id="setupToken" type="password" autoComplete="off" spellCheck={false} required maxLength={256} value={setupToken} onChange={(e) => setSetupToken(e.target.value)} />
+            <span className="hint">The one-time BOOTSTRAP_TOKEN from the server configuration.</span>
+          </div>
+        ) : null}
+
         {error ? <p className="msg-error" role="alert">{error}</p> : null}
-        <button type="submit" className="btn btn-primary" disabled={busy}>{busy ? 'Please wait…' : creating ? 'Create account' : 'Sign in'}</button>
+        <button type="submit" className="btn btn-primary" disabled={busy} data-busy={busy ? '' : undefined}>{busy ? 'Please wait…' : creating ? 'Create account' : 'Sign in'}</button>
         <button type="button" className="btn-link" onClick={() => { setCreating((v) => !v); setError(null); }}>
           {creating ? 'I already have an account' : 'First time here? Create the owner account'}
         </button>

@@ -12,6 +12,13 @@ import type { Services } from '../src/services';
 export const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 export const SECRET = 'test-secret-'.padEnd(48, 'x');
 export const PASSWORD = 'correct horse battery staple';
+/** Synthetic one-time setup token for tests (not a real credential). */
+export const BOOTSTRAP = 'test-bootstrap-token-'.padEnd(48, 'b');
+/** Tests run the real approved policy: 600,000 iterations is both the default and the enforced minimum. */
+export const TEST_ITERATIONS = '600000';
+export const TEST_IP = '198.51.100.7';
+/** Synthetic throttle key (not a real credential), configured like production rather than the ephemeral fallback. */
+export const THROTTLE_SECRET = 'test-throttle-key-'.padEnd(48, 't');
 
 export function createTestApp(options: { migrate?: boolean; dbPath?: string; env?: Record<string, string>; provider?: AiProvider; overrides?: Partial<Services> } = {}) {
   const db = SqliteDatabase.open(options.dbPath ?? ':memory:');
@@ -20,11 +27,13 @@ export function createTestApp(options: { migrate?: boolean; dbPath?: string; env
   const ai = new AiProviderRegistry();
   if (options.provider) ai.register(options.provider);
   const services: Services = {
-    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, CORS_ORIGINS: 'http://localhost:5173', ...options.env }),
+    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, CORS_ORIGINS: 'http://localhost:5173', ...options.env }),
     logger,
     db,
     ai,
     jobs: new InProcessJobRunner(logger, () => 1),
+    // Tests choose the client address with a header; production entry points never read this header.
+    clientIp: (c) => c.req.header('x-test-ip') ?? TEST_IP,
     ...options.overrides,
   };
   return { app: createApp(services), db, services };
@@ -45,7 +54,7 @@ export async function registerOwner(app: Requester): Promise<string> {
   const res = await app.request('/api/v1/auth/register', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ email: 'owner@example.test', displayName: 'Owner', password: PASSWORD }),
+    body: JSON.stringify({ email: 'owner@example.test', displayName: 'Owner', password: PASSWORD, bootstrapToken: BOOTSTRAP }),
   });
   return ((await res.json()) as { token: string }).token;
 }

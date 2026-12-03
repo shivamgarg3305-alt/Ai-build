@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/env';
 import { ConfigError } from '../src/errors';
-import { SECRET } from './helpers';
+import { SECRET, THROTTLE_SECRET } from './helpers';
+
+// Every non-test environment needs explicit throttle keys (F2.1), exactly like a real development .env.
+const KEYS = { SESSION_SECRET: SECRET, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}` };
 
 describe('loadConfig', () => {
   it('applies secure defaults', () => {
-    const config = loadConfig({ SESSION_SECRET: SECRET });
+    const config = loadConfig(KEYS);
     expect(config).toMatchObject({
       env: 'development',
       host: '127.0.0.1',
@@ -16,13 +19,13 @@ describe('loadConfig', () => {
   });
 
   it('parses overrides and splits CORS origins', () => {
-    const config = loadConfig({ SESSION_SECRET: SECRET, API_PORT: '9000', CORS_ORIGINS: 'https://a.test, https://b.test' });
+    const config = loadConfig({ ...KEYS, API_PORT: '9000', CORS_ORIGINS: 'https://a.test, https://b.test' });
     expect(config.port).toBe(9000);
     expect(config.corsOrigins).toEqual(['https://a.test', 'https://b.test']);
   });
 
   it('ignores non-string values such as platform bindings', () => {
-    expect(() => loadConfig({ SESSION_SECRET: SECRET, DB: { prepare() {} } })).not.toThrow();
+    expect(() => loadConfig({ ...KEYS, DB: { prepare() {} } })).not.toThrow();
   });
 
   it('requires SESSION_SECRET', () => {
@@ -41,6 +44,6 @@ describe('loadConfig', () => {
   });
 
   it('rejects an invalid port', () => {
-    expect(() => loadConfig({ SESSION_SECRET: SECRET, API_PORT: '70000' })).toThrow(/API_PORT/);
+    expect(() => loadConfig({ ...KEYS, API_PORT: '70000' })).toThrow(/API_PORT/);
   });
 });

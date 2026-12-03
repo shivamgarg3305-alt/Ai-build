@@ -1,3 +1,5 @@
+import type { Context } from 'hono';
+import type { AppEnv } from './app-env';
 import type { AppConfig } from './env';
 import type { Logger } from './logger';
 import type { Database } from './db/types';
@@ -14,4 +16,13 @@ export interface Services {
   storage?: ObjectStorage;
   ai: AiProviderRegistry;
   jobs: JobQueue;
+  /**
+   * The client's network address as the RUNTIME reports it (Node: the socket; Workers: CF-Connecting-IP). Never a
+   * client-controlled header such as X-Forwarded-For. Absent or null: every client shares one throttle bucket.
+   */
+  clientIp?: (c: Context<AppEnv>) => string | null | undefined;
+  /** Clock for authentication decisions (tests substitute it to move time). Defaults to the system clock. */
+  now?: () => Date;
 }
+
+export const nowOf = (services: Services): Date => services.now?.() ?? new Date();

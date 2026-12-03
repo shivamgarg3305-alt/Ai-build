@@ -30,7 +30,7 @@ import {
   savePersonalitySettings,
 } from '../../assistant/store';
 import { AppError } from '../../errors';
-import { requireAuth } from '../../middleware/require-auth';
+import { requireOwner } from '../../middleware/require-auth';
 import { parseJson } from '../../middleware/validate';
 import type { Services } from '../../services';
 
@@ -44,7 +44,8 @@ export function assistantRoutes(services: Services) {
   const { db } = services;
   const routes = new Hono<AppEnv>();
 
-  routes.use('*', requireAuth(services));
+  // Every assistant feature is personal to the designated owner (owner_binding), checked on every request.
+  routes.use('*', requireOwner(services));
   routes.use('*', async (_c, next) => {
     await ensureInstructionRevisions(db);
     await next();

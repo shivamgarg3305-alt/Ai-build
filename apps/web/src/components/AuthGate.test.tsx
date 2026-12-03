@@ -52,6 +52,7 @@ describe('AuthGate', () => {
     fill('Email', 'new@example.test');
     fill('Name', 'New');
     fill('Password', 'a long enough passphrase');
+    fill('Setup token', 'synthetic-setup-token');
     fireEvent.click(screen.getByRole('button', { name: 'Create account' }));
     expect((await screen.findByRole('alert')).textContent).toContain('Registration is closed');
   });

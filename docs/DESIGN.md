@@ -57,19 +57,38 @@ These cases are **not** exempt. Each needs an explicit owner decision before any
 3. **Illustrations or other visual content.** Not approved.
 4. **Browser rendering.** Font smoothing and anti-aliased edges are produced by the browser and operating system, not specified by PAPPU. Whether the design must also control them (for example by disabling font smoothing) is for the owner to decide. No setting has been assumed.
 
-## Enforcement (planned)
+## Enforcement
 
-When the UI is migrated, CI will fail the build if any colour value other than `#FFFFFF` or `#000000` (or the keywords `white` and `black`) appears in `apps/web` styles, components and SVGs, the manifest or `index.html`, or if grey-producing alpha or opacity values are used. It is not added yet, because the current UI would fail it on every screen.
+`apps/web/src/monochrome.test.ts` runs with the web tests in CI. It fails if:
+
+- any hex colour other than `#000000` / `#FFFFFF` appears in `apps/web` styles, components, `index.html` or the manifest;
+- a functional colour (`rgb()`, `hsl()`, `color-mix()` and similar), a gradient, or a named colour other than black and white appears;
+- `opacity` (other than `opacity: 1`, which cancels the browser's default placeholder fading), filters, blur, blend modes, text shadows or visible box shadows are used;
+- `color-scheme` is anything but `light`, or a dark-mode media query exists;
+- a component draws an icon with a fixed `fill`/`stroke`/`color` instead of `currentColor`, or sets a colour through an inline style;
+- the documented interaction-state treatments (focus outline, dashed disabled border with "Unavailable", inverted current navigation item, "Error:" labels) are removed;
+- the placeholder `public/icon.svg` changes (it is pinned by hash; see below).
+
+It checks source text, not rendered pixels. Two narrowly scoped values are allowed and tested as such: `transparent` only for `-webkit-tap-highlight-color` (it switches the mobile tap tint off), and a solid white inset `box-shadow` only to repaint browser autofill (not a visible shadow).
+
+## Logo
+
+The approved PAPPU logo exists: a black-and-white smiling futuristic robot mascot with its orbital ring. It is the owner's final design reference, but **the asset is not currently in the repository**, so it is not integrated anywhere. The app shows the text name only.
+
+`apps/web/public/icon.svg` is a **coloured placeholder** (an amber glow on a dark square). It is a temporary, documented exception to the black-and-white rule and stays byte-identical. Neither the approved logo nor the placeholder may be redesigned, recoloured or replaced without the owner's approval; the approved logo will be added only when the owner supplies the file.
 
 ## Current compliance
 
-**The current web UI does not comply.** It predates this rule, and per the owner's instruction it has not been redesigned yet.
+The web UI was migrated to the black-and-white system in F2.0.
 
-| Location | Current state |
+| Location | State |
 | --- | --- |
-| `apps/web/src/styles.css` | Dark navy background `#080c16`, light and grey text, amber accent `#f0b46c`, green success and red danger colours, translucent "glass" panels and borders; `color-scheme: dark` |
-| `apps/web/index.html` | `theme-color` `#080c16`, `color-scheme` dark |
-| `apps/web/public/manifest.webmanifest` | `background_color` and `theme_color` `#080c16` |
-| `apps/web/public/icon.svg` | Amber glow on a dark square: a placeholder, not the approved logo |
+| `apps/web/src/styles.css` | Only `#FFFFFF` and `#000000`; `color-scheme: light`; states per the table above |
+| `apps/web/index.html` | `theme-color` `#FFFFFF`, `color-scheme` light, iOS status bar `default` |
+| `apps/web/public/manifest.webmanifest` | `background_color` and `theme_color` `#FFFFFF` |
+| `apps/web/public/icon.svg` | **Exception:** coloured placeholder, untouched (see Logo) |
 
-Migrating these is future UI work, done together with the approved logo assets.
+Still open, not decided by F2.0:
+
+- **Browser rendering** (item 4 above): the stylesheet keeps its existing `-webkit-font-smoothing: antialiased`. Anti-aliased text and edges are produced by the browser, and no decision has been taken to control them further.
+- **Real devices:** the layout has been checked in a headless browser only, not on physical phones or tablets.

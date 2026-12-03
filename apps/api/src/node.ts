@@ -31,6 +31,9 @@ const db = SqliteDatabase.open(config.databasePath);
 const jobs = new InProcessJobRunner(logger);
 const aiRegistry = new AiProviderRegistry();
 registerAiProviders(aiRegistry, config);
+if (config.throttleKeysEphemeral) {
+  logger.warn('THROTTLE_KEYS is not set (NODE_ENV=test only): using a per-process key; login throttle state will not survive a restart');
+}
 logger.info('ai provider', { provider: config.ai.provider, model: config.ai.model, activation: config.ai.activation, registered: aiRegistry.list() });
 
 // Refuse to start if the permanent identity layers changed without a deliberate version bump.
@@ -51,6 +54,8 @@ const services: Services = {
   storage: new LocalFsStorage(config.storageDir),
   ai: aiRegistry,
   jobs,
+  // The socket address reported by Node, never a client-supplied forwarding header.
+  clientIp: (c) => (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? null,
 };
 
 const server = serve({ fetch: createApp(services).fetch, port: config.port, hostname: config.host }, (info) => {

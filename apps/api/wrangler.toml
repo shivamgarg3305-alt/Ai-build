@@ -8,7 +8,8 @@ NODE_ENV = "production"
 LOG_LEVEL = "info"
 # Live AI is OFF unless the owner turns it on. See docs/AI_PROVIDER.md before enabling.
 AI_ENABLED = "false"
-# Secrets, set with `npx wrangler secret put <NAME>`: SESSION_SECRET, GEMINI_API_KEY
+# Secrets, set with `npx wrangler secret put <NAME>`: SESSION_SECRET (or SESSION_KEYS for rotation), BOOTSTRAP_TOKEN
+# (one-time owner registration; delete it afterwards), THROTTLE_KEYS (required in production), GEMINI_API_KEY
 # The owner also confirms the terms review: GEMINI_TERMS_REVIEWED = "true"
 # Set to your deployed web origin(s), comma-separated.
 CORS_ORIGINS = "https://assistant-web.pages.dev"

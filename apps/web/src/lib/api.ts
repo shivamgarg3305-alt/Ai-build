@@ -144,8 +144,8 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
 export const login = (email: string, password: string): Promise<AuthSessionResponse> =>
   apiRequest('/auth/login', { method: 'POST', body: { email, password }, schema: authSessionResponseSchema, auth: false });
 
-export const register = (email: string, displayName: string, password: string): Promise<AuthSessionResponse> =>
-  apiRequest('/auth/register', { method: 'POST', body: { email, displayName, password }, schema: authSessionResponseSchema, auth: false });
+export const register = (email: string, displayName: string, password: string, bootstrapToken: string): Promise<AuthSessionResponse> =>
+  apiRequest('/auth/register', { method: 'POST', body: { email, displayName, password, bootstrapToken }, schema: authSessionResponseSchema, auth: false });
 
 export const fetchMe = async (): Promise<PublicUser> => (await apiRequest('/auth/me', { schema: meResponseSchema })).user;
 

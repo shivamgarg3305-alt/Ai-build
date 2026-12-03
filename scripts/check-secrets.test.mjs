@@ -119,6 +119,13 @@ describe('setup-env', () => {
     const secret = /^SESSION_SECRET=(.*)$/m.exec(env)?.[1] ?? '';
     assert.ok(secret.length >= 32, 'SESSION_SECRET must be at least 32 characters');
     assert.ok(!(result.stdout + result.stderr).includes(secret));
+    const bootstrap = /^BOOTSTRAP_TOKEN=(.*)$/m.exec(env)?.[1] ?? '';
+    assert.ok(bootstrap.length >= 32, 'BOOTSTRAP_TOKEN must be generated with at least 32 characters');
+    assert.notEqual(bootstrap, secret);
+    assert.ok(!(result.stdout + result.stderr).includes(bootstrap));
+    const throttle = /^THROTTLE_KEYS=t1:(.*)$/m.exec(env)?.[1] ?? '';
+    assert.ok(throttle.length >= 32, 'THROTTLE_KEYS must be generated with a secret of at least 32 characters');
+    assert.ok(!(result.stdout + result.stderr).includes(throttle));
     if (process.platform !== 'win32') assert.equal(statSync(join(root, '.env')).mode & 0o777, 0o600);
   });
 

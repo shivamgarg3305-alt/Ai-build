@@ -10,7 +10,6 @@ export function AuthGate({ children }: { children: ReactNode }) {
   if (state.status === 'signedOut') return <SignInPage />;
   return (
     <main className="signin">
-      <div className="backdrop" aria-hidden="true" />
       <div className="signin-card">
         {state.status === 'checking' ? (
           <LoadingPanel label="Checking your session" />
