@@ -12,6 +12,7 @@ import { createSession } from '../src/auth/sessions';
 import { migrateSqlite } from '../src/db/migrate-node';
 import { SqliteDatabase } from '../src/db/sqlite';
 import { extractCandidates } from '../src/memory/capture';
+import { correctMemory } from '../src/memory/vault';
 import { AI_ACTIVE_ENV, CSRF_HEADERS, MIGRATIONS_DIR, PASSWORD, client, createTestApp, fakeProvider, registerOwner, sessionTokenOf } from './helpers';
 
 const temps: string[] = [];
@@ -312,6 +313,38 @@ describe('F5 security boundaries and audit', () => {
     // The database refuses memories for anyone but the owner, and illegal transitions.
     await expect(ctx.db.run("INSERT INTO memories (id, user_id, content) VALUES ('m2', 'other', 'x')")).rejects.toThrow(/owner_required/);
     await expect(ctx.db.run("UPDATE memories SET status = 'candidate' WHERE id = ?", [memory.id])).rejects.toThrow(/invalid_memory_change/);
+  });
+
+  it('a correction that loses a race with a status change writes nothing: no orphan version, no audit entry', async () => {
+    const ctx = await setup();
+    const { memory } = await ctx.create({ category: 'fact', content: 'Synthetic race fact' });
+    const owner = (await ctx.db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1'))!.user_id;
+    let raced = false;
+    // A concurrent status change lands between this correction's read and its write.
+    const db = new Proxy(ctx.db, {
+      get(target, prop, receiver) {
+        if (prop === 'batch') {
+          return async (...args: unknown[]) => {
+            if (!raced) {
+              raced = true;
+              await target.run("UPDATE memories SET status = 'disputed', last_claim = 'other' WHERE id = ?", [memory.id]);
+            }
+            return (target.batch as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver) as unknown;
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const vault = { db, auditKeys: ctx.services.config.auditKeys, userId: owner, now: ctx.clock.now() };
+    await expect(correctMemory(vault, memory.id, { content: 'Synthetic corrected race fact', reason: null, evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'test' } } })).rejects.toMatchObject({ code: 'memory_conflict' });
+    expect(raced).toBe(true);
+    expect(await ctx.db.all('SELECT version, content FROM memory_versions WHERE memory_id = ?', [memory.id])).toEqual([{ version: 1, content: 'Synthetic race fact' }]);
+    expect(await ctx.db.first('SELECT version, content, status FROM memories WHERE id = ?', [memory.id])).toEqual({ version: 1, content: 'Synthetic race fact', status: 'disputed' });
+    expect(await ctx.db.all("SELECT id FROM audit_logs WHERE event = 'memory.corrected'")).toEqual([]);
+    // Without the race, the same correction succeeds with its version and audit entry.
+    await expect(correctMemory({ ...vault, db: ctx.db }, memory.id, { content: 'Synthetic corrected race fact', reason: null, evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'test' } } })).resolves.toMatchObject({ memory: { version: 2 } });
+    expect(await ctx.db.all("SELECT id FROM audit_logs WHERE event = 'memory.corrected'")).toHaveLength(1);
   });
 
   it('every change is in the verified audit chain, without memory content', async () => {

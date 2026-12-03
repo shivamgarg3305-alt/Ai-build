@@ -169,15 +169,17 @@ async function audited(ctx: VaultContext, memoryId: string, event: string, metad
   return (await ctx.db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId])) !== null;
 }
 
-function versionInsert(ctx: VaultContext, memoryId: string, version: number, content: string, evidence: EvidenceInput, eventTime: CreateInput['eventTime'], change: string, reason: string | null): SqlStatement {
+function versionInsert(ctx: VaultContext, memoryId: string, version: number, content: string, evidence: EvidenceInput, eventTime: CreateInput['eventTime'], change: string, reason: string | null, claim?: string): SqlStatement {
   const ts = ctx.now.toISOString();
   return {
     sql: `INSERT INTO memory_versions (id, memory_id, user_id, version, content, evidence_kind, confidence, source_type, source_ref, source_conversation_id, source_message_id, basis, event_time, event_precision, recorded_at, change, reason, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+          WHERE ${claim ? 'EXISTS (SELECT 1 FROM memories WHERE id = ? AND last_claim = ?)' : '1'}`,
     params: [
       crypto.randomUUID(), memoryId, ctx.userId, version, content, evidence.kind, evidence.confidence,
       evidence.source?.type ?? null, evidence.source?.ref ?? null, evidence.conversationId ?? null, evidence.messageId ?? null,
       JSON.stringify(evidence.basis ?? []), eventTime?.value ?? null, eventTime?.precision ?? null, ts, change, reason, ts,
+      ...(claim ? [memoryId, claim] : []),
     ] as SqlValue[],
   };
 }
@@ -225,12 +227,14 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   if ((await duplicatesOf(ctx.db, ctx.userId, content, id)).length > 0) throw new AppError(409, 'duplicate_memory', 'Another memory already says this.');
   const conflicts = await conflictsOf(ctx.db, ctx.userId, row.subject, row.attribute, content, id);
   const next = row.version + 1;
+  // The memory row moves first; the version is written only if this batch moved it (claim check). A concurrent status
+  // change makes the whole batch a no-op instead of leaving a version the memory does not point to.
   const ok = await audited(ctx, id, 'memory.corrected', { version: next, evidenceKind: input.evidence.kind, reasonGiven: Boolean(input.reason), conflicts: conflicts.length }, (claim) => [
-    versionInsert(ctx, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason),
     {
       sql: 'UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
       params: [content, normalise(content), next, claim, ts, id, ctx.userId, row.version, row.status],
     },
+    versionInsert(ctx, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason, claim),
   ]);
   if (!ok) throw conflictError();
   return { memory: await getMemory(ctx, id), conflicts };
