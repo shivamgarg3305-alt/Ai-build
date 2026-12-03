@@ -56,7 +56,7 @@ code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-size: 0.9em;
 
 .nav {
   position: fixed; z-index: 20; left: 0.75rem; right: 0.75rem; bottom: calc(env(safe-area-inset-bottom) + 0.5rem);
-  display: grid; grid-template-columns: repeat(4, 1fr); gap: 0.25rem; padding: 0.35rem;
+  display: grid; grid-template-columns: repeat(5, 1fr); gap: 0.25rem; padding: 0.35rem;
   background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-lg);
 }
 .nav-link {
@@ -232,3 +232,16 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
 .memory-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .memory-history { margin: 0.5rem 0 0; padding-left: 1.25rem; font-size: 0.88rem; }
 .memory-edit { display: grid; gap: 0.4rem; margin-top: 0.5rem; }
+/* F6 life: timeline and knowledge graph (black and white only). */
+.life-views { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 1rem; }
+.life-views .btn[aria-pressed='true'] { background: var(--black); color: var(--white); }
+.life-timeline { list-style: none; margin: 0; padding: 0 0 0 1rem; border-left: var(--rule) solid var(--black); }
+.life-item { display: grid; grid-template-columns: 1fr; gap: 0.25rem 0.75rem; padding: 0.4rem 0; border-bottom: var(--rule) solid var(--black); }
+.life-item:last-child { border-bottom: 0; }
+.life-when { font-weight: 600; font-variant-numeric: tabular-nums; }
+.life-detail { margin-bottom: 1rem; }
+.life-subtitle { font-size: 1rem; margin: 1rem 0 0.25rem; }
+.life-asof { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.6rem; margin-top: 0.75rem; }
+.life-asof input, .memory-edit select, .memory-add input { font: inherit; padding: 0.4rem 0.5rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); min-width: 0; }
+.life-actions { margin-top: 0.75rem; }
+@media (min-width: 30rem) { .life-item { grid-template-columns: minmax(6.5rem, auto) 1fr; } }

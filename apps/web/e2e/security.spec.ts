@@ -166,7 +166,7 @@ test('every route loads without a CSP violation, including the loading skeletons
     await new Promise((resolve) => setTimeout(resolve, 400));
     await route.continue().catch(() => undefined); // the navigation may have cancelled this request meanwhile
   });
-  for (const [path, heading] of [['/', 'Conversation'], ['/memory', 'Memory'], ['/tasks', 'Tasks'], ['/settings', 'Settings'], ['/no-such-page', 'Page not found']] as const) {
+  for (const [path, heading] of [['/', 'Conversation'], ['/memory', 'Memory'], ['/life', 'Life'], ['/tasks', 'Tasks'], ['/settings', 'Settings'], ['/no-such-page', 'Page not found']] as const) {
     const res = await page.goto(path);
     expect(res!.status(), path).toBe(200);
     expect(res!.headers()['content-security-policy'], path).toBe(HTML_CSP);
@@ -515,6 +515,64 @@ test('F5: the memory vault works in the browser: remember, correct, history, exp
   });
   for (const c of colours) expect(['rgb(0, 0, 0)', 'rgb(255, 255, 255)', 'rgba(0, 0, 0, 0)']).toContain(c);
   await expectClean('memory vault');
+});
+
+test('F6: the life timeline and graph work in the browser: record, relate, change, inspect history, under the strict CSP, black on white', async () => {
+  await page.goto('/life');
+  const form = page.getByRole('form', { name: 'Record something' });
+  await form.getByLabel('Type').selectOption('place');
+  await form.getByLabel(/Record a person/).fill('Synthetic browser harbour');
+  await form.getByRole('button', { name: 'Record', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Record details' }).getByRole('heading', { name: 'Synthetic browser harbour' })).toBeVisible();
+  await form.getByLabel('Type').selectOption('preference');
+  await form.getByLabel(/Record a person/).fill('Synthetic browser preference for sailing');
+  await form.getByLabel('When (leave empty if unknown)').fill('2015');
+  await form.getByLabel('Date precision').selectOption('year');
+  await form.getByRole('button', { name: 'Record', exact: true }).click();
+  const panel = page.getByRole('region', { name: 'Record details' });
+  await expect(panel.getByRole('heading', { name: 'Synthetic browser preference for sailing' })).toBeVisible();
+  // It changed: a new state, the earlier one kept as history.
+  await panel.getByRole('button', { name: 'It changed' }).click();
+  const change = panel.getByRole('form', { name: 'Record a change' });
+  await change.getByLabel('Title').fill('Synthetic browser preference for rowing');
+  await change.getByLabel(/When it happened/).fill('2021-04');
+  await change.getByLabel('Date precision').selectOption('month');
+  await change.getByRole('button', { name: 'Save' }).click();
+  const history = panel.getByRole('list', { name: 'History' });
+  await expect(history.getByText(/2015: Synthetic browser preference for sailing \(recorded, earlier\)/)).toBeVisible();
+  await expect(history.getByText(/2021-04: Synthetic browser preference for rowing \(changed, current\)/)).toBeVisible();
+  // A relationship with its evidence.
+  const add = panel.getByRole('form', { name: 'Add a relationship' });
+  await add.getByLabel('Relationship').selectOption('relates_to');
+  await add.getByLabel('Other record', { exact: true }).selectOption({ label: 'Place: Synthetic browser harbour' });
+  await add.getByRole('button', { name: 'Add relationship' }).click();
+  await expect(panel.getByRole('list', { name: 'Relationships' }).getByText(/owner-stated/)).toBeVisible();
+  // The timeline places both states at their own dates; the undated place is listed apart.
+  await page.getByRole('button', { name: 'Close' }).click();
+  const tl = page.getByRole('list', { name: 'Timeline' });
+  await expect(tl.getByRole('listitem')).toHaveCount(2);
+  await expect(tl.getByRole('listitem').first()).toContainText('Synthetic browser preference for sailing');
+  await expect(page.getByRole('list', { name: 'Date unknown' }).getByText('Synthetic browser harbour')).toBeVisible();
+  // Nothing in the database was created for another owner, and the audit has no text.
+  const db = new DatabaseSync(DATABASE_PATH);
+  try {
+    const audit = db.prepare("SELECT metadata FROM audit_logs WHERE event LIKE 'life.%'").all() as { metadata: string }[];
+    expect(audit.length).toBeGreaterThanOrEqual(4);
+    expect(JSON.stringify(audit)).not.toMatch(/sailing|rowing|harbour/);
+  } finally {
+    db.close();
+  }
+
+  const colours = await page.evaluate(() => {
+    const out: string[] = [];
+    for (const el of document.querySelectorAll('section, section *')) {
+      const s = getComputedStyle(el);
+      out.push(s.color, s.backgroundColor, s.borderTopColor);
+    }
+    return [...new Set(out)];
+  });
+  for (const c of colours) expect(['rgb(0, 0, 0)', 'rgb(255, 255, 255)', 'rgba(0, 0, 0, 0)']).toContain(c);
+  await expectClean('life');
 });
 
 test('F2.6: every permission starts off; turning one on is owner-only, password-checked, and changes only that one', async () => {

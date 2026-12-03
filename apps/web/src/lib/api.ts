@@ -16,6 +16,19 @@ import {
   actionsResponseSchema,
   permissionsResponseSchema,
   memoriesResponseSchema,
+  lifeEntitiesResponseSchema,
+  lifeEntityResponseSchema,
+  lifeExportSchema,
+  lifeLinkResponseSchema,
+  timelineResponseSchema,
+  type LifeDetails,
+  type LifeEntityDetail,
+  type LifeEntityInfo,
+  type LifeEntityType,
+  type LifeLinkInfo,
+  type LifeRelation,
+  type LifeTime,
+  type TimelineResponse,
   memoryExportSchema,
   memoryResponseSchema,
   type MemoryCategory,
@@ -347,3 +360,54 @@ export const setMemoryExcluded = (id: string, excluded: boolean): Promise<void> 
 export const deleteMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
 /** Sensitive: may fail with reauth_required (403). Returns the export document as text, to be saved by the owner. */
 export const exportMemories = async (): Promise<string> => JSON.stringify(await apiRequest('/memories/export', { schema: memoryExportSchema }), null, 2);
+
+// ---- life: timeline and knowledge graph (F6) ---------------------------------------------------------------------
+const lifeId = (id: string) => encodeURIComponent(id);
+export interface TimelineQuery {
+  type?: string;
+  from?: string;
+  to?: string;
+  q?: string;
+}
+export const fetchTimeline = (query: TimelineQuery = {}, signal?: AbortSignal): Promise<TimelineResponse> => {
+  const params = new URLSearchParams();
+  for (const [k, v] of Object.entries(query)) if (v) params.set(k, v);
+  const qs = params.toString();
+  return apiRequest(`/life/timeline${qs ? `?${qs}` : ''}`, { schema: timelineResponseSchema, signal });
+};
+export const fetchLifeEntities = async (types: readonly LifeEntityType[], signal?: AbortSignal): Promise<LifeEntityInfo[]> =>
+  (await apiRequest(`/life/entities${types.length ? `?type=${types.join(',')}` : ''}`, { schema: lifeEntitiesResponseSchema, signal })).entities;
+export const fetchLifeEntity = async (id: string, asOf?: string, signal?: AbortSignal): Promise<LifeEntityDetail> =>
+  (await apiRequest(`/life/entities/${lifeId(id)}${asOf ? `?asOf=${asOf}` : ''}`, { schema: lifeEntityResponseSchema, signal })).entity;
+export interface NewLifeEntity {
+  type: LifeEntityType;
+  title: string;
+  details?: LifeDetails;
+  note?: string;
+  effectiveTime?: LifeTime;
+}
+export const createLifeEntity = async (input: NewLifeEntity): Promise<LifeEntityDetail> =>
+  (await apiRequest('/life/entities', { method: 'POST', body: input, schema: lifeEntityResponseSchema })).entity;
+export interface LifeChangeInput {
+  change: 'corrected' | 'progress' | 'state' | 'outcome' | 'evolved';
+  title?: string;
+  details?: LifeDetails;
+  note?: string;
+  effectiveTime?: LifeTime | null;
+}
+export const addLifeVersion = async (id: string, input: LifeChangeInput): Promise<LifeEntityDetail> =>
+  (await apiRequest(`/life/entities/${lifeId(id)}/versions`, { method: 'POST', body: input, schema: lifeEntityResponseSchema })).entity;
+export const setLifeStatus = (id: string, status: 'active' | 'outdated' | 'disputed'): Promise<void> =>
+  apiRequest<void>(`/life/entities/${lifeId(id)}/status`, { method: 'POST', body: { status } });
+export const setLifeExcluded = (id: string, excluded: boolean): Promise<void> =>
+  apiRequest<void>(`/life/entities/${lifeId(id)}/retrieval`, { method: 'PUT', body: { excluded } });
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteLifeEntity = (id: string): Promise<void> => apiRequest<void>(`/life/entities/${lifeId(id)}`, { method: 'DELETE' });
+export const createLifeLink = async (from: { kind: 'entity' | 'memory'; id: string }, to: { kind: 'entity' | 'memory'; id: string }, relation: LifeRelation, note?: string): Promise<LifeLinkInfo> =>
+  (await apiRequest('/life/links', { method: 'POST', body: { from, to, relation, ...(note ? { note } : {}) }, schema: lifeLinkResponseSchema })).link;
+export const setLifeLinkStatus = (id: string, status: 'active' | 'outdated' | 'disputed'): Promise<void> =>
+  apiRequest<void>(`/life/links/${lifeId(id)}/status`, { method: 'POST', body: { status } });
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteLifeLink = (id: string): Promise<void> => apiRequest<void>(`/life/links/${lifeId(id)}`, { method: 'DELETE' });
+/** Sensitive: may fail with reauth_required (403). */
+export const exportLife = async (): Promise<string> => JSON.stringify(await apiRequest('/life/export', { schema: lifeExportSchema }), null, 2);

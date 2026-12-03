@@ -14,6 +14,9 @@ export const ChatIcon = () => (
 export const MemoryIcon = () => (
   <Icon><path d="m12 3.5 8.5 4.25L12 12 3.5 7.75 12 3.5Z" /><path d="m3.5 12 8.5 4.25L20.5 12" /><path d="m3.5 16.25 8.5 4.25 8.5-4.25" /></Icon>
 );
+export const LifeIcon = () => (
+  <Icon><path d="M4 12h16" /><circle cx="7" cy="12" r="2" /><circle cx="17" cy="12" r="2" /><path d="M12 5v14" /></Icon>
+);
 export const TasksIcon = () => (
   <Icon><rect x="4" y="4" width="16" height="16" rx="4" /><path d="m8.5 12.2 2.4 2.4 4.6-4.9" /></Icon>
 );
