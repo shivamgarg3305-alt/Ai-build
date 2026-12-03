@@ -26,7 +26,16 @@ export type CryptoErrorCode =
   | 'key_check_failed'
   | 'wrong_wrapper'
   | 'invalid_recovery_key'
-  | 'missing_recovery_copy';
+  | 'missing_recovery_copy'
+  // F10.2: the persistent key hierarchy (key-store.ts).
+  | 'not_initialised'
+  | 'already_initialised'
+  | 'no_wrapping_key'
+  | 'no_usable_server_copy'
+  | 'inconsistent_key_records'
+  | 'canary_failed'
+  | 'key_conflict'
+  | 'wrapping_key_in_use';
 
 /** A refused cryptographic operation. The message is fixed per code and never contains data or keys. */
 export class CryptoError extends Error {

@@ -11,7 +11,29 @@
 - the recovery-key encoding;
 - the optional `CONTENT_WRAP_KEYS` configuration, validated and in the startup reuse check.
 
-**Nothing calls them yet:** no column is encrypted, no key is stored, and the application behaves exactly as before. Workers and D1 behaviour is **not** verified (the tests run on Node).
+**F10.2 (implemented):** persistent key storage. Migration `0018_content_keys.sql` adds three tables (wrapped keys and non-secret metadata only):
+
+- `content_key_hierarchy`: one per owner, with the recovery key's key-check value and the canary;
+- `content_key_versions`: each DK, IK and LK version, with its required recovery copy and key-check value;
+- `content_key_server_copies`: copies under each server wrapping key; retiring one erases it.
+
+`apps/api/src/crypto/key-store.ts` provides:
+
+- initialisation: once per owner; one atomic batch with its audit entry, so a concurrent or repeated attempt is refused;
+- loading, with full validation, failing closed;
+- new key versions: they require the recovery key;
+- server wrapping-key rotation and retirement;
+- recovery with the recovery key alone: every version and the canary are verified before anything is written.
+
+Tests: `apps/api/test/f10-key-store.test.ts`.
+
+**Still not done:**
+
+- no host-side ceremony command (generating and showing the recovery key to the owner), and nothing calls the key store;
+- **no column is encrypted** and no data is migrated;
+- the application behaves exactly as before.
+
+Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
 - Nothing in this document has been built.
