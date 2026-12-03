@@ -478,6 +478,45 @@ test('F4: conversations can be switched in the browser, each thread stays separa
   await expectClean('conversations');
 });
 
+test('F5: the memory vault works in the browser: remember, correct, history, export download under the strict CSP, black on white', async () => {
+  await page.goto('/memory');
+  await page.getByLabel('Remember something').fill('Synthetic browser memory about sailing');
+  await page.getByRole('button', { name: 'Remember', exact: true }).click();
+  const list = page.getByRole('list', { name: 'Memories' });
+  await expect(list.getByText('Synthetic browser memory about sailing', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Correct: Synthetic browser memory about sailing' }).click();
+  await page.getByLabel('Corrected memory').fill('Synthetic browser memory about sailing and rowing');
+  await page.getByLabel('Why (optional)').fill('Added rowing');
+  await page.getByRole('button', { name: 'Save correction' }).click();
+  await expect(list.getByText('Synthetic browser memory about sailing and rowing', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'History: Synthetic browser memory about sailing and rowing' }).click();
+  await expect(page.getByRole('list', { name: 'History' }).getByText(/Version 1 \(created/)).toBeVisible();
+
+  const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Export' }).click();
+  const form = page.getByRole('form', { name: 'Confirm with your password' });
+  if (await form.isVisible().catch(() => false)) {
+    await form.getByLabel('Password').fill(OWNER.password);
+    await form.getByRole('button', { name: 'Confirm' }).click();
+  }
+  const file = await download;
+  expect(file.suggestedFilename()).toMatch(/^evie-memories-\d{4}-\d{2}-\d{2}\.json$/);
+  const exported = JSON.parse(await (await import('node:fs/promises')).readFile((await file.path())!, 'utf8')) as { format: string; memories: { versions: unknown[] }[] };
+  expect(exported.format).toBe('evie-memory-export');
+  expect(exported.memories[0]!.versions).toHaveLength(2);
+
+  const colours = await page.evaluate(() => {
+    const out: string[] = [];
+    for (const el of document.querySelectorAll('section, section *')) {
+      const s = getComputedStyle(el);
+      out.push(s.color, s.backgroundColor, s.borderTopColor);
+    }
+    return [...new Set(out)];
+  });
+  for (const c of colours) expect(['rgb(0, 0, 0)', 'rgb(255, 255, 255)', 'rgba(0, 0, 0, 0)']).toContain(c);
+  await expectClean('memory vault');
+});
+
 test('F2.6: every permission starts off; turning one on is owner-only, password-checked, and changes only that one', async () => {
   await page.goto('/settings');
   const card = page.locator('.panel').filter({ hasText: 'Everything is off unless you turn it on' });

@@ -32,7 +32,7 @@ npx wrangler d1 create assistant                 # prints a database_id
 Edit `wrangler.toml`: set `database_id`, and `APP_ORIGIN` to the exact https origin the Worker will serve (a custom domain or the `workers.dev` URL).
 
 ```bash
-npx wrangler d1 migrations apply DB --remote     # 0001 to 0013
+npx wrangler d1 migrations apply DB --remote     # 0001 to 0014
 openssl rand -base64 48 | npx wrangler secret put SESSION_SECRET
 printf 't1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put THROTTLE_KEYS
 printf 'd1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put DEVICE_KEYS
@@ -76,7 +76,7 @@ Add the next numbered migration file, apply it to the target database (`db:migra
 
 - [ ] `NODE_ENV=production` and `APP_ORIGIN` set to the exact https origin users open
 - [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each, all different; `AUDIT_KEYS` backed up separately from the database
-- [ ] Migrations `0001` to `0013` applied before the new code is deployed (0010: audit chain, legacy audit rows kept and sealed on first start; 0011: permissions and actions; 0012: emergency switches; 0013: message sequence numbers and duplicate-safe retries)
+- [ ] Migrations `0001` to `0014` applied before the new code is deployed (0010: audit chain, legacy audit rows kept and sealed on first start; 0011: permissions and actions; 0012: emergency switches; 0013: message sequence numbers and duplicate-safe retries; 0014: memory vault)
 - [ ] `npm run security:keys -w @assistant/api` passes with the production configuration, and every secret is distinct (docs/SECURITY.md)
 - [ ] Settings → Security shows no critical warning; the runbooks in docs/RUNBOOKS.md have been read
 - [ ] Settings health shows the audit log as verified (0009 adds owner-scope triggers and `messages.user_id`; upgrade-safe, no row deleted)

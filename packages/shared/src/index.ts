@@ -324,6 +324,8 @@ export const respondResponseSchema = z.object({
   seq: z.object({ user: z.number().int().positive(), reply: z.number().int().positive() }),
   /** F4: true when this is the stored result of an earlier request with the same clientRequestId. */
   replayed: z.boolean(),
+  /** F5: how many memories were recalled for this reply, and the memory candidates proposed from this message. */
+  memory: z.object({ recalled: z.number().int().nonnegative(), candidates: z.array(z.string()) }).optional(),
   message: z.object({ id: z.string(), role: z.literal('assistant'), content: z.string() }),
   /** false when the model stopped early (for example it hit the output limit). Never shown as a finished reply. */
   complete: z.boolean(),
@@ -507,3 +509,90 @@ export type SecurityStatus = z.infer<typeof securityStatusSchema>;
 
 /** Strict: only the switch and the wanted state. */
 export const setSwitchRequestSchema = z.strictObject({ name: z.enum(EMERGENCY_SWITCH_NAMES), enabled: z.boolean() });
+
+// ---- Memory vault (F5) ------------------------------------------------------------------------------------------
+export const MEMORY_CATEGORIES = ['fact', 'preference', 'person', 'event', 'goal', 'decision', 'project', 'routine', 'lesson'] as const;
+export type MemoryCategory = (typeof MEMORY_CATEGORIES)[number];
+export const MEMORY_STATUSES = ['candidate', 'active', 'outdated', 'disputed', 'rejected', 'deleted'] as const;
+export type MemoryStatus = (typeof MEMORY_STATUSES)[number];
+/** The F3 evidence kinds and confidence levels (apps/api/src/assistant/evidence.ts). */
+export const EVIDENCE_KINDS = ['owner_stated', 'source_documented', 'observed', 'ai_interpretation', 'assumption'] as const;
+export const CONFIDENCE_LEVELS = ['low', 'medium', 'high', 'verified'] as const;
+const eventTimeSchema = z.strictObject({ value: z.string().min(4).max(40), precision: z.enum(['instant', 'day', 'month', 'year', 'approximate']) });
+
+export const memoryVersionSchema = z.object({
+  version: z.number().int().positive(),
+  content: z.string(),
+  evidence: z.object({
+    kind: z.enum(EVIDENCE_KINDS),
+    confidence: z.enum(CONFIDENCE_LEVELS),
+    source: z.object({ type: z.enum(['owner', 'document', 'conversation']), ref: z.string().nullable() }).nullable(),
+    conversationId: z.string().nullable(),
+    messageId: z.string().nullable(),
+    basis: z.array(z.string()),
+  }),
+  eventTime: z.object({ value: z.string(), precision: z.string() }).nullable(),
+  recordedAt: z.string(),
+  change: z.enum(['created', 'captured', 'corrected', 'legacy']),
+  reason: z.string().nullable(),
+  erased: z.boolean(),
+});
+export type MemoryVersionInfo = z.infer<typeof memoryVersionSchema>;
+
+export const memorySchema = z.object({
+  id: z.string(),
+  category: z.enum(MEMORY_CATEGORIES),
+  status: z.enum(MEMORY_STATUSES),
+  content: z.string(),
+  subject: z.string().nullable(),
+  attribute: z.string().nullable(),
+  excludedFromRetrieval: z.boolean(),
+  version: z.number().int().positive(),
+  current: memoryVersionSchema.nullable(),
+  /** Live memories about the same subject and attribute that say something different (never resolved silently). */
+  conflicts: z.array(z.string()),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  erasedAt: z.string().nullable(),
+});
+export type MemoryInfo = z.infer<typeof memorySchema>;
+export const memoryDetailSchema = memorySchema.extend({ versions: z.array(memoryVersionSchema) });
+export type MemoryDetail = z.infer<typeof memoryDetailSchema>;
+export const memoriesResponseSchema = z.object({ memories: z.array(memorySchema) });
+export const memoryResponseSchema = z.object({ memory: memoryDetailSchema, conflicts: z.array(z.string()).optional() });
+
+/** Strict: the owner states a memory. Evidence defaults to owner_stated / high with the owner as the source. */
+export const createMemoryRequestSchema = z.strictObject({
+  category: z.enum(MEMORY_CATEGORIES),
+  content: z.string().trim().min(1).max(2000),
+  subject: z.string().trim().min(1).max(100).optional(),
+  attribute: z.string().trim().min(1).max(100).optional(),
+  eventTime: eventTimeSchema.optional(),
+  evidence: z
+    .strictObject({
+      kind: z.enum(EVIDENCE_KINDS),
+      confidence: z.enum(CONFIDENCE_LEVELS),
+      sourceRef: z.string().trim().min(1).max(300).optional(),
+      basis: z.array(z.string()).max(20).optional(),
+    })
+    .optional(),
+});
+export const correctMemoryRequestSchema = z.strictObject({
+  content: z.string().trim().min(1).max(2000),
+  reason: z.string().trim().min(1).max(500).optional(),
+  eventTime: eventTimeSchema.optional(),
+});
+export const memoryStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
+export const memoryRetrievalRequestSchema = z.strictObject({ excluded: z.boolean() });
+
+/** The portable export (docs/MEMORY.md). */
+export const memoryExportSchema = z.object({
+  format: z.literal('evie-memory-export'),
+  formatVersion: z.literal(1),
+  exportedAt: z.string(),
+  ownerId: z.string(),
+  memories: z.array(memoryDetailSchema),
+  /** SHA-256 of the canonical JSON of `memories` (verifies that the file is complete and unaltered). */
+  sha256: z.string(),
+});
+export type MemoryExport = z.infer<typeof memoryExportSchema>;

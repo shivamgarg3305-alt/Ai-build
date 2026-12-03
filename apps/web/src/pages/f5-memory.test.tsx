@@ -1,0 +1,97 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { apiError, json, mockFetch } from '../test/helpers';
+import { MemoryPage } from './MemoryPage';
+
+// F5: the memory vault page. Synthetic data only.
+const version = (content: string, over: Record<string, unknown> = {}) => ({
+  version: 1, content, change: 'created', reason: null, erased: false, recordedAt: '2026-12-01T10:00:00.000Z', eventTime: null,
+  evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'stated by the owner in EVIE' }, conversationId: null, messageId: null, basis: [] },
+  ...over,
+});
+const memory = (id: string, content: string, over: Record<string, unknown> = {}) => ({
+  id, category: 'fact', status: 'active', content, subject: null, attribute: null, excludedFromRetrieval: false, version: 1,
+  current: version(content), conflicts: [], createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null, ...over,
+});
+const reauthRequired = () => apiError(403, 'reauth_required', 'Please enter your password again to continue.', { maxAgeSeconds: 600 });
+
+describe('Memory page (F5)', () => {
+  it('lists memories with their provenance and contradictions, and EVIE suggestions separately', async () => {
+    mockFetch({
+      'GET /memories': () => json({ memories: [
+        memory('m1', 'Blood type is O+', { conflicts: ['m2'] }),
+        memory('c1', 'My favourite tea is masala chai', { status: 'candidate', current: version('My favourite tea is masala chai', { change: 'captured', evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'conversation conv-1' }, conversationId: 'conv-1', messageId: 'msg-1', basis: [] } }) }),
+      ] }),
+    });
+    render(<MemoryPage />);
+    const memories = await screen.findByRole('list', { name: 'Memories' });
+    expect(within(memories).getByText('Blood type is O+')).toBeTruthy();
+    expect(within(memories).getByText(/you said so · confidence high · stated by the owner in EVIE/)).toBeTruthy();
+    expect(within(memories).getByText('Contradicts 1 other memory.')).toBeTruthy();
+    const suggested = screen.getByRole('list', { name: 'Suggested memories' });
+    expect(within(suggested).getByText('My favourite tea is masala chai')).toBeTruthy();
+    expect(within(suggested).getByText(/conversation conv-1/)).toBeTruthy();
+    expect(within(memories).queryByText('My favourite tea is masala chai')).toBeNull();
+  });
+
+  it('confirms and rejects suggestions, corrects with a reason, and searches by keyword', async () => {
+    const { calls } = mockFetch({
+      'GET /memories': () => json({ memories: [memory('m1', 'Lives in Pune'), memory('c1', 'I prefer aisle seats', { status: 'candidate' })] }),
+      'POST /memories/c1/confirm': () => json({ memory: { ...memory('c1', 'I prefer aisle seats'), versions: [] } }),
+      'POST /memories/m1/corrections': () => json({ memory: { ...memory('m1', 'Lives in Nagpur', { version: 2 }), versions: [] } }),
+    });
+    render(<MemoryPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await waitFor(() => expect(calls.some((c) => c.key === 'POST /memories/c1/confirm')).toBe(true));
+    fireEvent.click(screen.getByRole('button', { name: 'Correct: Lives in Pune' }));
+    const form = screen.getByRole('form', { name: 'Correct this memory' });
+    fireEvent.change(within(form).getByLabelText('Corrected memory'), { target: { value: 'Lives in Nagpur' } });
+    fireEvent.change(within(form).getByLabelText('Why (optional)'), { target: { value: 'Moved in May' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Save correction' }));
+    await waitFor(() => expect(calls.find((c) => c.key === 'POST /memories/m1/corrections')?.body).toEqual({ content: 'Lives in Nagpur', reason: 'Moved in May' }));
+    fireEvent.change(screen.getByLabelText('Search memories'), { target: { value: 'pune' } });
+    await waitFor(() => expect(calls.some((c) => c.key === 'GET /memories' && new URLSearchParams(c.search).get('q') === 'pune')).toBe(true));
+  });
+
+  it('deletes only after confirmation and a password check', async () => {
+    let fresh = false;
+    const { calls, count } = mockFetch({
+      'GET /memories': () => json({ memories: [memory('m1', 'Synthetic friend Asha')] }),
+      'DELETE /memories/m1': () => (fresh ? new Response(null, { status: 204 }) : reauthRequired()),
+      'POST /auth/reauth': () => ((fresh = true), new Response(null, { status: 204 })),
+    });
+    render(<MemoryPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete: Synthetic friend Asha' }));
+    const dialog = screen.getByRole('alertdialog', { name: 'Delete this memory?' });
+    expect(count('DELETE /memories/m1')).toBe(0);
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Delete permanently' }));
+    const form = await screen.findByRole('form', { name: 'Confirm with your password' });
+    fireEvent.change(within(form).getByLabelText('Password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText('The memory was deleted.')).toBeTruthy();
+    expect(calls.filter((c) => c.key === 'DELETE /memories/m1')).toHaveLength(2);
+  });
+
+  it('exports after a password check and offers the file for download', async () => {
+    let fresh = false;
+    const createObjectURL = vi.fn(() => 'blob:synthetic');
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const exportDoc = { format: 'evie-memory-export', formatVersion: 1, exportedAt: '2026-12-03T12:00:00.000Z', ownerId: 'u1', memories: [{ ...memory('m1', 'Synthetic fact'), versions: [version('Synthetic fact')] }], sha256: 'a'.repeat(64) };
+    mockFetch({
+      'GET /memories': () => json({ memories: [memory('m1', 'Synthetic fact')] }),
+      'GET /memories/export': () => (fresh ? json(exportDoc) : reauthRequired()),
+      'POST /auth/reauth': () => ((fresh = true), new Response(null, { status: 204 })),
+    });
+    render(<MemoryPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Export' }));
+    const form = await screen.findByRole('form', { name: 'Confirm with your password' });
+    fireEvent.change(within(form).getByLabelText('Password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText('Export ready. It is not encrypted: keep it somewhere safe.')).toBeTruthy();
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    expect(click).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('The export holds 1 memories with their full history.')).toBeTruthy();
+    click.mockRestore();
+  });
+});

@@ -15,6 +15,12 @@ import {
   actionResponseSchema,
   actionsResponseSchema,
   permissionsResponseSchema,
+  memoriesResponseSchema,
+  memoryExportSchema,
+  memoryResponseSchema,
+  type MemoryCategory,
+  type MemoryDetail,
+  type MemoryInfo,
   securityStatusSchema,
   type SecurityStatus,
   type ActionInfo,
@@ -309,3 +315,35 @@ export const renameConversation = (id: string, title: string): Promise<void> =>
 
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteConversation = (id: string): Promise<void> => apiRequest<void>(`/assistant/conversations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// ---- memory vault (F5) -------------------------------------------------------------------------------------------
+export interface MemoryQuery {
+  q?: string;
+  category?: MemoryCategory | '';
+  status?: string;
+}
+
+export const fetchMemories = async (query: MemoryQuery = {}, signal?: AbortSignal): Promise<MemoryInfo[]> => {
+  const params = new URLSearchParams();
+  if (query.q) params.set('q', query.q);
+  if (query.category) params.set('category', query.category);
+  if (query.status) params.set('status', query.status);
+  const qs = params.toString();
+  return (await apiRequest(`/memories${qs ? `?${qs}` : ''}`, { schema: memoriesResponseSchema, signal })).memories;
+};
+export const fetchMemory = async (id: string, signal?: AbortSignal): Promise<MemoryDetail> =>
+  (await apiRequest(`/memories/${encodeURIComponent(id)}`, { schema: memoryResponseSchema, signal })).memory;
+export const createMemory = async (category: MemoryCategory, content: string): Promise<MemoryDetail> =>
+  (await apiRequest('/memories', { method: 'POST', body: { category, content }, schema: memoryResponseSchema })).memory;
+export const correctMemory = async (id: string, content: string, reason: string): Promise<MemoryDetail> =>
+  (await apiRequest(`/memories/${encodeURIComponent(id)}/corrections`, { method: 'POST', body: reason ? { content, reason } : { content }, schema: memoryResponseSchema })).memory;
+export const setMemoryStatus = (id: string, status: 'active' | 'outdated' | 'disputed'): Promise<void> =>
+  apiRequest<void>(`/memories/${encodeURIComponent(id)}/status`, { method: 'POST', body: { status } });
+export const confirmMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}/confirm`, { method: 'POST' });
+export const rejectMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}/reject`, { method: 'POST' });
+export const setMemoryExcluded = (id: string, excluded: boolean): Promise<void> =>
+  apiRequest<void>(`/memories/${encodeURIComponent(id)}/retrieval`, { method: 'PUT', body: { excluded } });
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** Sensitive: may fail with reauth_required (403). Returns the export document as text, to be saved by the owner. */
+export const exportMemories = async (): Promise<string> => JSON.stringify(await apiRequest('/memories/export', { schema: memoryExportSchema }), null, 2);

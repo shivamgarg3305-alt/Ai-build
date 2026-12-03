@@ -218,3 +218,17 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
 .conversation-bar select:hover, .conversation-bar select:focus-visible { border-width: 2px; }
 .conversation-bar select:disabled { border-style: dashed; cursor: not-allowed; }
 .sync-status { font-size: 0.85rem; font-style: italic; }
+
+/* F5: the memory vault. Black and white only. */
+.memory-add, .memory-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.75rem; margin-bottom: 1rem; }
+.memory-add label { font-weight: 600; width: 100%; }
+.memory-add textarea, .memory-edit textarea { width: 100%; font: inherit; padding: 0.5rem 0.6rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); }
+.memory-bar input, .memory-edit input, .memory-add select, .memory-bar select, .memory-actions select {
+  min-height: 2.75rem; padding: 0.4rem 0.6rem; font: inherit; color: var(--black); background: var(--white);
+  border: var(--rule) solid var(--black); border-radius: var(--radius-sm);
+}
+.memory-bar input { flex: 1 1 12rem; min-width: 0; }
+.memory-item { align-items: flex-start; }
+.memory-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.memory-history { margin: 0.5rem 0 0; padding-left: 1.25rem; font-size: 0.88rem; }
+.memory-edit { display: grid; gap: 0.4rem; margin-top: 0.5rem; }

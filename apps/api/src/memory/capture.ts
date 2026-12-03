@@ -1,0 +1,218 @@
+// Memory capture and retrieval for conversations (F5). Deterministic and local: no AI provider, no embeddings.
+//
+// CAPTURE (EVIE proposes, the owner decides)
+//   - only from the OWNER's own message, never from replies, documents or quoted material;
+//   - only explicit statements ("remember that ...", "my X is Y", "I prefer ...", "my goal is ...", "I decided ...");
+//     passing remarks and temporary details ("today", "right now") are not captured;
+//   - quoted lines, fenced blocks and quoted speech are removed first, and a message that resembles an attempt to change
+//     the rules (the instruction guard) captures nothing: memory poisoning through pasted content is refused;
+//   - every capture is a CANDIDATE (owner_stated, sourced to the conversation and message) that the owner must confirm
+//     before it is ever used; duplicates are skipped and contradictions are flagged, never overwritten;
+//   - requires the owner's 'prepare' permission on 'memories' (F2.6, default deny): off until the owner enables it.
+//
+// RETRIEVAL (what EVIE may recall in a conversation)
+//   - keyword overlap between the owner's message and ACTIVE, non-excluded memories (no semantic search);
+//   - memories about the same subject and attribute are resolved with the F3 evidence model, so contradictions are
+//     shown as contradictions and every item carries its classification and source;
+//   - requires the owner's 'read' permission on 'memories' (default deny);
+//   - the lines enter the session-context layer as quoted data and are screened by the instruction guard, so a memory
+//     whose text reads like an instruction is never shown to a model.
+import type { MemoryCategory } from '@assistant/shared';
+import { claimSchema, renderEvidence, resolve, type Claim, type Resolution } from '../assistant/evidence';
+import { screenInstruction } from '../assistant/guard';
+import { findEnabledPermission } from '../control/permissions';
+import type { Database } from '../db/types';
+import type { Logger } from '../logger';
+import { AppError } from '../errors';
+import { createMemory, normalise, type VaultContext } from './vault';
+
+export interface Candidate {
+  category: MemoryCategory;
+  content: string;
+  subject: string | null;
+  attribute: string | null;
+}
+
+const TEMPORARY = /\b(?:today|tonight|right now|at the moment|this (?:morning|afternoon|evening|week)|currently feeling)\b/i;
+const MAX_PER_MESSAGE = 3;
+const capitalise = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+const clean = (s: string) => s.replace(/\s+/g, ' ').trim().replace(/[,;:]+$/, '');
+
+/** The owner's own words only: quoted lines, fenced blocks and quoted speech are removed. */
+export function ownWords(message: string): string {
+  return message
+    .replace(/```[\s\S]*?```/g, ' ')
+    .split('\n')
+    .filter((line) => !/^\s*>/.test(line))
+    .join('\n')
+    .replace(/"[^"\n]*"|“[^”\n]*”|'[^'\n]{12,}'/g, ' ');
+}
+
+const ABBREVIATIONS = new Set(['dr', 'mr', 'mrs', 'ms', 'prof', 'st', 'jr', 'sr', 'mt', 'no', 'vs', 'etc', 'e.g', 'i.e']);
+
+/** Sentences, split at line breaks and at . ! ? followed by a space, except after common abbreviations ("Dr. Rao"). */
+export function sentencesOf(text: string): string[] {
+  const out: string[] = [];
+  for (const line of text.split(/\n+/)) {
+    let start = 0;
+    for (const m of line.matchAll(/[.!?](?=\s+)/g)) {
+      const before = line.slice(start, m.index).split(/\s+/).pop()?.toLowerCase() ?? '';
+      if (m[0] === '.' && ABBREVIATIONS.has(before)) continue;
+      out.push(line.slice(start, m.index! + 1));
+      start = m.index! + 1;
+    }
+    out.push(line.slice(start));
+  }
+  return out.map(clean).filter(Boolean);
+}
+
+/** Explicit, durable statements in the owner's own words. At most three per message. */
+export function extractCandidates(message: string): Candidate[] {
+  const found: Candidate[] = [];
+  const sentences = sentencesOf(ownWords(message));
+  for (const sentence of sentences) {
+    if (found.length >= MAX_PER_MESSAGE) break;
+    if (TEMPORARY.test(sentence)) continue;
+    const s = sentence.replace(/[.!?]+$/, '');
+    let m: RegExpMatchArray | null;
+    if ((m = s.match(/^(?:please\s+)?remember(?:\s+that)?\s+(.{3,300})$/i))) {
+      const inner = m[1]!;
+      const key = inner.match(/^my ([a-z][a-z' -]{1,40}?) (?:is|are) (.{1,200})$/i);
+      found.push({ category: 'fact', content: capitalise(inner), subject: key ? 'owner' : null, attribute: key ? key[1]!.toLowerCase() : null });
+    } else if ((m = s.match(/\bmy goal is(?: to)? (.{3,200})$/i))) {
+      found.push({ category: 'goal', content: `My goal is to ${m[1]!.replace(/^to /i, '')}`, subject: null, attribute: null });
+    } else if ((m = s.match(/\bi(?: have|'ve)? decided (?:to|that) (.{3,200})$/i))) {
+      found.push({ category: 'decision', content: `I decided ${s.match(/decided (to|that)/i)![1]!.toLowerCase()} ${m[1]!}`, subject: null, attribute: null });
+    } else if ((m = s.match(/\bi (?:always |really )?(prefer|like|love|dislike|hate) (.{3,200})$/i))) {
+      found.push({ category: 'preference', content: `I ${m[1]!.toLowerCase()} ${m[2]!}`, subject: null, attribute: null });
+    } else if ((m = s.match(/^my ([a-z][a-z' -]{1,40}?) (?:is|are) (.{1,200})$/i))) {
+      found.push({ category: 'fact', content: capitalise(s), subject: 'owner', attribute: m[1]!.toLowerCase() });
+    }
+  }
+  return found.filter((c) => screenInstruction(c.content).ok);
+}
+
+/**
+ * Proposes candidates from the owner's latest message. Returns the ids created. Never throws: capture must not break a
+ * reply (problems are logged without content).
+ */
+export async function captureFromMessage(ctx: VaultContext, source: { message: string; conversationId: string; messageId: string }, logger?: Logger): Promise<string[]> {
+  try {
+    if (!(await findEnabledPermission(ctx.db, ctx.userId, 'prepare', 'memories'))) return [];
+    if (!screenInstruction(source.message).ok) return []; // possible poisoning: capture nothing from this message
+    const created: string[] = [];
+    for (const candidate of extractCandidates(source.message)) {
+      try {
+        const result = await createMemory(ctx, {
+          ...candidate,
+          evidence: { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: `conversation ${source.conversationId}` }, conversationId: source.conversationId, messageId: source.messageId },
+          status: 'candidate',
+          change: 'captured',
+        });
+        created.push(result.memory.id);
+      } catch (error) {
+        if (error instanceof AppError && error.code === 'duplicate_memory') continue; // already remembered
+        throw error;
+      }
+    }
+    return created;
+  } catch (error) {
+    logger?.warn('memory capture failed', { code: error instanceof AppError ? error.code : 'error' });
+    return [];
+  }
+}
+
+const STOPWORDS = new Set(
+  'the a an and or but if then so of to in on at for from with about as by is are was were be been being do does did have has had i me my mine you your yours we our it its this that these those what which who whom when where why how can could should would will shall may might must not no yes please tell me know remember'.split(' '),
+);
+const tokens = (text: string) => [...new Set(normalise(text).split(/[^a-z0-9']+/).filter((t) => t.length >= 3 && !STOPWORDS.has(t)))].slice(0, 12);
+
+interface ActiveRow {
+  id: string;
+  kind: string;
+  content: string;
+  subject: string | null;
+  attribute: string | null;
+  search_text: string;
+  updated_at: string;
+  version: number;
+}
+
+interface CurrentVersionRow {
+  memory_id: string;
+  evidence_kind: Claim['kind'];
+  confidence: Claim['confidence'];
+  source_type: 'owner' | 'document' | 'conversation' | null;
+  source_ref: string | null;
+  basis: string;
+  event_time: string | null;
+  event_precision: 'instant' | 'day' | 'month' | 'year' | 'approximate' | null;
+  recorded_at: string;
+}
+
+/**
+ * The memories relevant to the owner's message, as evidence lines for the session-context layer. `permitted` is false
+ * when the owner has not granted EVIE 'read' on 'memories'. At most `limit` matching memories, plus every memory that
+ * contradicts one of them.
+ */
+export async function retrieveForMessage(db: Database, userId: string, message: string, limit = 6): Promise<{ permitted: boolean; lines: string[]; memoryIds: string[] }> {
+  if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [] };
+  const words = tokens(ownWords(message));
+  if (words.length === 0) return { permitted: true, lines: [], memoryIds: [] };
+  const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
+  const rows = await db.all<ActiveRow>(
+    `SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories
+     WHERE user_id = ? AND status = 'active' AND excluded = 0 AND (${like.join(' OR ')}) ORDER BY updated_at DESC LIMIT 200`,
+    [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
+  );
+  const scored = rows
+    .map((r) => ({ row: r, score: words.filter((w) => r.search_text.includes(w)).length }))
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score || (a.row.updated_at < b.row.updated_at ? 1 : -1))
+    .slice(0, limit)
+    .map((s) => s.row);
+  // Every active memory sharing a key with a match, so a contradiction is always shown whole.
+  const keys = [...new Set(scored.filter((r) => r.subject && r.attribute).map((r) => `${r.subject}\u0000${r.attribute}`))];
+  const related: ActiveRow[] = [];
+  for (const key of keys) {
+    const [subject, attribute] = key.split('\u0000');
+    related.push(...(await db.all<ActiveRow>("SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories WHERE user_id = ? AND status = 'active' AND excluded = 0 AND subject = ? AND attribute = ?", [userId, subject!, attribute!])));
+  }
+  const all = [...new Map([...scored, ...related].map((r) => [r.id, r])).values()];
+  const versions = new Map<string, CurrentVersionRow>();
+  for (const r of all) {
+    const v = await db.first<CurrentVersionRow>(
+      'SELECT memory_id, evidence_kind, confidence, source_type, source_ref, basis, event_time, event_precision, recorded_at FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version = ?',
+      [r.id, userId, r.version],
+    );
+    if (v) versions.set(r.id, v);
+  }
+  const claimOf = (r: ActiveRow): Claim | null => {
+    const v = versions.get(r.id);
+    if (!v) return null;
+    const parsed = claimSchema.safeParse({
+      id: r.id,
+      subject: r.subject ?? `${r.kind} memory`,
+      attribute: r.attribute ?? r.id.slice(0, 8),
+      value: r.content,
+      kind: v.evidence_kind,
+      source: v.source_type ? { type: v.source_type, ref: v.source_ref ?? 'unknown' } : null,
+      basis: JSON.parse(v.basis) as string[],
+      eventTime: v.event_time ? { value: v.event_time, precision: v.event_precision ?? 'approximate' } : null,
+      recordedAt: v.recorded_at,
+      confidence: v.confidence,
+      supersedes: null,
+    });
+    return parsed.success ? parsed.data : null;
+  };
+  const claims = all.map(claimOf).filter((c): c is Claim => c !== null);
+  const seen = new Set<string>();
+  const resolutions: Resolution[] = [];
+  for (const c of claims) {
+    const key = `${c.subject}\u0000${c.attribute}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    resolutions.push(resolve(claims, c.subject, c.attribute));
+  }
+  return { permitted: true, lines: renderEvidence(resolutions), memoryIds: claims.map((c) => c.id) };
+}

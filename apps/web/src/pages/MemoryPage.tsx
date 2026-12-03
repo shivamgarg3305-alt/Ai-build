@@ -1,14 +1,210 @@
-import { StatePanel } from '../components/StatePanel';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { MEMORY_CATEGORIES, type MemoryCategory, type MemoryDetail, type MemoryInfo } from '@assistant/shared';
+import { LoadingPanel, StatePanel } from '../components/StatePanel';
+import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
+import {
+  ApiError,
+  confirmMemory,
+  correctMemory,
+  createMemory,
+  deleteMemory,
+  exportMemories,
+  fetchMemories,
+  fetchMemory,
+  rejectMemory,
+  setMemoryExcluded,
+  setMemoryStatus,
+} from '../lib/api';
 
+const CATEGORY_LABEL: Record<MemoryCategory, string> = {
+  fact: 'Fact', preference: 'Preference', person: 'Person', event: 'Event', goal: 'Goal',
+  decision: 'Decision', project: 'Project', routine: 'Routine', lesson: 'Lesson',
+};
+const EVIDENCE_LABEL: Record<string, string> = {
+  owner_stated: 'you said so', source_documented: 'from a document', observed: 'observed',
+  ai_interpretation: 'EVIE interpretation, not verified', assumption: 'assumption, not verified',
+};
+
+function provenance(m: MemoryInfo): string {
+  const v = m.current;
+  if (!v) return '';
+  const parts = [EVIDENCE_LABEL[v.evidence.kind] ?? v.evidence.kind, `confidence ${v.evidence.confidence}`];
+  if (v.evidence.source?.ref) parts.push(v.evidence.source.ref);
+  if (v.eventTime) parts.push(`happened ${v.eventTime.value}`);
+  parts.push(`recorded ${v.recordedAt.slice(0, 10)}`);
+  return parts.join(' · ');
+}
+
+/**
+ * The owner's memory vault (F5). Strictly black and white. EVIE only proposes memories (suggestions below); nothing
+ * becomes a memory EVIE uses until you confirm it, and EVIE recalls memories only if you allow it in Settings.
+ */
 export function MemoryPage() {
+  const flow = useSensitiveAction();
+  const [memories, setMemories] = useState<MemoryInfo[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [q, setQ] = useState('');
+  const [category, setCategory] = useState<MemoryCategory | ''>('');
+  const [attempt, setAttempt] = useState(0);
+  const [open, setOpen] = useState<MemoryDetail | null>(null);
+  const [editing, setEditing] = useState<{ id: string; content: string; reason: string } | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [newText, setNewText] = useState('');
+  const [newCategory, setNewCategory] = useState<MemoryCategory>('fact');
+  const [exported, setExported] = useState<string | null>(null);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setError(null);
+    fetchMemories({ q, category }, controller.signal)
+      .then((list) => !controller.signal.aborted && setMemories(list))
+      .catch((e: unknown) => !controller.signal.aborted && setError(e instanceof ApiError ? e.message : 'Something went wrong.'));
+    return () => controller.abort();
+  }, [q, category, attempt]);
+
+  const reload = useCallback(() => setAttempt((n) => n + 1), []);
+  const act = (label: string, run: () => Promise<void>) => void flow.start(label, async () => { await run(); reload(); });
+
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    const text = newText.trim();
+    if (!text) return;
+    act('add a memory', async () => {
+      await createMemory(newCategory, text);
+      setNewText('');
+      flow.setMessage('Remembered.');
+    });
+  };
+
+  const download = () =>
+    void flow.start('export your memories', async () => {
+      const text = await exportMemories();
+      setExported(text);
+      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `evie-memories-${new Date().toISOString().slice(0, 10)}.json`;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      flow.setMessage('Export ready. It is not encrypted: keep it somewhere safe.');
+    });
+
+  const candidates = (memories ?? []).filter((m) => m.status === 'candidate');
+  const stored = (memories ?? []).filter((m) => m.status !== 'candidate');
+
   return (
     <section aria-labelledby="page-title">
       <header className="page-head">
         <h1 id="page-title">Memory</h1>
       </header>
-      <div className="panel">
-        <StatePanel title="Nothing remembered yet" description="Long-term memory isn't built yet, so nothing is being saved." />
+
+      <form className="panel memory-add" onSubmit={add} aria-label="Add a memory">
+        <label htmlFor="memory-new">Remember something</label>
+        <textarea id="memory-new" rows={2} value={newText} maxLength={2000} onChange={(e) => setNewText(e.target.value)} />
+        <label htmlFor="memory-new-category" className="visually-hidden">Category</label>
+        <select id="memory-new-category" value={newCategory} onChange={(e) => setNewCategory(e.target.value as MemoryCategory)}>
+          {MEMORY_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}
+        </select>
+        <button type="submit" className="btn btn-primary" disabled={flow.busy || newText.trim() === ''}>Remember</button>
+      </form>
+
+      <div className="memory-bar">
+        <label htmlFor="memory-search" className="visually-hidden">Search memories</label>
+        <input id="memory-search" type="search" placeholder="Search memories" value={q} onChange={(e) => setQ(e.target.value)} />
+        <label htmlFor="memory-category" className="visually-hidden">Category filter</label>
+        <select id="memory-category" value={category} onChange={(e) => setCategory(e.target.value as MemoryCategory | '')}>
+          <option value="">All categories</option>
+          {MEMORY_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}
+        </select>
+        <button type="button" className="btn" disabled={flow.busy} onClick={download}>Export</button>
       </div>
+
+      <ReauthForm flow={flow} id="memory-reauth-password" />
+      {flow.message ? <p className="notice" role="status">{flow.message}</p> : null}
+      {exported ? <p className="hint">The export holds {JSON.parse(exported).memories.length} memories with their full history.</p> : null}
+
+      {error ? (
+        <div className="panel"><StatePanel tone="danger" role="alert" title="Can't load your memories" description={error} action={<button type="button" className="btn btn-primary" onClick={reload}>Try again</button>} /></div>
+      ) : memories === null ? (
+        <LoadingPanel label="Loading your memories" />
+      ) : (
+        <>
+          {candidates.length > 0 ? (
+            <div className="panel">
+              <h2 className="section-title">Suggested by EVIE</h2>
+              <p className="hint">EVIE noticed these in your conversations. Nothing is used until you confirm it.</p>
+              <ul className="session-list" aria-label="Suggested memories">
+                {candidates.map((m) => (
+                  <li key={m.id} className="session-item">
+                    <div><strong>{m.content}</strong><p className="session-meta">{CATEGORY_LABEL[m.category]} · {provenance(m)}</p></div>
+                    <button type="button" className="btn btn-primary" disabled={flow.busy} onClick={() => act('confirm a memory', () => confirmMemory(m.id))}>Confirm</button>
+                    <button type="button" className="btn" disabled={flow.busy} onClick={() => act('reject a suggestion', () => rejectMemory(m.id))}>Reject</button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          ) : null}
+
+          <div className="panel">
+            {stored.length === 0 ? (
+              <StatePanel title={q || category ? 'No memories match' : 'Nothing remembered yet'} description={q || category ? 'Try another search or category.' : 'Add a memory above. EVIE can also suggest memories from your conversations if you allow it in Settings.'} />
+            ) : (
+              <ul className="session-list" aria-label="Memories">
+                {stored.map((m) => (
+                  <li key={m.id} className="session-item memory-item">
+                    <div>
+                      <strong>{m.content}</strong>
+                      <p className="session-meta">
+                        {CATEGORY_LABEL[m.category]}{m.status !== 'active' ? ` · ${m.status}` : ''}{m.excludedFromRetrieval ? ' · not recalled' : ''}
+                        {m.version > 1 ? ` · corrected ${m.version - 1}×` : ''} · {provenance(m)}
+                      </p>
+                      {m.conflicts.length > 0 ? <p className="session-meta"><strong>Contradicts {m.conflicts.length} other {m.conflicts.length === 1 ? 'memory' : 'memories'}.</strong></p> : null}
+                      {open?.id === m.id ? (
+                        <ol className="memory-history" aria-label="History">
+                          {open.versions.map((v) => (
+                            <li key={v.version}>Version {v.version} ({v.change}, {v.recordedAt.slice(0, 10)}): {v.erased ? '[erased]' : v.content}{v.reason ? ` (reason: ${v.reason})` : ''}</li>
+                          ))}
+                        </ol>
+                      ) : null}
+                      {editing?.id === m.id ? (
+                        <form className="memory-edit" aria-label="Correct this memory" onSubmit={(e) => { e.preventDefault(); act('correct a memory', async () => { await correctMemory(m.id, editing.content, editing.reason); setEditing(null); }); }}>
+                          <label htmlFor={`edit-${m.id}`}>Corrected memory</label>
+                          <textarea id={`edit-${m.id}`} rows={2} value={editing.content} onChange={(e) => setEditing({ ...editing, content: e.target.value })} />
+                          <label htmlFor={`reason-${m.id}`}>Why (optional)</label>
+                          <input id={`reason-${m.id}`} value={editing.reason} onChange={(e) => setEditing({ ...editing, reason: e.target.value })} />
+                          <button type="submit" className="btn btn-primary" disabled={flow.busy}>Save correction</button>{' '}
+                          <button type="button" className="btn" onClick={() => setEditing(null)}>Cancel</button>
+                        </form>
+                      ) : null}
+                      {deleting === m.id ? (
+                        <div role="alertdialog" aria-label="Delete this memory?">
+                          <p>Delete this memory and all its versions? The text is erased; a record that it existed remains.</p>
+                          <button type="button" className="btn btn-primary" disabled={flow.busy} onClick={() => act('delete a memory', async () => { await deleteMemory(m.id); setDeleting(null); flow.setMessage('The memory was deleted.'); })}>Delete permanently</button>{' '}
+                          <button type="button" className="btn" onClick={() => setDeleting(null)}>Keep it</button>
+                        </div>
+                      ) : null}
+                    </div>
+                    <div className="memory-actions">
+                      <button type="button" className="btn" aria-label={`History: ${m.content}`} onClick={() => void (open?.id === m.id ? setOpen(null) : fetchMemory(m.id).then(setOpen))}>History</button>
+                      <button type="button" className="btn" aria-label={`Correct: ${m.content}`} onClick={() => setEditing({ id: m.id, content: m.content, reason: '' })}>Correct</button>
+                      <label htmlFor={`status-${m.id}`} className="visually-hidden">Status of {m.content}</label>
+                      <select id={`status-${m.id}`} value={m.status} disabled={flow.busy} onChange={(e) => act('change a status', () => setMemoryStatus(m.id, e.target.value as 'active' | 'outdated' | 'disputed'))}>
+                        <option value="active">Current</option>
+                        <option value="outdated">Outdated</option>
+                        <option value="disputed">Disputed</option>
+                      </select>
+                      <button type="button" className="btn" aria-label={`${m.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}: ${m.content}`} disabled={flow.busy} onClick={() => act('change recall', () => setMemoryExcluded(m.id, !m.excludedFromRetrieval))}>
+                        {m.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}
+                      </button>
+                      <button type="button" className="btn" aria-label={`Delete: ${m.content}`} onClick={() => setDeleting(m.id)}>Delete</button>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </>
+      )}
     </section>
   );
 }

@@ -5,6 +5,7 @@ import { assistantRoutes } from './assistant';
 import { actionRoutes, permissionRoutes } from './control';
 import { authRoutes } from './auth';
 import { healthRoutes } from './health';
+import { memoryRoutes } from './memory';
 import { securityRoutes } from './security';
 
 export function v1Routes(services: Services) {
@@ -15,5 +16,6 @@ export function v1Routes(services: Services) {
   routes.route('/permissions', permissionRoutes(services));
   routes.route('/actions', actionRoutes(services));
   routes.route('/security', securityRoutes(services));
+  routes.route('/memories', memoryRoutes(services));
   return routes;
 }
