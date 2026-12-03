@@ -71,7 +71,7 @@ export async function createSession(
   userId: string,
   policy: SessionPolicy,
   now: Date,
-  options: { deviceLabel: string; rotatedFrom?: string | null },
+  options: { deviceLabel: string; rotatedFrom?: string | null; lineageId?: string | null },
 ): Promise<NewSession> {
   const current = keys[0];
   if (!current) throw new Error('no session key configured');
@@ -79,10 +79,12 @@ export async function createSession(
   const sessionId = crypto.randomUUID();
   const ts = now.toISOString();
   const expiresAt = new Date(now.getTime() + policy.absoluteMs).toISOString();
+  // A new session starts its own lineage, unless it replaces this browser's session of the same user (sign-in again),
+  // in which case it continues that lineage (migration 0007, N2).
   await db.run(
-    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null],
+    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId],
   );
   return { token, sessionId, expiresAt };
 }
@@ -96,6 +98,7 @@ interface SessionRow {
   token_hash: string;
   last_seen_at: string | null;
   auth_time: string | null;
+  lineage_id: string | null;
 }
 
 /** Idle clock: last authenticated use, or creation for a session that predates last_seen_at. */
@@ -132,7 +135,7 @@ export async function resolveSession(
   if (keys.length === 0 || !TOKEN_PATTERN.test(token)) return null;
   const hashes = await Promise.all(keys.map(async (key) => ({ id: key.id, hash: await hashToken(key.secret, token) })));
   const rows = await db.all<SessionRow>(
-    `SELECT id, user_id, expires_at, created_at, key_version, token_hash, last_seen_at, auth_time FROM sessions
+    `SELECT id, user_id, expires_at, created_at, key_version, token_hash, last_seen_at, auth_time, lineage_id FROM sessions
      WHERE token_hash IN (${hashes.map(() => '?').join(', ')})`,
     hashes.map((h) => h.hash),
   );
@@ -149,7 +152,13 @@ export async function resolveSession(
   }
   // A missing auth_time (a row written outside the normal paths) counts as "never re-authenticated": fail closed.
   const authTime = row.auth_time ? Date.parse(row.auth_time) : 0;
-  return { sessionId: row.id, userId: row.user_id, authTime: Number.isFinite(authTime) ? authTime : 0, expiresAt: new Date(effectiveExpiryMs(row, policy)).toISOString() };
+  return {
+    sessionId: row.id,
+    userId: row.user_id,
+    authTime: Number.isFinite(authTime) ? authTime : 0,
+    expiresAt: new Date(effectiveExpiryMs(row, policy)).toISOString(),
+    lineageId: row.lineage_id ?? row.id,
+  };
 }
 
 /**
@@ -188,8 +197,8 @@ function rotationInsert(
   onlyIf: { sql: string; params: SqlValue[] } | null,
 ): SqlStatement {
   return {
-    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
-          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id
+    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id)
+          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id)
           FROM sessions WHERE id = ? AND user_id = ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
     params: [sessionId, tokenHash, ts, keyId, ts, ts, old.sessionId, old.userId, ...(onlyIf?.params ?? [])],
   };
@@ -203,18 +212,32 @@ function rotationDelete(old: { sessionId: string; userId: string }, onlyIf: { sq
 }
 
 /**
- * Whether a session that no longer exists was ROTATED (a successor row names it in rotated_from, for the same user)
- * rather than revoked. Used only to answer a concurrent re-authentication that lost the rotation race (R2): the loser
- * proved the password too, and the browser already holds the winner's fresh cookie. This grants nothing to the old
- * token: the old row stays deleted, and the caller issues no cookie and performs no action.
+ * Whether a session that no longer exists was ROTATED, however many times (A -> B -> C), rather than revoked or
+ * expired: a LIVE row of the same lineage and the same user exists (within its absolute and idle limits). One indexed
+ * lookup (migration 0007), no chain walk, so it is bounded whatever happened. Revoked or expired lineages have no live
+ * row and answer false.
+ *
+ * Used only to answer a concurrent re-authentication that lost the rotation race (R2, N2): the loser proved the
+ * password too, and the browser already holds a newer cookie. This grants nothing to the old token: the old row stays
+ * deleted, and the caller issues no cookie (it never returns a token) and performs no action.
  */
-export async function wasRotated(db: Database, old: { sessionId: string; userId: string }): Promise<boolean> {
-  const row = await db.first<{ id: string }>('SELECT id FROM sessions WHERE rotated_from = ? AND user_id = ?', [old.sessionId, old.userId]);
-  return row !== null;
+export async function hasLiveSuccessor(
+  db: Database,
+  old: { sessionId: string; userId: string; lineageId: string },
+  now: Date,
+  policy: SessionPolicy,
+): Promise<boolean> {
+  const rows = await db.all<{ expires_at: string; created_at: string; last_seen_at: string | null }>(
+    'SELECT expires_at, created_at, last_seen_at FROM sessions WHERE lineage_id = ? AND user_id = ? AND id <> ? LIMIT 4',
+    [old.lineageId, old.userId, old.sessionId],
+  );
+  const t = now.getTime();
+  return rows.some((r) => effectiveExpiryMs(r, policy) > t && lastSeenMs(r) + policy.idleMs > t);
 }
 
 export type PasswordChangeOutcome =
-  | { status: 'changed'; session: NewSession; revokedOthers: number }
+  /** session is null when the committed change's new session was revoked by another request right afterwards. */
+  | { status: 'changed'; session: NewSession | null; revokedOthers: number }
   | { status: 'session_gone' }
   | { status: 'conflict' };
 
@@ -228,6 +251,12 @@ export type PasswordChangeOutcome =
  *   3. every other session of the owner, including the old row, is deleted, only if step 1 happened.
  * "Step 1 happened" is read inside the batch as `password_hash = <new hash>`: the new hash is freshly salted, so it
  * matches only if this batch wrote it. A failure of any statement rolls back all of them (old password, old sessions).
+ *
+ * The audit entry `auth.password_changed` is written INSIDE the same batch, conditional on step 1 (N1). It therefore
+ * exists exactly when the change committed, and its pre-generated id is the transactional record of the outcome: the
+ * result is decided by that row, never by whether the new session still exists. A concurrent revocation that removes
+ * the new session right after the commit can no longer turn a committed change into a reported failure, nor lose its
+ * audit entry. Nothing ever deletes audit rows.
  */
 export async function changePasswordAtomically(
   db: Database,
@@ -243,11 +272,18 @@ export async function changePasswordAtomically(
   const ts = now.toISOString();
   const applied = { sql: 'EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)', params: [current.userId, hashes.next] as SqlValue[] };
   const others = await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND id <> ?', [current.userId, current.sessionId]);
+  const revokedOthers = others?.n ?? 0;
+  const auditId = crypto.randomUUID();
   await db.batch([
     {
       sql: `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?
             AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)`,
       params: [hashes.next, ts, current.userId, hashes.verified, current.sessionId, current.userId],
+    },
+    {
+      sql: `INSERT INTO audit_logs (id, user_id, event, entity_type, entity_id, metadata, created_at)
+            SELECT ?, ?, 'auth.password_changed', NULL, NULL, ?, ? WHERE ${applied.sql}`,
+      params: [auditId, current.userId, JSON.stringify({ revokedSessions: revokedOthers }), ts, ...applied.params],
     },
     rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
     {
@@ -255,8 +291,12 @@ export async function changePasswordAtomically(
       params: [current.userId, sessionId, ...applied.params],
     },
   ]);
-  const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
-  if (row) return { status: 'changed', session: { token, sessionId, expiresAt: row.expires_at }, revokedOthers: others?.n ?? 0 };
+  // The outcome comes from the batch's own audit row (written iff the change committed), not from the session.
+  const committed = await db.first<{ id: string }>('SELECT id FROM audit_logs WHERE id = ?', [auditId]);
+  if (committed) {
+    const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
+    return { status: 'changed', session: row ? { token, sessionId, expiresAt: row.expires_at } : null, revokedOthers };
+  }
   const stillThere = await db.first<{ id: string }>('SELECT id FROM sessions WHERE id = ?', [current.sessionId]);
   return stillThere ? { status: 'conflict' } : { status: 'session_gone' };
 }

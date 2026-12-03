@@ -158,6 +158,10 @@ describe('migration 0004 owner backfill', () => {
     // F2.2 (0005): the idle clock and auth_time of a pre-existing session start at its creation.
     copyFileSync(join(MIGRATIONS_DIR, '0005_sessions.sql'), join(dir, '0005_sessions.sql'));
     migrateSqlite(db, dir);
+    // F2.2.1 (0007): an existing session starts its own rotation lineage.
+    for (const f of ['0006_session_absolute_cap.sql', '0007_session_lineage.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    migrateSqlite(db, dir);
+    expect(await db.all('SELECT id, lineage_id FROM sessions')).toEqual([{ id: 's1', lineage_id: 's1' }]);
     const migrated = await db.first<{ created_at: string; last_seen_at: string; auth_time: string; device_label: string | null }>('SELECT created_at, last_seen_at, auth_time, device_label FROM sessions');
     expect(migrated).toEqual({ created_at: migrated!.created_at, last_seen_at: migrated!.created_at, auth_time: migrated!.created_at, device_label: null });
     const { app } = createTestApp({ migrate: false, overrides: { db } });

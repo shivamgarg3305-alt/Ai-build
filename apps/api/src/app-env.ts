@@ -7,6 +7,8 @@ export interface AuthContext {
   authTime: number;
   /** The session's absolute expiry (ISO 8601). */
   expiresAt: string;
+  /** The rotation lineage this session belongs to (migration 0007): unchanged by every rotation. */
+  lineageId: string;
 }
 
 /** Typed per-request variables available through c.get(...). */

@@ -25,7 +25,7 @@ import {
   revokeUserSessions,
   rotateSession,
   changePasswordAtomically,
-  wasRotated,
+  hasLiveSuccessor,
   type NewSession,
 } from '../../auth/sessions';
 import { AuthThrottle, keyRef, type ThrottleKey } from '../../auth/throttle';
@@ -149,6 +149,8 @@ export function authRoutes(services: Services) {
     const session = await createSession(db, config.sessionKeys, user.id, config.session, now, {
       deviceLabel: deviceLabel(c.req.header('user-agent')),
       rotatedFrom: previous?.userId === user.id ? previous.sessionId : null,
+      // Signing in again in this browser continues its rotation lineage (N2); a different account starts a new one.
+      lineageId: previous?.userId === user.id ? previous.lineageId : null,
     });
     if (previous) await revokeSession(db, previous.sessionId);
     await recordAudit(db, { userId: user.id, event: 'auth.login', metadata: { priorFailures, rotated: previous !== null } }, now);
@@ -177,11 +179,11 @@ export function authRoutes(services: Services) {
     await throttle.recordSuccess(keys[1]!, keys[0]!);
     const rotated = await rotateSession(db, config.sessionKeys, auth, now);
     if (!rotated) {
-      // R2: a concurrent re-authentication of this same session won the rotation race. This request also proved the
-      // password, and the browser already received the winner's fresh cookie (auth_time = now), so the right answer
-      // is success WITHOUT a cookie: the old token stays dead and gains nothing. A REVOKED session has no successor
-      // and is still refused.
-      if (await wasRotated(db, auth)) {
+      // R2/N2: a concurrent rotation of this same session (one or several: A -> B -> C) won the race. This request
+      // also proved the password, and the browser already holds a newer cookie, so the right answer is success WITHOUT
+      // a cookie: the old token stays dead and gains nothing, and no token is ever returned. A revoked or expired
+      // lineage has no live successor and is still refused.
+      if (await hasLiveSuccessor(db, auth, now, config.session)) {
         c.get('logger').info('re-authentication lost a concurrent rotation race; the session was already rotated');
         c.header('cache-control', 'no-store');
         return c.body(null, 204);
@@ -221,8 +223,14 @@ export function authRoutes(services: Services) {
       // Another password change committed first: nothing was changed by this request.
       throw new AppError(409, 'password_change_conflict', 'The password was changed by another request. Sign in again with the current password.');
     }
-    await recordAudit(db, { userId: auth.userId, event: 'auth.password_changed', metadata: { revokedSessions: outcome.revokedOthers } }, now);
-    issueCookie(c, outcome.session, now);
+    // The change committed, and its audit entry was written inside the same batch (N1).
+    if (outcome.session) issueCookie(c, outcome.session, now);
+    else {
+      // The new session was revoked by another request right after the commit. The password change still succeeded;
+      // this browser is simply signed out (no cookie is issued for a dead session, and none is cleared: R1).
+      c.get('logger').warn('password changed; the new session was revoked concurrently before the response');
+      c.header('cache-control', 'no-store');
+    }
     return c.body(null, 204);
   });
 
