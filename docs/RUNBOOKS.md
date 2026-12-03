@@ -96,3 +96,14 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
    - The audit chain cannot detect a whole-database rollback; an older consistent backup verifies as consistent ([AUDIT.md](AUDIT.md)).
    - Sessions or devices revoked after the backup **come back**. So after a restore, run runbook 3 (**sign out everywhere**), review permissions, and consider rotating `SESSION_KEYS` and `DEVICE_KEYS` if the restore followed a compromise.
 5. A deletion journal (re-applying deletions after a restore) is planned for a later stage and does not exist yet.
+
+**Once encryption at rest exists (F10, designed, not implemented):** a restore becomes a **forward-recovery** procedure. In order, it checks:
+
+1. key availability (every key version the backup names unwraps and matches its key-check value);
+2. audit-chain verification;
+3. deletion-journal verification and re-application of every deletion after the backup;
+4. that the backup is in the committed (encrypted) state;
+5. sign out everywhere;
+6. an authentication sweep that reports counts only.
+
+A plaintext backup from before the encryption commit is never restored for use. If the wrapping key is lost, the offline recovery key alone recovers every key (ENCRYPTION.md, section 10). See [ENCRYPTION.md](ENCRYPTION.md), sections 10, 13 and 14, including the key-loss scenarios.

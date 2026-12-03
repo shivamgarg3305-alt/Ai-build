@@ -1,135 +1,717 @@
-# Encryption at rest: design and open decisions (F4)
+# Encryption at rest: architecture and decision record (F10)
 
-**Status: not implemented.** Personal content is still stored in plaintext in the database (finding F2.8 / F3; still important, non-blocking). EVIE continues to use **synthetic data only** until this is resolved. This document records the design, and the decisions that must be made **before** implementing it safely. Implementing it now would mean improvising key custody, which is exactly what the F4 brief says not to do.
+**Status: designed, not implemented.**
 
-## What is stored in plaintext today
+- Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
+- Nothing in this document has been built.
+- No key has been generated or stored.
+- No schema has changed.
 
-| Data | Where |
+This document replaces the earlier F4 to F6 drafts. It records:
+
+- the owner's proposed decisions;
+- the architecture they lead to;
+- every personal-data location in the database, and how each will be protected;
+- the recovery, nonce and migration designs;
+- the staged implementation plan.
+
+**Guiding rule:** encryption must protect the archive **without making it unrecoverable**. Every design choice below is checked against both halves of that rule.
+
+Related: [SECURITY.md](SECURITY.md) (key inventory), [AUDIT.md](AUDIT.md) (audit chain), [RUNBOOKS.md](RUNBOOKS.md) (procedures), [MEMORY.md](MEMORY.md), [LIFE.md](LIFE.md), [INTEGRATIONS.md](INTEGRATIONS.md), [OPERATOR.md](OPERATOR.md).
+
+## 1. Decision record
+
+All decisions below are the **owner's proposed decisions (F10)**. They are recorded here for review and are not yet implemented.
+
+| # | Question | Decision | Status |
+|---|---|---|---|
+| 1 | Who holds the key that unwraps the data keys | **Option A: a server-held wrapping key.** Passphrase-based wrapping must stay possible later without re-encrypting the archive. | Proposed |
+| 2 | Where production keys are stored | **Unresolved** until hosting is selected. The options are documented (section 6); nothing is created or activated. | Open |
+| 3 | Recovery | **An offline 256-bit recovery key** that can, **on its own**, recover every wrapped key if the server wrapping key is lost (section 10). The data key is **not** wrapped with the existing recovery codes. | Proposed |
+| 4 | Search over encrypted data | **Option (b): decrypt and search in memory.** No persistent plaintext search index. | Proposed |
+| 5 | Deletion journal | **Option (i): a separate append-only store,** kept apart from the primary database and its backups. | Proposed |
+| 6 | Account email | **Encrypted,** with a **keyed hash** for sign-in lookup. Today's **ASCII-only** case-insensitive matching and uniqueness are preserved **exactly**: no broader normalisation (section 8a). Never an unkeyed hash. | Proposed |
+| 7 | Event dates | **Readable initially,** to keep timeline filtering. A documented privacy trade-off that does **not** extend to any other field. | Proposed |
+| 8 | Ciphertext padding | **None initially.** Approximate plaintext length stays observable. Revisit if the threat model changes. | Proposed |
+| 9 | Exports | **Encrypted by default.** A plaintext export exists only as an explicit owner action, with a clear warning and a confirmation (section 11). | Proposed |
+| 10 | Deletion while the journal is unavailable | **Refused.** Deletion is refused whenever the deletion journal is unavailable **or** fails integrity verification (section 12). | Proposed |
+| 11 | Index key scope | **Owner-scoped:** each owner has their own index key and lookup key (section 3). | Proposed |
+
+### What decision 1 means
+
+**The server holds the wrapping key.** That key protects every copy of the database that leaves the server:
+
+- a stolen disk or backup file;
+- a misplaced copy;
+- a future D1 export.
+
+**Limitation, stated plainly:** an attacker who controls the **running server** and can read its wrapping key can decrypt the owner's data. So can an attacker with the wrapping key **and** a copy of the database. Option A does not protect against a compromised host.
+
+**Keeping the passphrase path open.** Data is encrypted with data keys. Only the small data keys are wrapped by the wrapping key (section 3). Moving to passphrase-based wrapping later therefore means **re-wrapping three small keys**, not re-encrypting the archive. The data format, the stored ciphertext and every table stay the same.
+
+## 2. What encryption at rest protects, and what it does not
+
+| Threat | Protected? |
 |---|---|
-| Conversation messages | `messages.content` (and `metadata`: traces, no content) |
-| Conversation titles | `conversations.title` (derived from the first message) |
-| Owner preferences | `user_preferences.text` |
-| Action payloads and summaries | `action_requests.payload`, `action_requests.summary` |
-| Account details | `users.email`, `users.display_name` |
-| Device labels | `sessions.device_label`, `trusted_devices.label` (browser and OS names) |
+| A copy of the database (disk, backup, export, misplaced file) without the wrapping key or the recovery key | **Yes.** This is the main goal. |
+| A ciphertext moved to another row, column, record version or owner, or a ciphertext altered | **Yes.** Authentication fails (associated data, section 4). |
+| Guessing content from stored hashes | **Yes,** once every content hash is keyed (section 9). Today it is **not** protected. |
+| A compromised running server, or its secret store | **No** (decision 1). |
+| The database **and** the wrapping key together, or **and** the recovery key | **No.** Each key unlocks everything. |
+| Script running in the owner's browser | No. That is the job of the F2.2 CSP and cookie controls. |
+| A whole-database rollback to an older, internally consistent copy | No. It needs an anchor outside the database (as for the audit chain). |
+| Metadata left readable (section 8): times, event dates, categories, statuses, relationship structure, counts, approximate lengths | **No,** by design. Each is listed. |
+| Data sent to an AI provider, if ever enabled | No. That is a separate decision; Gemini is disabled. |
+| Copies made before encryption (old backups, saved exports, D1 point-in-time history) | No. See section 13. |
 
-**Not stored in plaintext:**
+## 3. Key hierarchy
 
-- passwords (PBKDF2);
-- recovery codes and session or device tokens (hashes);
-- throttle subjects (HMAC);
-- audit metadata (designed without content);
-- exchange-request rows (hashes and counts only).
+| Key | Size and type | Purpose | Held where | Versioned |
+|---|---|---|---|---|
+| **Wrapping key (WK)** | 256-bit AES-GCM key | Wraps the three keys below. **Never encrypts data directly.** | The server's secret store (decision 2). Planned variable `CONTENT_WRAP_KEYS` (`w2:<…>,w1:<…>`). | yes |
+| **Data key (DK)** | 256-bit AES-GCM key, random | Encrypts every personal field | **Only wrapped** in the database (`content_keys` table, planned): once under the WK, once under the RK | yes (`dk1`, `dk2`, …) |
+| **Index key (IK)** | 256-bit HMAC-SHA-256 key, random, **one per owner** | Keyed hashes of that owner's content: duplicates, conflicts, idempotency, payload binding | Wrapped, like the DK | yes |
+| **Lookup key (LK)** | 256-bit HMAC-SHA-256 key, random, **one per owner** | The keyed email hash used at sign-in (before any session exists) | Wrapped, like the DK | yes |
+| **Recovery key (RK)** | 256 bits, random | Wraps an **independent second copy** of every DK, IK and LK version, so it alone can recover them (section 10) | **Offline only:** printed, with the owner. Never stored by EVIE. | replaced, not versioned |
 
-**Not exposed elsewhere** (tested):
+**Separation:**
 
-- Logs record method, path and status, never message text.
-- Error responses carry codes and fixed messages, never content.
+- **Every key has one purpose.** The WK only wraps. The DK only encrypts. The IK and LK only compute keyed hashes, for different purposes.
+- **None is derived from another.**
+- **Separate from all other subsystems.** The encryption keys are independent of `SESSION_KEYS`, `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN`. The existing startup check that refuses a secret reused across subsystems will cover `CONTENT_WRAP_KEYS`, and the planned `DELETION_JOURNAL_KEYS`, from stage 1.
+- **The recovery codes (F2.3) are not part of encryption.** They remain a sign-in mechanism only (decision 3).
 
-## What encryption at rest would protect
+**Owner scope (decision 11):**
 
-It would protect against a copy of the database leaving the server: a stolen disk or backup file, a D1 export, a misplaced copy. It does **not** protect against a compromise of the running server, which must hold the key to answer the owner. It does not protect against script running in the owner's browser either (that is the job of the F2.2 CSP and cookie controls).
+- The DK, the IK and the LK are generated **per owner**, and wrapped with the owner id in their associated data.
+- The IK input is also domain-separated by owner and purpose: `HMAC(IK_owner, "evie.<purpose>.v<n>|" + owner id + "|" + canonical value)`. Equal content belonging to different owners therefore never produces equal keyed hashes, and one owner's key never computes another owner's hashes.
+- **At sign-in** no session exists yet. EVIE is single-owner (`owner_binding`), so the server uses **the bound owner's** LK for the email lookup.
+  - This relies on the single-owner binding.
+  - A multi-user design (out of scope) would need a separate installation-level lookup key, decided then.
+- Single-owner today means one set of keys. The scope is fixed now so nothing assumes a shared index key later.
 
-## Proposed design
+**Wrapping.** Each wrapped key is stored as `wrap:v1:<wrapper id>:<nonce>:<ciphertext+tag>`. That is AES-256-GCM with a fresh random nonce and associated data:
 
-- **Algorithm:** AES-256-GCM through WebCrypto (`crypto.subtle`), which is available identically on Node and Cloudflare Workers. No custom cryptography.
-- **Per value:** a random 96-bit nonce. The stored form is `v1:<key version>:<nonce>:<ciphertext+tag>`.
-- **Associated data (AAD):** binds each ciphertext to `table, column, row id, owner id, key version`. A ciphertext copied into another row, column or owner fails authentication instead of decrypting.
-- **Keys:** envelope encryption.
-  - A versioned key-encryption key set `CONTENT_KEYS` (`c2:<new>,c1:<old>`), following the same rules as `AUDIT_KEYS`: its own secret, cross-subsystem reuse refused at startup, and the `security:keys` report shows how many records depend on each version.
-  - Optionally, a per-owner data key wrapped by the KEK.
-- **Boundary:** encrypt in the store layer (`conversations.ts`, `store.ts`, `actions.ts`) immediately before writing, and decrypt immediately after reading. Routes, logs and the audit chain never see ciphertext handling.
-  - A decryption failure is an integrity error: it is refused and reported, never shown as empty content.
-- **Rotation:** new writes use the newest key. A background job re-encrypts old rows (idempotent, resumable, audited). An old key stays configured until the report shows zero dependants. Retiring a key that still protects data is refused.
-- **Backup and restore:** backups contain only ciphertext plus key versions, and the keys are backed up **separately** (like `AUDIT_KEYS`).
-  - Restoring needs the keys of every version the backup uses.
-  - The F2.7 restore runbook gains a key-availability check.
-- **Migration:** a resumable job encrypts existing rows in batches. Until it finishes, the store reads both forms, distinguished by the `v1:` prefix.
+`evie.key-wrap.v1 | purpose (dk / ik / lk) | owner id | key version | wrapper id (WK version or "rk")`
 
-## Decisions required before implementing (blockers)
+So a wrapped key cannot be swapped between purposes, versions or owners.
 
-1. **Key custody.**
-   - **(A)** A server-held key in the host's secret store. This protects copies of the database; the server can still process content (AI replies, future search).
-   - **(B)** A key derived from an owner passphrase and unlocked per session. The server cannot read anything without the owner present. It breaks background jobs and stateless Workers, and losing the passphrase means losing the data.
-   - **(C)** End-to-end encryption on the devices. The server could no longer build AI context or search, which conflicts with server-owned history.
+**Key-check values (KCV)** make it possible to verify a key without touching personal data:
 
-   **Recommendation: (A)** now, with (B) reconsidered once memory and search exist.
-2. **Where the key lives in production.** This is part of the existing hosting decision (Cloudflare Worker secrets versus a self-hosted secret store). It cannot be settled without that decision.
-3. **Key recovery.** Losing the content key means losing every conversation. The options are: an offline printed backup, a key escrow wrapped by the owner's recovery codes, or both. This needs the owner's decision.
-4. **Search and memory (later stages).** Encrypted content cannot be indexed by SQL. Those stages need either decrypt-then-index in memory or a keyed blind index, and that choice should be made together with this one.
+- Each key's KCV is `HMAC-SHA-256(key, "evie.key-check.v1|" + purpose + "|" + version)`, truncated to 16 bytes and stored next to the wrapped key.
+- The RK has its own KCV (`purpose = "rk"`), so a typed RK can be checked **before** it is used to unwrap anything.
+- A KCV reveals nothing useful about the key.
 
-When these are decided, the implementation is contained (the store layer plus one migration job) and can be tested like F2.5: tampering, swapped ciphertexts, missing key versions and rotation.
+Algorithms (all from WebCrypto, available on both Node and Cloudflare Workers):
 
-## F5 additions: the memory vault, exports, backup and restore
+- AES-256-GCM (128-bit tag);
+- HMAC-SHA-256;
+- `crypto.getRandomValues`.
 
-Still **not implemented**: the four decisions above remain open, so EVIE stays on synthetic data. This section extends the design to what F5 added.
+**No custom cryptography.** AES-KW was considered for wrapping and not chosen: AES-GCM wrapping lets the associated data bind the purpose, owner and version.
 
-### Encryption boundary for memories
+## 4. Field encryption
 
-| Encrypt (personal content) | Keep in the clear (structure, needed for integrity and filtering) |
+- **Stored form:** `enc:v1:<DK version>:<base64url nonce (12 bytes)>:<base64url ciphertext+tag>`.
+- **Associated data** for every value:
+
+  `evie.field.v1 \n table \n column \n row id \n owner id \n record version (or "-") \n DK version`
+
+  A ciphertext moved to another row, column, record version or owner, or decrypted under the wrong key version, **fails authentication**.
+- **Value size:** at most 1 MiB of plaintext (far below the AES-GCM per-message limit). Larger content, such as future attachments, would use object storage with its own design.
+- **Boundary:** values are encrypted in the store layer, immediately before writing, and decrypted immediately after reading. Routes, logs, notifications and the audit chain never handle ciphertext or keys.
+- **Decryption failure is an integrity error.** The request fails, the failure is logged by row id and code only, and the owner sees an integrity warning. Content is **never** silently shown as empty.
+- **Tombstones stay as they are.** Erased records keep the existing empty-string sentinel, readable. There is nothing left to encrypt, and the existing database rules (for example "deleted means empty content") keep working.
+
+## 5. Nonce safety (AES-GCM)
+
+**Rule: a nonce is never deliberately reused with the same AES-GCM key.**
+
+- **What the design guarantees:** every encryption draws a fresh nonce from the system's cryptographically secure random source, and no code path ever repeats, derives or stores-and-reuses a nonce.
+- **What it does not guarantee:** random 96-bit nonces make a collision **extremely unlikely, not mathematically impossible.** Two independent random draws can, in principle, be equal.
+- **How the risk is bounded:** the probability below, plus a rotation threshold set far under the standard's limit so the probability stays negligible over each key's life.
+
+Nothing in EVIE should claim nonce uniqueness as an absolute guarantee.
+
+| Topic | Design |
 |---|---|
-| `memories.content`, `subject`, `attribute` | ids, owner id, category, status, version numbers, `excluded` |
-| `memory_versions.content`, `source_ref`, `reason` | evidence kind and confidence, source *type*, conversation and message ids |
-| `memories.search_text` (replaced by a keyed index, below) | event time and precision, record time, change type, erased flag |
+| Size | 96 bits (12 bytes), the size AES-GCM is specified for. No other nonce length. |
+| Generation | `crypto.getRandomValues(new Uint8Array(12))`, a fresh call **for every single encryption**: every field write, every re-encryption, every key wrap. Never from a counter, a timestamp, a row id, a hash of the content, or any deterministic source. |
+| Why random, not counters | A counter lives in the database or memory. **Restoring a backup or rolling back the database would rewind the counter and reuse nonces.** Random nonces have no state to roll back. |
+| Re-encryption | Rotation, migration and recovery always encrypt again with a new random nonce. A ciphertext is never "updated in place" with its old nonce. |
+| Uniqueness and collision risk | **Probabilistic, not absolute.** With random 96-bit nonces, the chance of **any** collision among *n* encryptions under one key is about *n*² / 2⁹⁷ (the birthday bound). One million values: about 10⁻¹⁷. 2²⁸ (about 268 million): about 2⁻⁴¹. A collision would reveal the XOR of the two plaintexts and weaken the authentication of that key, which is why the threshold below is conservative. |
+| Operational limit | NIST SP 800-38D bounds random-nonce use to 2³² encryptions per key. EVIE sets a **much lower** ceiling: **a new data key after 2²⁸ encryptions or 12 months, whichever comes first**. A single owner's archive is expected to stay far below this. |
+| Counting | An approximate per-key encryption count is kept with the key (advisory only: a restore can rewind it). Rotation is triggered by the count **or** the age. Even a rewound count cannot cause nonce reuse, because the nonces themselves are random. |
+| Large volumes | If volumes ever approach the ceiling (for example bulk imports), the data key is rotated early, and the rotation job re-encrypts under the new key. |
+| Key versions | New writes always use the newest DK version. Every stored value names its DK version, and decryption uses exactly that version (no trial decryption across versions). |
 
-The AAD for each value is `memory_versions:<column>:<version id>:<owner id>:<key version>`. A ciphertext moved to another version, memory or owner fails authentication.
+**Tests (stage 1):**
 
-Event time is kept in the clear because filtering by date needs it. Whether dates are themselves too personal to leave in the clear is part of decision 1.
+- 100,000 encryptions of the same plaintext give 100,000 distinct nonces and ciphertexts (a sanity check of the generator, not a proof of uniqueness);
+- every nonce is 12 bytes;
+- the random source is called once per encryption (checked with a spy);
+- an implementation that reused a nonce fails the test (mutation check);
+- new writes use the newest key version, and older versions still decrypt;
+- a value labelled with the wrong version fails;
+- a wrapped key's nonce is fresh on every re-wrap.
 
-### Effect on search and recall
+## 6. Production key storage (decision 2: unresolved)
 
-Keyword search and recall today use `LIKE` on plaintext. With encryption at rest there are three options (this is decision 4):
+Nothing is created or activated, and there is no Cloudflare access. The choice follows the hosting decision. **In every option:**
 
-- **(a) Keyed blind index.** Store `HMAC(index key, normalised word)` for each word in a separate table, and search by the HMAC of the query words.
-  - Exact-word matching keeps working.
-  - It leaks which memories share words, to someone with the database and without the key.
-  - No substring matching.
-- **(b) Decrypt and search in memory** on the server.
-  - Keeps substring search.
-  - Costs time proportional to the vault size; fine for one person's vault for years.
-- **(c) An encrypted full-text index rebuilt in memory** at start.
-  - Fast.
-  - Holds plaintext words in memory while running.
+- the wrapping key is never inside the database or its backups;
+- an offline backup of the wrapping key is kept apart from the recovery key (section 10);
+- no paid key-management service is used.
 
-Recommendation: **(b)** while the vault is small, moving to (a) if size requires it. Semantic or embedding search would need its own decision (no paid or external service).
+**Future self-hosted Node:**
 
-### Encrypted exports and backups
+| Option | Notes |
+|---|---|
+| **systemd encrypted credential** (`systemd-creds`, `LoadCredentialEncrypted=`), sealed to the machine's TPM 2.0 when available | Preferred. The secret is never in a plain file or the environment of other processes, and a stolen disk without the TPM cannot unseal it. A TPM-sealed credential is lost with the machine, so the offline backup and the recovery key matter. |
+| **Root-owned file**, mode `0400`, outside the repository, the database directory and every backup path | Acceptable fallback; simple. Anyone with root, or a full-disk backup, can read it. |
+| Plain environment variable in a shell profile or `.env` in the project | **Not acceptable** for production: it is copied into backups, shell history and process listings. |
 
-- **Exports:** the same JSON, wrapped as `{format: "evie-encrypted-export", kdf, salt, nonce, ciphertext}`. It is encrypted with a key derived from an **export passphrase** the owner chooses at export time (PBKDF2-SHA256 at 600,000 iterations, or Argon2id if available, with AES-256-GCM). So an export can be opened without the server's keys.
-- **Backups:** a database file copy whose content columns are already ciphertext. The audit, content and session keys are **not** in the backup; they are backed up separately (offline).
+**Future Cloudflare Workers:**
 
-### Restore validation (before a restored database is used)
+| Option | Notes |
+|---|---|
+| **A Worker secret** (`wrangler secret put CONTENT_WRAP_KEYS`) | Encrypted by Cloudflare and given to the Worker at runtime. A secret **cannot be read back**, so the offline backup is essential. It cannot be done now (no Cloudflare access). |
+| Cloudflare-managed key services or third-party key management | Not chosen: external or paid services are not authorised. |
 
-1. **Keys:** every key version named by the backup (content, audit) is configured. `npm run security:keys` reports any missing version.
-2. **Audit chain:** `verifyAuditChain()` must report `verified`. A consistent older backup also verifies (AUDIT.md), so restore records which head it restored and when, outside the database.
-3. **Deletions:** re-apply every deletion made after the backup. This needs a **deletion journal kept outside the database** (memory ids and times only, no content), because a journal inside the restored database is as old as the backup. **Not built**; required before any real restore.
-4. **Sessions and devices:** sign out everywhere and revoke trusted devices after a restore (RUNBOOKS.md, runbook 8), because the restored database may revive revoked sessions.
+The deletion journal key (`DELETION_JOURNAL_KEYS`, section 12) follows the same rules, and is stored separately from `CONTENT_WRAP_KEYS`.
 
-### Owner decisions, with consequences
+## 7. Search under encryption (decision 4: decrypt and search in memory)
 
-| Decision | Options | Consequence |
+- **How it works:**
+  1. A search first narrows candidates with **readable** fields only: owner, category or type, status, exclusion, dates, provider.
+  2. It decrypts those candidates **in memory** for the duration of the request.
+  3. It applies **the same normalisation and matching as today**: lower case and NFKC, every word must match, history optional, substring matching kept.
+  4. The plaintext is dropped when the request ends.
+- **No persistent plaintext index:** no search column, no full-text table, no cache that outlives the request. The existing `memories.search_text` and `life_entities.search_text` columns are removed from use (section 8).
+- **Recall in conversations** (F5 and F6) uses the same path.
+
+**Limits:**
+
+| Search | Candidates decrypted per request | If exceeded |
 |---|---|---|
-| 1. Key custody | **A** server-held key / **B** passphrase unlocked per session / **C** device-only | A: the server can recall and search; a stolen database alone is unreadable. B: nothing is readable without you present; background work and stateless Workers become hard; a lost passphrase means lost memories. C: no server-side recall or search. |
-| 2. Key location | Cloudflare Worker secret / self-hosted secret store | follows the hosting decision |
-| 3. Key recovery | offline printed key / key wrapped by recovery codes / both | none: losing the key means losing everything. Wrapped by recovery codes: anyone with your email and a code can unwrap it. |
-| 4. Search under encryption | (a) / (b) / (c) above | leakage versus speed versus memory exposure |
-| 5. Deletion journal location | separate small store / with the offline key backup | needed so deletions survive a restore |
+| Memories (list, search, recall) | 5,000 | Results are returned with `limited: true` and a visible note ("search covered the newest 5,000 memories"), never silently truncated |
+| Life entities and timeline | 5,000 | Same |
+| Imported records | 500 (the existing list limit) | Same |
+| Conversation messages | No message search exists today; none is added | — |
 
-## F6 additions: the life timeline and knowledge graph
+There is also a **time budget of 1 second** per search on Node. Past it, the search stops and returns what it has, marked `limited`.
 
-Still **not implemented**: the decisions above remain open, so EVIE stays on synthetic data.
+**Performance risks:**
 
-F6 adds these columns to the encryption boundary:
+- Cost grows linearly with the number of candidates.
+- On **Cloudflare Workers**, the CPU limit per request (10 ms on the free plan) may be far too small to decrypt thousands of values. This is **unverified**, and may force a different search option on Workers.
+- If the archive outgrows the limits, decision 4 should be revisited: a keyed word index (option a) would add leakage that the owner would have to accept explicitly.
 
-| Encrypt (personal content) | Keep in the clear (structure) |
+**Equality without plaintext.** Duplicate and conflict detection do not need search. They use **keyed hashes** (IK): `content_mac`, `subject_mac`, `attribute_mac` (section 8).
+
+## 8. Personal-data inventory
+
+**Key:**
+
+- **E**: encrypted (AES-256-GCM, DK).
+- **K**: keyed hash (HMAC-SHA-256 with IK or LK; never unkeyed).
+- **R**: deliberately readable (with the reason).
+- **X**: removed from use after migration (plaintext cleared, replaced by E or K).
+- **T**: tombstone sentinel (empty string, readable, no content).
+
+The "Table" column is the table, or the area for groups of tables.
+
+| Table | Field | Treatment | Notes |
+|---|---|---|---|
+| **Account** | | | |
+| `users` | `email` | **E + K** | Encrypted. `email_lookup` is a keyed hash of the **existing** canonical form (ASCII-only case folding, no NFKC), with a UNIQUE index replacing `UNIQUE COLLATE NOCASE` (decision 6, section 8a). |
+| `users` | `display_name` | **E** | |
+| `users` | `password_hash` | R | Already PBKDF2. |
+| `sessions` | `device_label` | **E** | "Chrome on Linux"; coarse, but personal. |
+| `sessions` | `token_hash`, `lineage_id`, `device_id`, times | R | Already keyed (HMAC). |
+| `trusted_devices` | `label` | **E** | |
+| `trusted_devices` | token hashes, times | R | Already keyed. |
+| **Conversations (F4)** | | | |
+| `conversations` | `title` | **E** | Derived from the first message. |
+| `messages` | `content` | **E** | |
+| `messages` | `metadata` | R | Traces only (versions, fingerprints, counts); no content. A test will assert this. |
+| `messages` | `role`, `seq`, times | R | Structure. |
+| `exchange_requests` | `request_hash` | **K** (v2) | Today an **unkeyed** SHA-256 of the message: replaced by `HMAC(IK, …)`. Existing rows are recomputed from the stored message during migration, or cleared once past the retry window. |
+| `exchange_requests` | `context`, status, ids | R | Counts only. |
+| **Preferences** | | | |
+| `user_preferences` | `text` | **E** | |
+| `personality_settings` | settings JSON | **E** | Owner-private settings. |
+| `notification_preferences` | `preferences` | **E** | Quiet hours and the time zone reveal routine and location. |
+| **Memory (F5)** | | | |
+| `memories` | `content` | **E** | |
+| `memories` | `subject`, `attribute` | **E + K** | `subject_mac` and `attribute_mac` keep contradiction detection. |
+| `memories` | `search_text` | **X** | Replaced by `content_mac` (duplicates) and in-memory search. |
+| `memories` | `metadata` | **E** | Unused today (`{}`); encrypted if ever used. |
+| `memories` | `kind`, `status`, `version`, `excluded`, times, `erased_at` | R | Structure. |
+| `memory_versions` | `content`, `source_ref`, `reason` | **E** | Erased versions: **T**. |
+| `memory_versions` | `event_time`, `event_precision` | **R** | **Privacy trade-off (decision 7).** |
+| `memory_versions` | `evidence_kind`, `confidence`, `source_type`, `basis` (ids), `source_conversation_id`, `source_message_id`, `recorded_at`, `change` | R | Structure. |
+| **Life graph (F6)** | | | |
+| `life_entities` | `title` | **E** | |
+| `life_entities` | `search_text` | **X** | |
+| `life_entity_versions` | `title`, `details`, `note`, `source_ref` | **E** | Erased: **T**. |
+| `life_entity_versions` | `effective_time`, `end_time`, precision | **R** | **Privacy trade-off (decision 7).** |
+| `life_links` | `note`, `source_ref` | **E** | |
+| `life_links` | ends, `relation`, status, evidence | R | **The relationship graph's shape stays readable:** which records are linked, and how. Content is not. |
+| **Integrations (F8)** | | | |
+| `integration_records` | `title`, `body` | **E** | Erased: **T**. |
+| `integration_records` | `content_hash` | **K** (v2) | Today an **unkeyed** SHA-256 of imported content. |
+| `integration_records` | `external_id` | **E + K** | A real provider's ids can be personal (for example message ids). The keyed hash keeps de-duplication and "never re-import a deleted item". |
+| `integration_records` | `occurred_at` | **R** | Event date (decision 7). |
+| `integration_records` | `retrieved_at`, screening, ids | R | Provenance and structure. |
+| `integration_connections` | `credential_ref` | **E** | Mock references today; real credentials must be encrypted. |
+| `integration_mock_credentials` | `ref`, times | R | The mock provider's own synthetic table; it holds no personal data. |
+| **Actions (F2.6, F9)** | | | |
+| `action_requests` | `payload`, `summary`, `purpose`, `result` | **E** | |
+| `action_requests` | `payload_hash` | **K** (v2) | Today an **unkeyed** SHA-256 of the payload. v2 is `HMAC(IK, canonical payload)`. Approval still binds to the exact (keyed) hash. Existing actions keep v1 until they finish. |
+| `action_approvals` | `payload_hash` | **K** (v2) | Same value as the action. |
+| `action_requests`, `action_approvals`, `action_executions` | statuses, ids, permission versions, idempotency keys, times | R | Structure. The idempotency key is a hash of two random ids, not of content. |
+| `operator_sandbox_items` | `title` | **E** | Synthetic stand-in data, protected like the real thing it stands for. |
+| `operator_sandbox_items` | `date`, `time` | **R** | Event date (decision 7). |
+| **Other** | | | |
+| `notifications` | `title`, `body`, `reason`, `delivery_note` | R | **No personal content by construction:** fixed rules, provider labels and counts only (NOTIFICATIONS.md). Must be re-classified (to **E**) before any signal carries personal text. |
+| `audit_logs` | `metadata` | R | Designed without content. **Contains legacy unkeyed payload hashes** (section 9). |
+| `instruction_revisions` | hashes | R | Hashes of EVIE's public code layers, not personal. |
+| `ai_usage`, `auth_throttle`, `recovery_codes`, `owner_permissions`, `emergency_switches`, `owner_binding`, `_migrations` | | R | No personal content, or already keyed or high-entropy hashed. |
+| `attachments`, `tasks`, `projects`, `actions`, `permissions` | | — | Legacy F0 tables, **unused and empty**. They must be classified before first use (an attachment `filename` would be **E**). |
+| **Outside the tables** | | | |
+| Memory and life exports | | **E** | Encrypted with an export passphrase (section 11). |
+| Database backups | | ciphertext + wrapped keys + readable metadata | The WK is never inside; the RK is never stored. |
+| Deletion journal | | R (ids and times only) | No content and no content hashes (section 12). |
+| Logs and error responses | | — | No content today (tested). Stage 9 re-tests this with encryption. |
+
+### 8a. Email: preserving today's matching exactly (decision 6)
+
+**What happens today** (verified in the code):
+
+- Registration, sign-in and account recovery all parse the email with **one shared schema** (`emailSchema` in `packages/shared`):
+  1. trim surrounding whitespace;
+  2. lower-case;
+  3. validate as an email address, at most 254 characters.
+- The validator **rejects every non-ASCII address** (tested by hand: `ÄBC@example.com`, `owner@exämple.com`, a dotted capital I, and a trailing zero-width space are all refused). Lower-casing therefore only ever changes `A` to `Z`.
+- The database column adds `UNIQUE COLLATE NOCASE`, which is SQLite's **ASCII-only** case folding.
+- So today: two addresses are the same account **exactly when** they are equal after trimming and ASCII lower-casing. Non-ASCII addresses cannot be registered or used at all.
+
+**What encryption keeps, exactly:**
+
+1. **One canonical function, used everywhere.** `canonicalEmail(raw)` is the existing `emailSchema` parse: trim, lower-case, validate. It is used for registration, sign-in, account recovery, the uniqueness check, the sign-in throttle key and the migration of the stored address. No path normalises differently.
+2. **No broader normalisation.** There is no NFKC, no Unicode case folding, no removal of dots or `+tags`, and no change to the validator. Non-ASCII addresses stay **rejected**, as today.
+3. **Keyed lookup of the canonical form:** `email_lookup = HMAC-SHA-256(LK_owner, "evie.email.v1|" + canonicalEmail(raw))`, stored with a **UNIQUE** index. Sign-in looks up by this value. Registration fails on its uniqueness exactly as `COLLATE NOCASE` does today.
+4. **The encrypted copy** (`email_ct`) holds the canonical form, so what the owner sees is unchanged (today the stored value is already the lower-cased form).
+5. **Never an unkeyed hash** of the email, anywhere: not in the database, logs, audit metadata or the deletion journal. The throttle keeps its own keyed hash under `THROTTLE_KEYS` (unchanged).
+6. **Migration:**
+   - each stored address is passed through `canonicalEmail` and must come out **unchanged** (it was stored canonical);
+   - any row that does not (for example a legacy row written before the schema existed) **stops the migration** for review, instead of being silently re-normalised;
+   - two rows producing the same lookup also stop it (impossible under the existing unique index, but checked).
+7. **LK rotation:** while it runs, sign-in tries the new LK version, then the previous one. Uniqueness is checked against both.
+
+**Planned tests (stage 2, all synthetic):**
+
+| Case | Expected |
 |---|---|
-| `life_entities.title`, `search_text` (replaced by the keyed index of decision 4) | ids, owner id, type, status, version numbers, `excluded` |
-| `life_entity_versions.title`, `details`, `note`, `source_ref` | evidence kind and confidence, source type, basis ids, effective time and precision, record time, change kind, erased flag |
-| `life_links.note`, `source_ref` | ends (kind and id), relation, status, evidence kind and confidence, `supersedes` |
+| Register `Owner@Example.TEST`, sign in as `owner@example.test` | Signs in (same lookup) |
+| Register `owner@example.test`, sign in as `  OWNER@EXAMPLE.TEST  ` | Signs in (trim and ASCII case) |
+| Register a second account as `OWNER@example.test` (if registration were open) | Refused as a duplicate, as today (uniqueness under the keyed index) |
+| Account recovery with a differently cased address | Same account found |
+| `ÄBC@example.com`, `owner@exämple.com`, a dotted capital I, a trailing zero-width space | **Rejected** at registration, sign-in and recovery, as today (400) |
+| `owner+tag@example.test` vs `owner@example.test`; `o.wner@…` vs `owner@…` | **Different** accounts, as today (no extra normalisation) |
+| Equivalence with today | For a corpus of ASCII addresses, two addresses map to the same `email_lookup` **if and only if** SQLite's `= COLLATE NOCASE` (after the schema's trim) considers them equal |
+| The same address under another owner's LK (synthetic second key) | A different lookup value |
+| Database contents | No plaintext email and no unkeyed hash of it in any table, the audit log or the deletion journal (byte scan) |
+| LK rotation | Sign-in works during and after rotation; duplicates are still refused across versions |
+| Migration | A stored address that `canonicalEmail` would change stops the migration with the row id |
 
-Two further points:
+**Event dates (decision 7).** These are deliberately readable:
 
-- **Effective times are in the clear,** because timeline ordering and range filters need them. Whether dates are too personal to leave in the clear is part of decision 1.
-- **The relation graph itself is in the clear:** which records are linked, and how. It reveals structure, not content. Hiding it too would need decrypt-then-traverse (decision 4, option b).
+- `memory_versions.event_time`;
+- `life_entity_versions.effective_time` and `end_time`;
+- `integration_records.occurred_at`;
+- `operator_sandbox_items.date` and `time`;
 
-The life export (`evie-life-export`) is **plaintext JSON**, like the memory export, and would use the same passphrase-encrypted wrapper. The deletion journal (decision 5) must also cover deleted life records and relationships.
+and record times everywhere. **Someone with a database copy can see *when* things happened, but not *what*.** The decision applies only to these date fields. It does **not** extend to any other personal field: any new field defaults to **E** unless a separate decision says otherwise.
+
+**Padding (decision 8).** There is none, so ciphertext length reveals the approximate plaintext length. For example, a one-word memory and a long paragraph are distinguishable. Revisit if the threat model changes, for example if copies are expected to reach an attacker who can correlate lengths with known events.
+
+## 9. Existing unkeyed hashes
+
+Three places hash personal content with **unkeyed** SHA-256. Someone with a database copy could confirm a guess (hash the guess and compare):
+
+| Where | What it hashes |
+|---|---|
+| `exchange_requests.request_hash` | a conversation id and the message text |
+| `integration_records.content_hash` | imported item kind, title, body, date |
+| `action_requests.payload_hash` and `action_approvals.payload_hash` | type, resource and payload |
+
+Stage 2 replaces each with a **keyed** hash (IK) for new records. The migration recomputes or clears the stored ones (section 13).
+
+**The audit chain also contains unkeyed payload hashes,** in the metadata of `action.proposed`, `action.payload_changed` (`previousPayloadHash`, `payloadHash`) and `action.approved`.
+
+- **These entries are append-only and will not be rewritten.** Rewriting them would break the F2.5 chain, which exists precisely to detect such changes.
+- Today they cover **synthetic data only**.
+- From stage 2, new audit entries record the **keyed** v2 hash.
+- The legacy entries remain, documented here, as the record of what was hashed before encryption.
+
+## 10. Recovery (decision 3: offline recovery key)
+
+### The two independent paths to the keys
+
+```
+                  ┌───────────────────────── server secret store ───────────┐
+                  │  WK (CONTENT_WRAP_KEYS, w1, w2, …)                      │
+                  └───────────────┬─────────────────────────────────────────┘
+                                  │ wraps
+                                  ▼
+ content_keys table      ┌────────────────────────────────────────────────┐
+ (in the database and    │ for EACH owner and EACH version of DK, IK, LK: │
+  every backup)          │   copy 1: wrapped under WK   (wrapper "w<n>")  │
+                         │   copy 2: wrapped under RK   (wrapper "rk")    │
+                         │   KCV (key-check value)                        │
+                         └────────────────────────────────────────────────┘
+                                  ▲
+                                  │ wraps
+                  ┌───────────────┴─────────────────────────────────────────┐
+                  │  RK: offline, on paper, with the owner. Never stored.   │
+                  └─────────────────────────────────────────────────────────┘
+
+ DK versions ──encrypt──► every E field        IK, LK ──HMAC──► every K field
+```
+
+- **Two independent copies.** Each DK, IK and LK version is stored twice: once wrapped under the WK, once under the RK.
+- **Either wrapper alone unwraps every key**, and neither depends on the other: the RK copy is not wrapped "inside" the WK copy, and vice versa.
+- **Losing the WK therefore loses nothing,** as long as the RK and the database (or any backup) exist.
+- **Both copies travel with every backup.** The RK can recover any backup taken after the RK was set up. The WK is never needed for that.
+
+**Invariant: no key version exists without its RK copy.** Every DK, IK and LK version that protects any stored value **must** have an RK-wrapped copy and a KCV.
+
+- **At setup**, the RK copies are written in the same step that creates the keys.
+- **New key versions need the RK.** The server never holds the RK, so it cannot wrap a new DK, IK or LK version under it alone. Creating a new version (scheduled rotation, the nonce threshold, compromise response) is therefore a **host-side ceremony**:
+  1. the owner types the RK;
+  2. it is checked against the RK's KCV;
+  3. the new version is written with **both** copies in one transaction.
+  A version cannot be created, or used for writes, without its RK copy.
+- **WK rotation does not need the RK:** it only re-wraps the existing keys under a new WK, and their RK copies stay valid.
+- **Monitoring:** the key report and the startup check count key versions lacking an RK copy. The count must be zero; otherwise the status page reports **critical**.
+
+### Generation and storage
+
+- **Generation:**
+  - The RK is generated once, at the encryption setup, by a **host-side command** (planned: `npm run security:recovery-key -w @assistant/api`), using `crypto.getRandomValues` (256 bits).
+  - It is **never** generated through the web app, sent over the network or written to a log.
+  - The command wraps the DK, IK and LK under the RK, stores the wrapped copies and their key-check values, and prints the RK **once**.
+- **Encoding:** 52 base32 characters in groups of 4, plus a 4-character checksum (truncated SHA-256 of the key) that catches typing mistakes. The checksum is error detection only, not a security mechanism.
+- **Confirmation:** before the setup completes, the owner types the RK back. The command verifies it against the stored key-check values, then deletes nothing until this succeeds.
+- **Storage:**
+  - Printed on paper (two copies) and kept offline in two separate safe places;
+  - **never** photographed, emailed, stored in cloud notes, or kept next to the wrapping-key backup;
+  - anyone holding it and a copy of the database can read the archive. It is as sensitive as the archive itself.
+- **Yearly drill:** a host command checks a typed RK against the key-check values. It decrypts nothing personal.
+
+### Scenarios
+
+| Situation | Consequence | Procedure |
+|---|---|---|
+| **Wrapping key lost** (secret store wiped, machine replaced, Worker secret deleted), database intact | The server cannot unwrap the data keys; the archive is unreadable until recovered | **Recover with the RK** (below). |
+| **Recovery key lost**, wrapping key intact | No data is lost and nothing stops working, but the safety net is gone | **Replace the RK at once:** generate a new RK, wrap the keys under it, verify by re-entry, then delete the old RK-wrapped copies. Old **backups** still contain copies wrapped under the lost RK: whoever finds the lost paper could read those backups. Treat them as exposed if the RK may have been found. |
+| **Both lost** | **The archive is permanently unreadable.** There is no back door, no escrow and no vendor recovery, and EVIE does not keep any other copy of the keys. Backups encrypted under the same keys are equally unreadable. | None. This is why the RK exists and why the drill matters. |
+| Database lost, keys intact | Restore a backup (section 14). The WK (or the RK) opens it. | Restore runbook. |
+| **Wrapping key compromised** | Anyone with it and a database copy can read the archive | Key compromise response (section 15). |
+| **Recovery key compromised** | Same | Key compromise response; replace the RK. |
+| Owner's device lost | No effect on encryption: no key is held on any device (decision 1) | Revoke the device (RUNBOOKS.md, runbook 2). |
+
+### Installing a replacement wrapping key (recovery with the RK)
+
+Host-side only, with the server stopped:
+
+This is the complete process when the WK is lost. It uses **only** the RK and the database (or a backup), and never the lost WK.
+
+1. **Stop the server.** Copy the database aside (evidence and fallback). Nothing in it is changed until step 6.
+2. **Generate a new WK version** with the host command (or, on Workers, put a new secret). Write its offline backup **now**, before it protects anything.
+3. **Type the RK** into the host recovery command, never into the web app. The command:
+   - checks the typed RK's format checksum (typing errors);
+   - checks it against the **RK's own KCV**.
+   A wrong RK stops here, and nothing has been read or changed.
+4. **Unwrap every key version from its RK copy.** For each owner, and for each DK, IK and LK version listed in `content_keys`:
+   - unwrap the `rk` copy (AES-GCM; the associated data binds the purpose, owner, version and wrapper `rk`);
+   - check the result against its KCV.
+   Any failure (a missing RK copy, a failed authentication, a KCV mismatch) **stops the whole recovery** and names the version, with nothing written. A missing RK copy means the invariant above was broken: that version cannot be recovered with the RK.
+5. **Re-wrap under the new WK:** fresh nonces, new `w<n>` copies. The RK copies stay as they are.
+6. **One transaction** writes every new WK copy and marks the old WK's copies as superseded (kept until step 9). It changes **no encrypted field and no keyed hash**: the data and index keys are the same keys as before.
+7. **Configure the new WK** in the secret store, and start the server. The startup check confirms that every key version unwraps under the configured WK and matches its KCV, and that every version still has its RK copy.
+8. **Verify without exposing plaintext** (below): the canary, the full authentication sweep (counts only), the audit chain.
+9. **Remove** the superseded WK copies. One audit entry, `encryption.recovered`, records the new WK version and the time; no key material is recorded.
+10. **Treat the old WK as possibly exposed** if its loss could have been a theft (for example a stolen machine), and continue with the compromise response (section 15), which also replaces the RK.
+
+The same procedure recovers **a backup** whose WK version is no longer available: run it against the restored file before the restore checks in section 14.
+
+### Verifying recovery without exposing plaintext
+
+- **Key-check values:** every unwrapped key matches its stored KCV.
+- **Canary:** a synthetic canary record (random bytes, encrypted at setup) decrypts, and its HMAC matches the stored HMAC.
+- **Full authentication sweep:** every encrypted field is decrypted in memory and **only the authentication result is counted**. The report shows counts per table, such as "12,345 of 12,345 authenticated". No plaintext is printed, logged or returned.
+- **Audit chain:** `verifyAuditChain()` reports `verified`.
+
+### Testing the whole process (synthetic data only)
+
+A test builds a database with synthetic records, sets up encryption with a test WK and RK, and then:
+
+1. **rotates the DK once** (a ceremony with the RK), so two DK versions protect data;
+2. deletes the WK and confirms that reads fail closed;
+3. recovers with the RK **only** (the test process has no access to the old WK);
+4. installs a new WK;
+5. checks that **both** DK versions, and the IK and LK, were recovered;
+6. runs the full authentication sweep (100%);
+7. checks that the canary decrypts, the email sign-in lookup still works, and the audit chain verifies;
+8. recovers an **older synthetic backup** the same way.
+
+Further cases:
+
+- recovery with a wrong RK (one character changed, or a different key) is refused at the KCV check and changes nothing;
+- creating a key version without the RK is refused, and a version lacking its RK copy is reported as critical (mutation check: remove the RK write and the test fails);
+- a corrupted RK-wrapped copy is detected;
+- with both the WK and the RK removed, the test asserts the archive is unreadable and that the tooling **says so** rather than claiming success.
+
+## 11. Exports and backups
+
+**Exports** (memory, life):
+
+**Encrypted by default (decision 9):**
+
+- The ordinary export is `{format: "evie-encrypted-export", kdf: "PBKDF2-SHA256", iterations: ≥600000, salt, nonce, ciphertext}`, encrypted with AES-256-GCM.
+- The key comes from an **export passphrase** the owner chooses at export time.
+- **Independent of the server's keys,** so an export can be opened anywhere.
+- The integrity checksum stays inside the encrypted content.
+
+**Plaintext export: only by an explicit owner action.**
+
+- It is never the default and never offered as a shortcut.
+- It is a separate, clearly labelled control. The owner must:
+  - read a **warning** that the file will contain the archive in readable form, and that anyone who obtains the file can read everything in it, permanently;
+  - **confirm** by typing a confirmation phrase;
+  - have entered their password within the last 10 minutes.
+- It is **audited** with its format (`memory.exported`, `format: "plaintext"`) and counts only.
+- The file name is marked (`…-PLAINTEXT.json`), and the response is `no-store`.
+
+**Planned tests (stage 6):**
+
+- the default export is encrypted;
+- a plaintext export without the confirmation, or without a recent password, is refused;
+- the audit entry records the format.
+
+**Backups:**
+
+- A database backup contains ciphertext, wrapped keys and readable metadata.
+- **Keys are never inside:** the WK lives in the secret store with an offline backup; the RK lives on paper.
+- The deletion journal is backed up **separately** (section 12).
+- Restoring requires the key versions the backup uses (section 14).
+
+## 12. Deletion journal (decision 5: a separate append-only store)
+
+**Purpose.** A backup restored after a deletion would bring deleted records back. The journal lets the restore procedure re-apply every deletion made after the backup was taken.
+
+**Separation:**
+
+| Host | Where the journal lives |
+|---|---|
+| Self-hosted Node | A separate SQLite file in a different directory |
+| Workers | A separate D1 database binding (**unverified**) |
+
+In both cases it is **never** inside the primary database or its backups, and it is backed up on its own schedule (it is small).
+
+**Entry** (the minimum needed):
+
+| Field | Content |
+|---|---|
+| `seq` | Its position in the journal |
+| `entry_id` | Random |
+| `kind` | `memory`, `memory_candidate`, `life_entity`, `life_link`, `conversation`, `preference`, `integration_record`, `integration_records_provider` |
+| `record_id` | The deleted record's id |
+| `owner_id` | The owner |
+| `phase` | `intent` or `committed` |
+| `deleted_at` | When |
+| `prev_mac` | The previous entry's MAC |
+| `key_version` | The journal key that signed it |
+| `mac` | Its own MAC |
+
+**No content, no titles, and no hashes of content.**
+
+**Integrity:**
+
+- Each entry's `mac = HMAC(DELETION_JOURNAL_KEYS[key_version], canonical entry)`, chained to the previous entry, with a protected head. This is the same construction as the F2.5 audit chain, with **its own key set**, separate from `AUDIT_KEYS` and the encryption keys.
+- Verification walks the chain and reports codes and positions only: `mac_invalid`, `sequence_gap`, `head_mismatch`, `unknown_key_version`.
+
+**Write order (write-ahead):**
+
+1. Append `intent`.
+2. Perform the deletion in the primary database (its own audited batch).
+3. Append `committed`.
+
+**Deletion is refused (decision 10)** whenever the journal:
+
+- is **unavailable**: it cannot be opened, or the append fails; or
+- **fails integrity verification.**
+
+This fails closed: a deletion that is not journaled could come back after a restore. Re-applying an `intent` whose deletion never happened is safe, because the owner asked for it.
+
+**Verification before each deletion.** Before step 1, the journal's head and its newest entry are checked (MAC and sequence), as the audit chain is checked before each audit write. Any failure refuses the deletion with `503 deletion_journal_unavailable` or `deletion_journal_integrity_failed`, and the record stays as it was. A **full** chain verification runs at startup and on demand; a failure there also refuses all deletions until resolved.
+
+**What still works.** Only deletion and other erasures (deleting, and rejecting a memory candidate, which erases it) are blocked. Excluding a record from recall, reading and exporting still work, so the owner can hide something while the journal is repaired. The owner sees a clear message saying that deletion is paused, and why.
+
+**Planned tests (stage 6):**
+
+- journal missing: deletion refused, record unchanged;
+- journal tampered (an entry or the head): deletion refused;
+- journal healthy again: deletion works, with `intent` and `committed` written in order;
+- a crash between the steps leaves an `intent` that a restore re-applies.
+
+**Recovery procedures:**
+
+| Situation | What to do |
+|---|---|
+| **Journal verification fails** | Stop. Do not restore or delete until investigated. Preserve the file as evidence. |
+| **Journal lost** | Rebuild a new chain from the primary database's tombstones and `memory.deleted`-style audit entries, marked `rebuilt` with the rebuild time. Deletions made *after* the last primary backup **and** lost with the journal cannot be reconstructed. Restore the journal from its own backup when possible. |
+| **Journal backup older than the primary backup** | Restore is allowed only after the owner confirms the gap. This is reported, never assumed safe. |
+
+## 13. Migration and rollback
+
+**Principle:** nothing is destroyed until the owner commits. After the commit, recovery is **forward only**.
+
+### Before commitment (reversible)
+
+1. **Preconditions:**
+   - WK installed and verified;
+   - DK, IK and LK generated and wrapped;
+   - the RK generated, written down and **confirmed by re-entry**;
+   - the deletion journal running and verified;
+   - the audit chain verified;
+   - a **pre-migration backup** taken (plaintext: see step 6).
+2. **Additive schema:**
+   - new `*_ct` (ciphertext) and `*_mac` (keyed hash) columns next to the existing ones;
+   - a `content_keys` table and a `migration_progress` checkpoint table.
+   - Nothing is dropped and no existing rule is relaxed.
+3. **Dual write:** new writes store both the plaintext column and its ciphertext and keyed hash (stage 3), so the copies stay in step during the migration.
+4. **Backfill in batches:**
+   - each batch reads rows, encrypts each value with a fresh nonce, and writes `*_ct` and `*_mac` **only where they are still empty and the row has not changed since it was read** (version or `updated_at` compared in the same statement);
+   - the checkpoint is stored with the batch;
+   - **interruption is safe:** a batch is atomic, and re-running resumes from the checkpoint and skips finished rows;
+   - erased records (**T**) are skipped: there is nothing to encrypt, and nothing is ever recreated.
+5. **Verify:**
+   - **every** row's ciphertext is decrypted in memory and compared with its plaintext column;
+   - every keyed hash is recomputed;
+   - row counts per table are compared;
+   - duplicate and conflict detection are run both ways and must give identical results;
+   - a fixed set of synthetic searches must return identical results both ways;
+   - the audit chain must still verify.
+   - **Any mismatch stops the migration with the plaintext untouched,** and the report lists row ids only.
+6. **Rollback** (any time before commit): switch reads back to the plaintext columns and clear the `*_ct` and `*_mac` columns. **No data is lost,** because the plaintext was never modified. The pre-migration backup remains the last-resort rollback point **until** commit.
+
+### Commitment (irreversible)
+
+7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.
+8. **Clear plaintext:**
+   - a reviewed migration replaces the plaintext-dependent database rules;
+   - it allows a plaintext column to be cleared **only** where verified ciphertext exists and the state is committed;
+   - it rebuilds the tables whose length checks conflict (for example `operator_sandbox_items.title`), preserving ids and recreating every trigger, verified against the pre-rebuild trigger list;
+   - plaintext columns are cleared; the `search_text` copies and unkeyed hashes are removed (**X**).
+9. **Purge remnants:**
+   - `PRAGMA secure_delete = ON` (and kept on for all future deletions);
+   - `PRAGMA wal_checkpoint(TRUNCATE)`;
+   - `VACUUM INTO` a new file, verify it, then swap atomically;
+   - destroy the pre-migration backup and every earlier backup and export, from an inventory the owner confirms.
+   - **Cloudflare D1 caveat:** D1's point-in-time recovery ("Time Travel") keeps earlier states for a plan-dependent window (reportedly up to 30 days; unverified), so plaintext stays recoverable from D1 for that window. EVIE cannot purge it, and this is **unverified**.
+10. **Post-commit check:** synthetic marker strings planted before the migration must occur **nowhere** in the database file, the WAL or a fresh backup (a byte scan).
+
+### After commitment
+
+- **Ordinary rollback never restores plaintext.** Pre-commit backups are destroyed at step 9. If one survives, it must not be restored for use. Restoring it would mean running the migration again before anything else.
+- **Erased records never come back:** tombstones stay **T**, and every restore re-applies the deletion journal (section 14).
+- **Recovery is forward:**
+  - a failed decryption is an integrity incident, handled by recovering keys (section 10) or restoring an **encrypted** backup;
+  - it is never handled by switching back to plaintext.
+
+## 14. Restoring a backup after encryption (forward recovery)
+
+The restore is refused at the first failed step:
+
+1. **Keys:** every DK, IK and LK version the backup names unwraps under the configured WK (or under the RK, section 10), and matches its key-check value.
+2. **Audit chain:** `verifyAuditChain()` reports `verified`. Note which head was restored and when, outside the database (an older consistent backup also verifies; AUDIT.md).
+3. **Deletion journal:** it verifies, then **every entry after the backup's time, and every `intent` entry, is re-applied** before the database is used. Journal gaps are reported (section 12).
+4. **Encryption state:** the backup must be in the committed state. A pre-commit (plaintext) backup is not restored for use.
+5. **Sessions and devices:** sign out everywhere and revoke trusted devices (RUNBOOKS.md, runbook 3). The backup may revive revoked sessions.
+6. **Authentication sweep:** every encrypted field authenticates (counts only).
+
+## 15. Key lifecycle
+
+| Stage | Design |
+|---|---|
+| **Generation** | All keys from `crypto.getRandomValues` (256 bits), by host-side commands. Never derived from passwords, recovery codes or other keys (except the future passphrase option and export passphrases, by PBKDF2). |
+| **Versioning** | Every key has a version. Every ciphertext, wrapped key and keyed hash names the version it used. |
+| **WK rotation** | Add the new WK first (`w2:<new>,w1:<old>`), re-wrap the DK, IK and LK (fresh nonces, verified by KCV), then retire the old WK when nothing names it. **No data is re-encrypted.** This is also the path to passphrase wrapping. |
+| **DK rotation** | A host ceremony with the RK (section 10), so the new version has its RK copy from the start. Triggered by the nonce ceiling (2²⁸ encryptions), age (12 months) or compromise. New writes use the new DK; a resumable job re-encrypts old values (fresh nonces). Retiring a DK still in use is refused (report counts per version). |
+| **IK and LK rotation** | A host ceremony with the RK, like the DK. Then recompute every keyed hash by decrypting and re-hashing. While it runs, lookups try the new version, then the previous one; the email lookup always does. |
+| **RK replacement** | Generate a new RK, wrap, verify by re-entry, delete the old wrapped copies, destroy the old paper. Old backups keep the old RK copies (section 10). |
+| **Revocation** | A retired key version is removed from configuration only when the report shows zero dependants. **A compromised key is revoked at once** (below), accepting the work that follows. |
+| **Device loss** | No encryption key is held on devices (decision 1). Device loss is handled by session and device revocation only. |
+| **Backup compatibility** | A backup is readable only with the key versions it names (or the RK). **Keep every WK version that ever wrapped keys in any retained backup** (offline), or keep the RK. The key report lists which versions retained backups need, recorded at backup time outside the database. |
+| **Compromise response** | (1) Add a new WK and re-wrap; (2) generate a new DK, IK and LK and re-encrypt and re-hash everything; (3) replace the RK; (4) retire the compromised versions; (5) treat **every existing copy** (backups, exports, D1 history) as exposed, and destroy or re-encrypt them; (6) audit each step; (7) RUNBOOKS.md, runbook 5. |
+
+## 16. Implementation stages
+
+Each stage is **independently verifiable:** it has its own tests and passes the full suite (API, web, browser, typecheck, build, asset check, secret scan) before the next starts. **No stage starts until the owner approves this design.** Decision 2 must also be settled before real data is used.
+
+| Stage | Scope | Verified by |
+|---|---|---|
+| **1. Core encryption and key configuration** | The value and wrap formats, AES-GCM with associated data, the key hierarchy, KCVs and the canary, `CONTENT_WRAP_KEYS` parsing with cross-subsystem separation, and the key report. No data changes. | Round trip; wrong key, wrong version, tampered nonce, tag or ciphertext, swapped row, column, record version or owner all rejected; nonce tests (section 5); startup refuses reuse; no key value in logs or responses. |
+| **2. Keyed hashes for new records** | Owner-scoped IK and LK; the canonical email function and keyed lookup (section 8a); v2 hashes for exchange requests, imported content, action payloads and approvals; keyed hashes for memory duplicates and conflicts, and the email lookup. Audit entries record v2 hashes. Legacy audit entries are untouched. | Same duplicate, conflict, idempotency and approval behaviour as today; the email test cases in section 8a; no unkeyed content hash written by new code (scan); legacy audit verifies. |
+| **3. Encryption of new writes** | Store-layer encryption for every **E** field in section 8, reading both forms (plaintext and `enc:v1:`), with dual-write for the migration. | Per-domain round trips; owner isolation; decryption failure is an integrity error, never empty content; F4 sync and idempotency, F5 rights, F6 history, F8 provenance and F9 lifecycle suites unchanged. |
+| **4. Encrypted in-memory search** | Decrypt-and-match with the section 7 limits, `limited` flags and time budget; recall uses the same path; `search_text` no longer read. | Identical results to today on a synthetic corpus; limits and flags; no plaintext persisted (database scan). |
+| **5. Existing-data migration** | Section 13, steps 1 to 6 (reversible part), then commit, clear and purge after owner approval. | Interruption at every step and resume; mismatch stops with plaintext intact; rollback before commit loses nothing; after commit, marker strings absent from the database, WAL and backup; erased records stay erased. |
+| **6. Encrypted exports and the deletion journal** | Passphrase-encrypted exports; the separate journal with `DELETION_JOURNAL_KEYS`, write-ahead order and fail-closed deletion. | Export opens with the passphrase only; wrong passphrase and tampered export rejected; plaintext export only with warning, confirmation and a recent password; journal tamper and gap detection; deletion refused when the journal is unavailable or fails verification. |
+| **7. Recovery, rotation and re-wrapping** | RK generation, confirmation and drill; recovery with the RK alone; the RK-copy invariant and the key-version ceremony; WK, DK, IK and LK rotation jobs; the compromise procedure. | The full synthetic recovery test (section 10), across several DK versions; no key version without an RK copy; rotation is resumable and refuses to retire keys in use; both-keys-lost is reported as unrecoverable. |
+| **8. Backup and restore verification** | The section 14 procedure as host commands and a runbook. | Restore of an encrypted synthetic backup with journal re-application: deleted records do not come back; missing key version refused; tampered journal refused; pre-commit backup refused for use. |
+| **9. Documentation and final security tests** | Docs and runbooks updated; an end-to-end security pass. | No plaintext in logs, errors, notifications, audit metadata or exports; key separation; the full suite; a byte scan of the database and backups. |
+
+**Test plan coverage** (all with synthetic data):
+
+| Requirement | Stages |
+|---|---|
+| Encryption and decryption | 1, 3 |
+| Wrong key rejected | 1, 7 |
+| Tampered ciphertext rejected | 1 |
+| Key rotation | 7 |
+| Recovery | 7 |
+| Interrupted migration | 5 |
+| Data integrity (counts, sweeps, canary) | 5, 7, 8 |
+| Owner isolation (associated data binds the owner) | 1, 3 |
+| Export and deletion compatibility | 6, 8 |
+| Search behaviour | 4 |
+
+## 17. Open questions and risks
+
+**Unresolved decisions:**
+
+| Question | Notes |
+|---|---|
+| **Production key storage** (decision 2) | Blocked on the hosting decision. **Real data must not be stored until it is settled.** |
+
+**Risks:**
+
+| Risk | Detail |
+|---|---|
+| **Server-held key (decision 1)** | A compromised running host, or its secret store, exposes everything. So does the database together with the WK. |
+| **The recovery key is as powerful as the wrapping key** | Its paper copies must be guarded like the archive. |
+| **Losing both the WK and the RK destroys the archive permanently** | So does losing the backups' key versions. |
+| **Readable metadata** | Event dates, record times, categories and statuses, the relationship graph's shape and approximate lengths remain visible to anyone with a database copy (decisions 7 and 8). |
+| **Pre-commit plaintext** | The pre-migration backup is plaintext until destroyed at commit. D1 point-in-time history keeps plaintext for a plan-dependent window (reportedly up to 30 days; unverified); EVIE cannot purge it. |
+| **Legacy audit entries** | They keep unkeyed payload hashes permanently (synthetic data only; never rewritten). |
+| **Random nonces are probabilistic** | Collisions are extremely unlikely, not impossible. The risk is bounded by the rotation threshold (section 5). |
+| **Fail-closed deletion** | A journal outage blocks deletions (decision 10). It is safe, but the owner cannot delete until the journal is repaired. |
+| **The RK is needed for every new key version** | Key rotation cannot run unattended. If the RK is lost, no new DK version can be created safely until the RK is replaced (which needs the WK). |
+| **Workers CPU limits** | Decrypt-and-search, migration batches and passphrase derivation may not fit (unverified). Search option (b) may need revisiting on Workers. |
+| **Email normalisation** | Today's ASCII-only matching is kept exactly (section 8a). Non-ASCII addresses stay unsupported, as today; supporting them later would be a separate decision. |
+| **Table rebuilds at commit** | They re-create triggers and constraints, and must be tested against the full trigger list. |
+| **Copies outside EVIE's control** | Old backups and exports are protected only if the owner destroys or re-encrypts them. |
