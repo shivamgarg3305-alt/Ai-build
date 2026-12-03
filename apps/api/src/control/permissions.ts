@@ -7,7 +7,7 @@
 // Every check reads the database at the moment of the check (no cache), so a change takes effect immediately. Every
 // change bumps the row's version, and approvals record the versions they relied on, so any change after an approval
 // invalidates it. Changes are written in ONE batch with their audit-chain entry (F2.5): no change without its record.
-import { CAPABILITIES, PERMISSION_RESOURCES, type Capability, type Permission, type PermissionResource } from '@assistant/shared';
+import { CAPABILITIES, PERMISSION_RESOURCES, parseIntegrationResource, type Capability, type Permission, type PermissionResource } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import type { Database } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
@@ -32,13 +32,18 @@ interface Row {
 
 const isCapability = (value: string): value is Capability => (CAPABILITIES as readonly string[]).includes(value);
 const isResource = (value: string): value is PermissionResource => (PERMISSION_RESOURCES as readonly string[]).includes(value);
+/**
+ * F8: an integration scope is a resource too, named exactly (`integration.<provider>.<scope>`) and only when the
+ * catalogue defines it. There is still no wildcard: `integration.*` or an unknown provider or scope is denied.
+ */
+const isKnownResource = (value: string) => isResource(value) || parseIntegrationResource(value) !== null;
 
 export const permissionDenied = (capability: string, resource: string) =>
   new AppError(403, 'permission_denied', `EVIE does not have the "${capability}" permission for ${resource}. The owner can grant it in Settings.`, { capability, resource });
 
 /** The enabled grant, or null (deny). Unknown capabilities and resources are always denied. */
 export async function findEnabledPermission(db: Database, userId: string, capability: string, resource: string): Promise<PermissionRef | null> {
-  if (!isCapability(capability) || !isResource(resource)) return null;
+  if (!isCapability(capability) || !isKnownResource(resource)) return null;
   const row = await db.first<{ id: string; version: number }>(
     "SELECT id, version FROM owner_permissions WHERE user_id = ? AND capability = ? AND resource = ? AND state = 'enabled'",
     [userId, capability, resource],
@@ -53,10 +58,10 @@ export async function requirePermission(db: Database, userId: string, capability
   return found;
 }
 
-/** The owner's live (not revoked) grants. */
+/** The owner's live (not revoked) grants for EVIE's own resources. Integration grants are listed per integration (F8). */
 export async function listPermissions(db: Database, userId: string): Promise<Permission[]> {
   const rows = await db.all<Row>(
-    "SELECT id, capability, resource, state, version, updated_at FROM owner_permissions WHERE user_id = ? AND state <> 'revoked' ORDER BY resource, capability",
+    "SELECT id, capability, resource, state, version, updated_at FROM owner_permissions WHERE user_id = ? AND state <> 'revoked' AND resource NOT LIKE 'integration.%' ORDER BY resource, capability",
     [userId],
   );
   return rows.map((r) => ({ id: r.id, capability: r.capability, resource: r.resource, state: r.state as 'enabled' | 'disabled', version: r.version, updatedAt: r.updated_at }));
@@ -70,10 +75,11 @@ export async function setPermission(
   db: Database,
   auditKeys: readonly SessionKey[],
   userId: string,
-  input: { capability: Capability; resource: PermissionResource; state: 'enabled' | 'disabled' },
+  input: { capability: Capability; resource: PermissionResource | `integration.${string}`; state: 'enabled' | 'disabled' },
   now: Date,
   forcedOff: readonly EmergencySwitchName[] = [],
-): Promise<{ permission: Permission; changed: boolean }> {
+): Promise<{ permission: GrantInfo; changed: boolean }> {
+  if (!isCapability(input.capability) || !isKnownResource(input.resource)) throw permissionDenied(input.capability, input.resource);
   const ts = now.toISOString();
   // F2.7: granting or re-enabling can be frozen by the emergency switch. Disabling and revoking never can.
   const granting = input.state === 'enabled';
@@ -161,5 +167,8 @@ export async function revokePermission(db: Database, auditKeys: readonly Session
   });
   return auditId !== null && (await db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId])) !== null;
 }
+
+/** A grant as returned by setPermission: an F2.6 resource, or an exact integration resource (F8). */
+export type GrantInfo = Omit<Permission, 'resource'> & { resource: string };
 
 const permissionConflict = () => new AppError(409, 'permission_conflict', 'This permission was changed by another request. Reload and try again.');

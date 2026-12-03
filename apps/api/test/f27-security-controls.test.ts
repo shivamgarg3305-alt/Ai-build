@@ -198,17 +198,24 @@ describe('F2.7 emergency switches are enforced on the server', () => {
     expect((await ctx.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM trusted_devices'))!.n).toBe(before);
   });
 
-  it('integrations and recording do not exist: they are off and cannot be turned on, by the API or the database', async () => {
+  it('recording does not exist: it is off and cannot be turned on, by the API or the database', async () => {
     const ctx = await setup();
-    for (const name of ['integrations', 'recording']) {
-      const res = await ctx.setSwitch(name, true);
-      expect(res.status).toBe(409);
-      expect((await errorOf(res)).code).toBe('capability_unavailable');
-    }
-    await expect(ctx.db.run("UPDATE emergency_switches SET enabled = 1, version = version + 1 WHERE name = 'integrations'")).rejects.toThrow(/CHECK/);
+    const res = await ctx.setSwitch('recording', true);
+    expect(res.status).toBe(409);
+    expect((await errorOf(res)).code).toBe('capability_unavailable');
+    await expect(ctx.db.run("UPDATE emergency_switches SET enabled = 1, version = version + 1 WHERE name = 'recording'")).rejects.toThrow(/CHECK/);
     await expect(ctx.db.run("UPDATE emergency_switches SET enabled = 1, available = 1, version = version + 1 WHERE name = 'recording'")).rejects.toThrow(/switch_protected/);
     await expect(ctx.db.run("INSERT INTO emergency_switches (name, enabled, available, version, updated_at) VALUES ('ai_responses', 1, 1, 1, 'now')")).rejects.toThrow(/switch_protected/);
     await expect(ctx.db.run('DELETE FROM emergency_switches')).rejects.toThrow(/switch_protected/);
+  });
+
+  it('integrations (F8, local mock providers only) is available but OFF until the owner turns it on; availability cannot be changed', async () => {
+    const ctx = await setup();
+    const row = await ctx.db.first<{ enabled: number; available: number }>("SELECT enabled, available FROM emergency_switches WHERE name = 'integrations'");
+    expect(row).toEqual({ enabled: 0, available: 1 });
+    await expect(ctx.db.run("UPDATE emergency_switches SET available = 0, version = version + 1, enabled = 1 WHERE name = 'integrations'")).rejects.toThrow(/switch_protected|CHECK/);
+    expect((await ctx.setSwitch('integrations', true)).status).toBe(200);
+    expect((await ctx.setSwitch('integrations', false)).status).toBe(200);
   });
 });
 

@@ -845,3 +845,211 @@ export const lifeExportSchema = z.object({
   sha256: z.string(),
 });
 export type LifeExport = z.infer<typeof lifeExportSchema>;
+
+// ---- Integrations (F8) --------------------------------------------------------------------------------------------
+/**
+ * The integration catalogue. F8 has LOCAL MOCK PROVIDERS ONLY: no real account, network or external service. Each
+ * provider declares its scopes and, per scope, the capabilities that can be granted; anything not declared is refused.
+ * No provider supports `execute` in F8: the boundary exists, but nothing can be executed.
+ */
+export const INTEGRATION_PROVIDERS = ['mock_calendar', 'mock_notes'] as const;
+export type IntegrationProviderId = (typeof INTEGRATION_PROVIDERS)[number];
+export const INTEGRATION_CAPABILITIES = ['read', 'analyse', 'prepare', 'execute'] as const;
+export type IntegrationCapability = (typeof INTEGRATION_CAPABILITIES)[number];
+
+export interface IntegrationScopeDefinition {
+  id: string;
+  label: string;
+  /** Capabilities that can be granted for this scope. `execute` is never grantable in F8. */
+  grantable: readonly IntegrationCapability[];
+}
+export interface IntegrationProviderDefinition {
+  id: IntegrationProviderId;
+  label: string;
+  description: string;
+  kind: 'mock';
+  scopes: readonly IntegrationScopeDefinition[];
+}
+
+export const INTEGRATION_CATALOGUE: readonly IntegrationProviderDefinition[] = [
+  {
+    id: 'mock_calendar',
+    label: 'Mock calendar (synthetic)',
+    description: 'A local stand-in for a calendar service. It returns synthetic events only and never contacts any network.',
+    kind: 'mock',
+    scopes: [{ id: 'events', label: 'Calendar events', grantable: ['read', 'analyse', 'prepare'] }],
+  },
+  {
+    id: 'mock_notes',
+    label: 'Mock notes (synthetic)',
+    description: 'A local stand-in for a notes service. It returns synthetic notes only and never contacts any network.',
+    kind: 'mock',
+    scopes: [{ id: 'notes', label: 'Notes', grantable: ['read', 'analyse'] }],
+  },
+];
+
+/** The F2.6 permission resource for one provider scope, e.g. `integration.mock_calendar.events`. Never a wildcard. */
+export const integrationResource = (provider: IntegrationProviderId, scope: string) => `integration.${provider}.${scope}`;
+/** The provider and scope of an integration resource, or null when it is not one the catalogue defines. */
+export function parseIntegrationResource(resource: string): { provider: IntegrationProviderId; scope: string } | null {
+  const match = /^integration\.([a-z_]+)\.([a-z_]+)$/.exec(resource);
+  if (!match) return null;
+  const def = INTEGRATION_CATALOGUE.find((p) => p.id === match[1]);
+  return def && def.scopes.some((s) => s.id === match[2]) ? { provider: def.id, scope: match[2]! } : null;
+}
+
+export const INTEGRATION_STATUSES = ['disconnected', 'connected', 'expired', 'error'] as const;
+export type IntegrationStatus = (typeof INTEGRATION_STATUSES)[number];
+
+export const integrationGrantSchema = z.object({
+  id: z.string(),
+  scope: z.string(),
+  capability: z.enum(INTEGRATION_CAPABILITIES),
+  state: z.enum(['enabled', 'disabled']),
+  version: z.number().int().positive(),
+  updatedAt: z.string(),
+});
+export type IntegrationGrant = z.infer<typeof integrationGrantSchema>;
+
+export const integrationSchema = z.object({
+  provider: z.enum(INTEGRATION_PROVIDERS),
+  label: z.string(),
+  description: z.string(),
+  kind: z.literal('mock'),
+  scopes: z.array(z.object({ id: z.string(), label: z.string(), grantable: z.array(z.enum(INTEGRATION_CAPABILITIES)) })),
+  status: z.enum(INTEGRATION_STATUSES),
+  /** Never the credential: an opaque reference's fingerprint, and when it expires. */
+  credential: z.object({ fingerprint: z.string(), expiresAt: z.string() }).nullable(),
+  connectionId: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  connectedAt: z.string().nullable(),
+  lastCheckedAt: z.string().nullable(),
+  lastImportAt: z.string().nullable(),
+  grants: z.array(integrationGrantSchema),
+  records: z.object({ available: z.number().int().nonnegative(), quarantined: z.number().int().nonnegative(), deleted: z.number().int().nonnegative() }),
+});
+export type IntegrationInfo = z.infer<typeof integrationSchema>;
+export const integrationsResponseSchema = z.object({
+  /** The `integrations` emergency switch: off means nothing integration-related can run. */
+  enabled: z.boolean(),
+  integrations: z.array(integrationSchema),
+});
+export type IntegrationsResponse = z.infer<typeof integrationsResponseSchema>;
+export const integrationResponseSchema = z.object({ integration: integrationSchema });
+
+export const setIntegrationGrantRequestSchema = z.strictObject({
+  scope: z.string().regex(/^[a-z_]{1,32}$/),
+  capability: z.enum(INTEGRATION_CAPABILITIES),
+  state: z.enum(['enabled', 'disabled']),
+});
+export const importRequestSchema = z.strictObject({ scope: z.string().regex(/^[a-z_]{1,32}$/) });
+export const importResultSchema = z.object({
+  imported: z.number().int().nonnegative(),
+  unchanged: z.number().int().nonnegative(),
+  updated: z.number().int().nonnegative(),
+  quarantined: z.number().int().nonnegative(),
+  skippedDeleted: z.number().int().nonnegative(),
+  retrievedAt: z.string(),
+});
+export type ImportResult = z.infer<typeof importResultSchema>;
+/** Demonstration only (mock providers): make the provider expire or reject the current credential. */
+export const simulateRequestSchema = z.strictObject({ condition: z.enum(['expire', 'invalidate']) });
+export const prepareRequestSchema = z.strictObject({ scope: z.string().regex(/^[a-z_]{1,32}$/), recordId: z.string().min(1).max(100) });
+
+/**
+ * An imported record: DATA from an external source, never an owner-stated fact. It keeps its source and retrieval
+ * date, is screened as untrusted content, never becomes a memory or a life record by itself, and can be excluded or
+ * erased by the owner.
+ */
+export const importedRecordSchema = z.object({
+  id: z.string(),
+  provider: z.enum(INTEGRATION_PROVIDERS),
+  scope: z.string(),
+  kind: z.enum(['event', 'note']),
+  title: z.string(),
+  body: z.string(),
+  occurredAt: z.string().nullable(),
+  status: z.enum(['available', 'superseded', 'deleted']),
+  excluded: z.boolean(),
+  screening: z.enum(['clean', 'quarantined']),
+  /** Why it was quarantined (a rule id), never the matched text. */
+  screeningRule: z.string().nullable(),
+  provenance: z.object({
+    classification: z.literal('imported'),
+    source: z.string(),
+    externalId: z.string(),
+    connectionId: z.string(),
+    retrievedAt: z.string(),
+    contentSha256: z.string().nullable(),
+    supersedes: z.string().nullable(),
+  }),
+  memoryId: z.string().nullable(),
+});
+export type ImportedRecord = z.infer<typeof importedRecordSchema>;
+export const importedRecordsResponseSchema = z.object({ records: z.array(importedRecordSchema) });
+export const recordExclusionRequestSchema = z.strictObject({ excluded: z.boolean() });
+export const proposeMemoryRequestSchema = z.strictObject({ category: z.enum(MEMORY_CATEGORIES) });
+
+export const integrationAnalysisSchema = z.object({
+  provider: z.enum(INTEGRATION_PROVIDERS),
+  scope: z.string(),
+  generatedAt: z.string(),
+  /** Deterministic counts only; no AI. Excluded, deleted and quarantined records are not analysed. */
+  analysed: z.number().int().nonnegative(),
+  notAnalysed: z.object({ excluded: z.number().int().nonnegative(), quarantined: z.number().int().nonnegative() }),
+  byMonth: z.array(z.object({ month: z.string(), count: z.number().int().nonnegative() })),
+  nextSevenDays: z.number().int().nonnegative(),
+  undated: z.number().int().nonnegative(),
+});
+export type IntegrationAnalysis = z.infer<typeof integrationAnalysisSchema>;
+export const preparedItemSchema = z.object({
+  summary: z.string(),
+  /** A prepared item is a preview. It is never sent, and nothing can execute it in F8. */
+  executable: z.literal(false),
+  reason: z.string(),
+});
+
+// ---- Notifications (F8) -------------------------------------------------------------------------------------------
+export const NOTIFICATION_CATEGORIES = ['security', 'integration', 'memory', 'life', 'system'] as const;
+export type NotificationCategory = (typeof NOTIFICATION_CATEGORIES)[number];
+export const NOTIFICATION_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
+export type NotificationPriority = (typeof NOTIFICATION_PRIORITIES)[number];
+
+export const notificationSchema = z.object({
+  id: z.string(),
+  category: z.enum(NOTIFICATION_CATEGORIES),
+  priority: z.enum(NOTIFICATION_PRIORITIES),
+  title: z.string(),
+  body: z.string(),
+  /** Why it has this priority, in plain words. */
+  reason: z.string(),
+  /** How it was delivered: at once, held until quiet hours ended, or kept in history only because of a preference. */
+  delivery: z.enum(['immediate', 'quiet_hours', 'preference']),
+  deliveryNote: z.string(),
+  source: z.object({ type: z.enum(['system', 'security', 'integration', 'memory', 'life']), ref: z.string().nullable(), signal: z.string() }),
+  occurrences: z.number().int().positive(),
+  visible: z.boolean(),
+  read: z.boolean(),
+  snoozedUntil: z.string().nullable(),
+  dismissed: z.boolean(),
+  deliverAt: z.string(),
+  createdAt: z.string(),
+  lastOccurredAt: z.string(),
+});
+export type NotificationInfo = z.infer<typeof notificationSchema>;
+export const notificationsResponseSchema = z.object({ notifications: z.array(notificationSchema), unread: z.number().int().nonnegative() });
+
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+export const notificationPreferencesSchema = z.strictObject({
+  quietHours: z.strictObject({ start: hhmm, end: hhmm, timeZone: z.string().min(1).max(64) }).nullable(),
+  /** Per category: shown at all, and the lowest priority shown. Security is always shown from `high` up. */
+  categories: z.strictObject(
+    Object.fromEntries(NOTIFICATION_CATEGORIES.map((c) => [c, z.strictObject({ enabled: z.boolean(), minimumPriority: z.enum(NOTIFICATION_PRIORITIES) })])) as Record<
+      NotificationCategory,
+      z.ZodObject<{ enabled: z.ZodBoolean; minimumPriority: z.ZodEnum<{ low: 'low'; normal: 'normal'; high: 'high'; urgent: 'urgent' }> }>
+    >,
+  ),
+});
+export type NotificationPreferences = z.infer<typeof notificationPreferencesSchema>;
+export const notificationPreferencesResponseSchema = z.object({ preferences: notificationPreferencesSchema, version: z.number().int().nonnegative() });
+export const snoozeRequestSchema = z.strictObject({ minutes: z.number().int().min(5).max(10080) });

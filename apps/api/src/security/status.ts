@@ -98,7 +98,8 @@ export async function securityStatus(db: Database, config: AppConfig, ownerId: s
   for (const s of switches) {
     if (!s.available) continue;
     if (s.forcedOff) warn('info', 'switch_forced_off', `${s.label} is forced off by the server configuration (EMERGENCY_DISABLE).`);
-    else if (!s.active) warn('info', 'switch_off', `${s.label} is switched off.`);
+    // F8: integrations is an opt-in capability whose normal state is off, so being off is not worth a warning.
+    else if (!s.active && s.name !== 'integrations') warn('info', 'switch_off', `${s.label} is switched off.`);
   }
 
   return {

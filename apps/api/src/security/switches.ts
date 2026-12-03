@@ -8,8 +8,10 @@
 //                       emergency must be able to reduce privileges, never be prevented from doing so.
 //   device_enrollment   no NEW trusted device is registered at sign-in. Existing trusted devices keep working (and
 //                       rotating); the owner can still sign in with the password, just without becoming trusted.
-//   integrations,       capabilities that do not exist yet: permanently off and unavailable (the database refuses to
-//   recording           turn them on).
+//   integrations        F8: the integration framework (local mock providers only). Available since migration 0016 but
+//                       OFF by default; while off, nothing connects, imports, analyses or prepares. Disconnecting,
+//                       revoking and deleting imported data always stay possible.
+//   recording           not built: permanently off and unavailable (the database refuses to turn it on).
 //
 // State lives in the database (migration 0012) and is read on every check, so a change applies to the next request.
 // Where a protected write is a batch (approval, execution claim, permission grant) the switch is ALSO checked inside
@@ -45,7 +47,7 @@ export const SWITCH_LABELS: Record<EmergencySwitchName, string> = {
   action_execution: 'Approving and running actions',
   permission_grants: 'Granting permissions',
   device_enrollment: 'Registering new trusted browsers',
-  integrations: 'External integrations (not built)',
+  integrations: 'Integrations (local mock providers only)',
   recording: 'Recording and ingestion (not built)',
 };
 

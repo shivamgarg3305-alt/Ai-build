@@ -5,8 +5,10 @@ import { assistantRoutes } from './assistant';
 import { actionRoutes, permissionRoutes } from './control';
 import { authRoutes } from './auth';
 import { healthRoutes } from './health';
+import { integrationRoutes } from './integrations';
 import { lifeRoutes } from './life';
 import { memoryRoutes } from './memory';
+import { notificationRoutes } from './notifications';
 import { securityRoutes } from './security';
 
 export function v1Routes(services: Services) {
@@ -19,5 +21,7 @@ export function v1Routes(services: Services) {
   routes.route('/security', securityRoutes(services));
   routes.route('/memories', memoryRoutes(services));
   routes.route('/life', lifeRoutes(services));
+  routes.route('/integrations', integrationRoutes(services));
+  routes.route('/notifications', notificationRoutes(services));
   return routes;
 }
