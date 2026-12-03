@@ -195,6 +195,37 @@ describe('F10.4 failure safety: abort before any change, never regenerate, the p
     await unchangedAndOldKeyValid(s, before);
   });
 
+  it('a new recovery copy that does not unwrap is detected before anything is written (verification of the new copy)', async () => {
+    // The wrap of the first key under the NEW recovery key comes out damaged (one flipped byte, as faulty hardware or a
+    // bug would leave it). Only the pre-write verification of each new copy can catch this before the commit: without
+    // it the damaged copy would be committed and the old generation replaced.
+    for (const viaCeremony of [false, true]) {
+      const s = await setup();
+      const before = await s.keyTables();
+      const realEncrypt = crypto.subtle.encrypt.bind(crypto.subtle);
+      let damaged = 0;
+      vi.spyOn(crypto.subtle, 'encrypt').mockImplementation(async (algorithm, key, data) => {
+        const out = new Uint8Array(await realEncrypt(algorithm as Parameters<typeof realEncrypt>[0], key, data as Uint8Array));
+        if (damaged === 0 && (data as Uint8Array).byteLength === 32) {
+          damaged++;
+          out[0]! ^= 0x01;
+        }
+        return out.buffer;
+      });
+      if (viaCeremony) {
+        const attempt = replaceLost(s);
+        expect(await attempt.run).toBe('replacement_failed');
+        expect(attempt.term.screen()).toMatch(/previous recovery key generation is unchanged/);
+      } else {
+        await expect(replaceLostRecoveryKey(s.ctx(), generateRecoveryKey())).rejects.toMatchObject({ code: 'authentication_failed' });
+      }
+      expect(damaged).toBe(1);
+      vi.restoreAllMocks();
+      await unchangedAndOldKeyValid(s, before);
+      expect((await s.events()).filter((e) => e.event === 'encryption.lost_recovery_key_replaced')).toEqual([]);
+    }
+  });
+
   it('concurrent replacements: exactly one commits a single new generation; a late one reports a conflict and writes nothing', async () => {
     const s = await setup();
     const a = generateRecoveryKey();

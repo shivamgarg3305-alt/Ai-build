@@ -89,6 +89,13 @@ All of these run **on the server**, in an interactive terminal: `npm run securit
 - **Older backups:** they still open with the lost key. If it could be found, treat them as exposed and destroy them.
 - **If both are lost:** if **both** the recovery key and the server wrapping key are lost, the encrypted archive cannot be recovered.
 
+**Encrypted storage (F10.5): nothing to operate yet.**
+
+- Migration 0020 only adds empty encrypted columns and the migration-state tables. The application does not use them.
+- There is no command to start a backfill, and none should be run until dual-write (stage 3) exists. See ENCRYPTION.md, F10.5.
+- Settings shows nothing for it yet.
+- If `encryption_state` is ever not `plaintext` on a real database, treat it as unexpected and stop. Rolling back clears only the new columns.
+
 ## 6a. An action needs reconciliation (F9)
 
 Tasks shows "Needs your check" when EVIE cannot tell whether an action happened (it was interrupted, or the executor failed in an unknown way). EVIE never runs it again by itself.

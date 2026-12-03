@@ -63,18 +63,85 @@ What stays the same, and what doesn't:
 - **On failure:** a failure, an interruption or a concurrent replacement writes nothing, and the previous generation stays valid.
 - **The lost key:** it stops opening the current database. **Backups made before the replacement still open with the lost key.** Treat them as exposed if it could be found.
 
+**F10.5 (implemented): encrypted-storage foundation.** This stage prepares the schema and the migration machinery. **It does not migrate any record and does not change what the application reads or writes.**
+
+*Schema (migration `0020_encrypted_storage_foundation`, additive only):*
+
+- **32 `*_ct` columns,** one next to every **E** field in section 8. Each has a format constraint (`NULL` or `enc:v1:…`).
+- **9 keyed-hash columns** (`users.email_lookup`, the `memories` and `integration_records` `*_mac` columns, `action_requests.payload_mac`, `action_approvals.payload_mac`, `exchange_requests.request_mac`). Each has a format constraint (`NULL` or `hmac:v1:…`).
+  - `users.email_lookup` has a partial unique index.
+  - These columns are **created but not filled**: each canonical input is defined with its consumer (stage 2). `KEYED_HASH_COLUMNS` in `src/crypto/encrypted-storage.ts` records the purpose of each.
+- **`encryption_state`**: a single protected row (no insert or delete).
+  - States: `plaintext` → `backfilling` → `verified`, and back to `plaintext` (rollback).
+  - **There is no commit state:** the database itself refuses any other value or transition.
+- **`encryption_backfill_progress`**: one checkpoint per field. It holds the last rowid done, counts, and `pending` or `done`.
+- **Six protective triggers recreated:** `action_requests_transition`, `action_approvals_consume_once`, `operator_sandbox_items_change`, `integration_connections_change`, `exchange_requests_completed_final` and `life_versions_append_only`.
+  - Each now applies its original rule unchanged **unless every original column is unchanged**. So an update that touches only the new columns is allowed, for example on an append-only or completed row.
+  - A test checks that each exemption lists **exactly** the table's original columns. No protected value can change through it.
+- **Nothing is dropped or relaxed.** There is no `DELETE`, no `UPDATE` of existing data, no `VACUUM` and no WAL operation. No plaintext search index is created.
+
+*Storage layer (`src/crypto/encrypted-storage.ts`, not imported by the application):*
+
+- **`FIELD_REGISTRY`**: each **E** field with:
+  - its ciphertext column;
+  - the columns that bind its associated data: row id, owner, and record version (the `version` column of `memories`, `memory_versions`, `life_entities` and `life_entity_versions`; none for other tables).
+- **`encryptForField` and `readEncryptedField`**: the storage-layer write and read. They use the F10.1 `encryptField` and `decryptField` with the owner's F10.2 key hierarchy. There is no second encryption implementation.
+
+*Backfill, verification and rollback* (tested, **not run against real data**):
+
+- `startBackfill`, `runBackfillBatch` and `runBackfill`:
+  - process rows in rowid order, one field at a time, in batches;
+  - write each batch's ciphertexts and its checkpoint in **one atomic batch**. The checkpoint advances only from the value the batch started at, so two concurrent runs cannot both advance it.
+- **Every value is decrypted and compared with the original before it is written.** The write lands only if:
+  - the plaintext is still identical, and
+  - the ciphertext column is still empty.
+- **Already-migrated values** (a repeated attempt) are re-verified and skipped.
+  - An existing ciphertext that does not decrypt to the current plaintext **stops the backfill**, reporting row ids only.
+  - **An existing ciphertext is never overwritten.**
+- **Rows that are not the hierarchy owner's stop the backfill.** They are never encrypted under another owner's key.
+- `NULL` and `''` (erased tombstones) are skipped.
+- `verifyBackfill` decrypts **every** ciphertext and compares it with its plaintext. It reports by row id and count only:
+  - missing, mismatched (stale) or corrupt values;
+  - unexpected values (a ciphertext on an erased row);
+  - rows belonging to another owner.
+
+  Only a clean report, with every checkpoint `done`, moves the state to `verified`. That step is audited.
+- `rollbackBackfill` (from `backfilling` or `verified`) works in one audited batch:
+  - it clears every `*_ct` column and checkpoint;
+  - it returns the state to `plaintext`;
+  - the plaintext columns are never touched.
+- **Audit events:** `encryption.backfill_started`, `encryption.backfill_verified` and `encryption.backfill_rolled_back`, with metadata only.
+
+*Recovery boundaries:*
+
+- **Pre-commit (everything in this stage):** the plaintext columns are the source of truth and are never modified.
+  - An interrupted batch writes nothing. Re-running resumes from the last checkpoint.
+  - Rollback clears only the new columns. No backup is needed to undo this stage.
+- **Post-commit:** sections 13.7 to 13.10 (commit, clearing plaintext, purge) are **not implemented**, and no code can reach them. Recovery after a commit is forward-only, as section 13 describes.
+
+*Intentionally readable fields:* everything section 8 marks **R** stays readable. That covers ids and relationships, owner ids, types and statuses, versions and revisions, timestamps, **event dates** (decision 7) and structural flags. These are needed for ordering, constraints, sync and integrity checks.
+
+*Limitations of this stage:*
+
+- **No dual-write.** If a plaintext value changes after its row is backfilled, the ciphertext goes stale.
+  - Verification reports it as `mismatched`, and the state cannot become `verified`.
+  - Stage 3 (dual-write) must close this gap before a real backfill.
+- Keyed-hash columns are not computed (stage 2).
+- Search, exports, the deletion journal and the commit and purge steps are untouched.
+- The backfill is single-owner, matching the single-owner architecture.
+
 **Still not done:**
 
-- nothing in the application uses the keys;
-- **no column is encrypted** and no data is migrated;
+- nothing in the application uses the keys or the new columns;
+- **no record is encrypted** and no data is migrated;
 - the application behaves exactly as before.
 
 Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
-- Nothing in this document has been built.
-- No key has been generated or stored.
-- No schema has changed.
+- Only the foundations above (F10.1 to F10.5) are built. Stages 2 to 9 below are not.
+- Keys exist only where an owner has run the setup ceremony. The tests use synthetic keys only.
+- The schema has gained the key tables (0018, 0019) and the empty encrypted columns and migration state (0020). No existing column has changed.
 
 This document replaces the earlier F4 to F6 drafts. It records:
 
