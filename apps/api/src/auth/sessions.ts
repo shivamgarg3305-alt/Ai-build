@@ -1,5 +1,5 @@
 import type { SessionInfo } from '@assistant/shared';
-import type { Database } from '../db/types';
+import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { AuthContext } from '../app-env';
 import type { SessionKey, SessionPolicy } from '../env';
 
@@ -102,6 +102,19 @@ interface SessionRow {
 const lastSeenMs = (row: { last_seen_at: string | null; created_at: string }) => Date.parse(row.last_seen_at ?? row.created_at);
 
 /**
+ * The effective absolute expiry: the stored expires_at, but never later than created_at + the absolute limit. This is
+ * the runtime half of R4: a session issued under the old policy (lifetimes up to 90 days) can never outlive the
+ * approved 30-day limit, even in a database where migration 0006 has not run. A rotated row keeps its predecessor's
+ * expires_at, so this can only shorten a session, never extend one.
+ */
+export function effectiveExpiryMs(row: { expires_at: string; created_at: string }, policy: SessionPolicy): number {
+  const stored = Date.parse(row.expires_at);
+  const cap = Date.parse(row.created_at) + policy.absoluteMs;
+  // An unparsable timestamp fails closed (NaN compares false everywhere, so treat it as already expired).
+  return Number.isFinite(stored) && Number.isFinite(cap) ? Math.min(stored, cap) : 0;
+}
+
+/**
  * Resolves a presented token. The token is hashed under every configured key; a stored session is accepted only if
  * its hash matched under the key named by its OWN key_version. A session whose key has been retired from the
  * configuration (or whose key_version names a key that is not configured) therefore never resolves: fail closed.
@@ -126,7 +139,7 @@ export async function resolveSession(
   const row = rows.find((r) => hashes.some((h) => h.id === r.key_version && h.hash === r.token_hash));
   if (!row) return null;
   const t = now.getTime();
-  if (Date.parse(row.expires_at) <= t || lastSeenMs(row) + policy.idleMs <= t) {
+  if (effectiveExpiryMs(row, policy) <= t || lastSeenMs(row) + policy.idleMs <= t) {
     await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
     return null;
   }
@@ -136,7 +149,7 @@ export async function resolveSession(
   }
   // A missing auth_time (a row written outside the normal paths) counts as "never re-authenticated": fail closed.
   const authTime = row.auth_time ? Date.parse(row.auth_time) : 0;
-  return { sessionId: row.id, userId: row.user_id, authTime: Number.isFinite(authTime) ? authTime : 0, expiresAt: row.expires_at };
+  return { sessionId: row.id, userId: row.user_id, authTime: Number.isFinite(authTime) ? authTime : 0, expiresAt: new Date(effectiveExpiryMs(row, policy)).toISOString() };
 }
 
 /**
@@ -155,16 +168,97 @@ export async function rotateSession(
   const token = generateToken();
   const sessionId = crypto.randomUUID();
   const ts = now.toISOString();
-  await db.batch([
-    {
-      sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
-            SELECT ?, user_id, ?, expires_at, ?, ?, ?, ?, device_label, id FROM sessions WHERE id = ? AND user_id = ?`,
-      params: [sessionId, await hashToken(current.secret, token), ts, current.id, ts, ts, old.sessionId, old.userId],
-    },
-    { sql: 'DELETE FROM sessions WHERE id = ? AND user_id = ?', params: [old.sessionId, old.userId] },
-  ]);
+  await db.batch([rotationInsert(sessionId, await hashToken(current.secret, token), current.id, ts, old, null), rotationDelete(old, null)]);
   const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
   return row ? { token, sessionId, expiresAt: row.expires_at } : null;
+}
+
+/**
+ * The rotation INSERT: a new row (new token, auth_time = now, rotated_from = the old id) copying the old row's user,
+ * device label and absolute expiry, the latter capped at the old row's created_at + 30 days (R4: SQLite compares these
+ * fixed-format ISO timestamps correctly as text). Inserts nothing if the old row is gone (revoked concurrently) or if
+ * `onlyIf` (an extra SQL condition) is false.
+ */
+function rotationInsert(
+  sessionId: string,
+  tokenHash: string,
+  keyId: string,
+  ts: string,
+  old: { sessionId: string; userId: string },
+  onlyIf: { sql: string; params: SqlValue[] } | null,
+): SqlStatement {
+  return {
+    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from)
+          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id
+          FROM sessions WHERE id = ? AND user_id = ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
+    params: [sessionId, tokenHash, ts, keyId, ts, ts, old.sessionId, old.userId, ...(onlyIf?.params ?? [])],
+  };
+}
+
+function rotationDelete(old: { sessionId: string; userId: string }, onlyIf: { sql: string; params: SqlValue[] } | null): SqlStatement {
+  return {
+    sql: `DELETE FROM sessions WHERE id = ? AND user_id = ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
+    params: [old.sessionId, old.userId, ...(onlyIf?.params ?? [])],
+  };
+}
+
+/**
+ * Whether a session that no longer exists was ROTATED (a successor row names it in rotated_from, for the same user)
+ * rather than revoked. Used only to answer a concurrent re-authentication that lost the rotation race (R2): the loser
+ * proved the password too, and the browser already holds the winner's fresh cookie. This grants nothing to the old
+ * token: the old row stays deleted, and the caller issues no cookie and performs no action.
+ */
+export async function wasRotated(db: Database, old: { sessionId: string; userId: string }): Promise<boolean> {
+  const row = await db.first<{ id: string }>('SELECT id FROM sessions WHERE rotated_from = ? AND user_id = ?', [old.sessionId, old.userId]);
+  return row !== null;
+}
+
+export type PasswordChangeOutcome =
+  | { status: 'changed'; session: NewSession; revokedOthers: number }
+  | { status: 'session_gone' }
+  | { status: 'conflict' };
+
+/**
+ * The owner's password change as ONE atomic batch (a transaction on SQLite, a D1 batch on Workers). Every statement is
+ * conditional, so the batch either does everything or nothing:
+ *   1. the password hash is replaced, only if it is still the hash that was just verified (a concurrent change wins
+ *      once) AND the current session still exists (a concurrently revoked session changes nothing);
+ *   2. the current session is rotated (new token, auth_time = now: the verified current password is the fresh proof),
+ *      only if step 1 happened;
+ *   3. every other session of the owner, including the old row, is deleted, only if step 1 happened.
+ * "Step 1 happened" is read inside the batch as `password_hash = <new hash>`: the new hash is freshly salted, so it
+ * matches only if this batch wrote it. A failure of any statement rolls back all of them (old password, old sessions).
+ */
+export async function changePasswordAtomically(
+  db: Database,
+  keys: readonly SessionKey[],
+  current: { sessionId: string; userId: string },
+  hashes: { verified: string; next: string },
+  now: Date,
+): Promise<PasswordChangeOutcome> {
+  const key = keys[0];
+  if (!key) throw new Error('no session key configured');
+  const token = generateToken();
+  const sessionId = crypto.randomUUID();
+  const ts = now.toISOString();
+  const applied = { sql: 'EXISTS (SELECT 1 FROM users WHERE id = ? AND password_hash = ?)', params: [current.userId, hashes.next] as SqlValue[] };
+  const others = await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND id <> ?', [current.userId, current.sessionId]);
+  await db.batch([
+    {
+      sql: `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ? AND password_hash = ?
+            AND EXISTS (SELECT 1 FROM sessions WHERE id = ? AND user_id = ?)`,
+      params: [hashes.next, ts, current.userId, hashes.verified, current.sessionId, current.userId],
+    },
+    rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
+    {
+      sql: `DELETE FROM sessions WHERE user_id = ? AND id <> ? AND ${applied.sql}`,
+      params: [current.userId, sessionId, ...applied.params],
+    },
+  ]);
+  const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
+  if (row) return { status: 'changed', session: { token, sessionId, expiresAt: row.expires_at }, revokedOthers: others?.n ?? 0 };
+  const stillThere = await db.first<{ id: string }>('SELECT id FROM sessions WHERE id = ?', [current.sessionId]);
+  return stillThere ? { status: 'conflict' } : { status: 'session_gone' };
 }
 
 /** The owner's active sessions (expired or idle ones are not listed), newest use first. */
@@ -175,13 +269,13 @@ export async function listSessions(db: Database, userId: string, currentSessionI
   );
   const t = now.getTime();
   return rows
-    .filter((r) => Date.parse(r.expires_at) > t && lastSeenMs(r) + policy.idleMs > t)
+    .filter((r) => effectiveExpiryMs(r, policy) > t && lastSeenMs(r) + policy.idleMs > t)
     .map((r) => ({
       id: r.id,
       deviceLabel: r.device_label ?? 'Unknown device',
       createdAt: r.created_at,
       lastSeenAt: r.last_seen_at ?? r.created_at,
-      expiresAt: r.expires_at,
+      expiresAt: new Date(effectiveExpiryMs(r, policy)).toISOString(),
       current: r.id === currentSessionId,
     }))
     .sort((a, b) => (a.current === b.current ? Date.parse(b.lastSeenAt) - Date.parse(a.lastSeenAt) : a.current ? -1 : 1));

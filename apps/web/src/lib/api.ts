@@ -61,6 +61,37 @@ interface RequestOptions<T> {
   /** Sign-in and registration are not authenticated requests. */
   auth?: boolean;
   timeoutMs?: number;
+  /** This request itself rotates the session cookie (re-authentication): a 401 from it is final. */
+  rotation?: boolean;
+  /** Internal: this is the single retry after a 401 that turned out to be stale. */
+  retried?: boolean;
+}
+
+// ---- 401 handling without false sign-outs (F2.2 review R2) -------------------------------------------------------
+// The server rotates the session token on sign-in, registration, re-authentication and password change. A request
+// that was already on its way with the OLD cookie is then refused with 401 although the browser now holds a valid new
+// cookie. Signing out on that 401 would be wrong, so a 401 is confirmed first: wait until every in-flight rotation has
+// finished (its response may still be setting the new cookie), then ask the server once. Only a confirmed 401 signs out.
+// A refused request had no effect on the server (authentication runs before any handler work), so it is retried
+// once with the browser's current cookie. No token is involved on this side at any point.
+const rotations = new Set<Promise<unknown>>();
+
+function trackRotation<T>(pending: Promise<T>): Promise<T> {
+  rotations.add(pending);
+  const done = () => void rotations.delete(pending);
+  pending.then(done, done);
+  return pending;
+}
+
+/** True only when the server confirms there is no valid session (after in-flight rotations have settled). */
+async function sessionConfirmedEnded(): Promise<boolean> {
+  await Promise.allSettled([...rotations]);
+  try {
+    const res = await fetch(`${API_PREFIX}/auth/me`, { headers: { accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store' });
+    return res.status === 401;
+  } catch {
+    return false; // cannot tell (offline): do not sign out; the caller still receives the original error
+  }
 }
 
 async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
@@ -102,9 +133,13 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
 
   if (!res.ok) {
     const failure = errorResponseSchema.safeParse(payload);
-    // A 401 means the session is gone, EXCEPT a wrong password on re-authentication (invalid_credentials), which
-    // leaves the session intact.
-    if (res.status === 401 && auth && !(failure.success && failure.data.error.code === 'invalid_credentials')) notifyUnauthorized();
+    // A wrong password (invalid_credentials) leaves the session intact. Any other 401 may be stale (see above).
+    if (res.status === 401 && auth && !(failure.success && failure.data.error.code === 'invalid_credentials')) {
+      // /auth/me's own 401 already IS the server's answer for the current cookie, unless a rotation is in flight.
+      const recheck = !options.rotation && !options.retried && (path !== '/auth/me' || rotations.size > 0);
+      if (recheck && !(await sessionConfirmedEnded())) return apiRequest(path, { ...options, retried: true });
+      notifyUnauthorized();
+    }
     throw new ApiError(
       failure.success ? failure.data.error.code : 'bad_response',
       failure.success ? failure.data.error.message : `The server returned an unexpected response (${res.status}).`,
@@ -120,7 +155,7 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
 
 // ---- health (detailed report: signed in only; the public /health is liveness only) ---------------------------------
 /** A 503 still carries a valid body describing what is wrong, so it is returned, not thrown. */
-export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse> {
+export async function fetchHealth(signal?: AbortSignal, retried = false): Promise<HealthResponse> {
   const timeout = new AbortController();
   const timer = setTimeout(() => timeout.abort(), 8000);
   signal?.addEventListener('abort', () => timeout.abort(), { once: true });
@@ -138,7 +173,10 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
   const health = healthResponseSchema.safeParse(body);
   if (health.success && (res.status === 200 || res.status === 503)) return health.data;
 
-  if (res.status === 401) notifyUnauthorized();
+  if (res.status === 401) {
+    if (!retried && !(await sessionConfirmedEnded())) return fetchHealth(signal, true);
+    notifyUnauthorized();
+  }
   const failure = errorResponseSchema.safeParse(body);
   throw new ApiError(
     failure.success ? failure.data.error.code : 'bad_response',
@@ -148,24 +186,26 @@ export async function fetchHealth(signal?: AbortSignal): Promise<HealthResponse>
 }
 
 // ---- authentication (existing Phase 1 API) ------------------------------------------------------------------------
+// Sign-in, registration and re-authentication set a new session cookie: they are tracked as rotations.
 export const login = (email: string, password: string): Promise<AuthSessionResponse> =>
-  apiRequest('/auth/login', { method: 'POST', body: { email, password }, schema: authSessionResponseSchema, auth: false });
+  trackRotation(apiRequest('/auth/login', { method: 'POST', body: { email, password }, schema: authSessionResponseSchema, auth: false }));
 
 export const register = (email: string, displayName: string, password: string, bootstrapToken: string): Promise<AuthSessionResponse> =>
-  apiRequest('/auth/register', { method: 'POST', body: { email, displayName, password, bootstrapToken }, schema: authSessionResponseSchema, auth: false });
+  trackRotation(apiRequest('/auth/register', { method: 'POST', body: { email, displayName, password, bootstrapToken }, schema: authSessionResponseSchema, auth: false }));
 
 export const fetchMe = async (): Promise<PublicUser> => (await apiRequest('/auth/me', { schema: meResponseSchema })).user;
 
 export const logout = (): Promise<void> => apiRequest<void>('/auth/logout', { method: 'POST' });
 
 /** Proves the password again; the server rotates the session cookie and opens the 10-minute window for sensitive actions. */
-export const reauthenticate = (password: string): Promise<void> => apiRequest<void>('/auth/reauth', { method: 'POST', body: { password } });
+export const reauthenticate = (password: string): Promise<void> =>
+  trackRotation(apiRequest<void>('/auth/reauth', { method: 'POST', body: { password }, rotation: true }));
 
 // ---- devices / sessions ------------------------------------------------------------------------------------------
 export const fetchSessions = async (signal?: AbortSignal): Promise<SessionInfo[]> =>
   (await apiRequest('/auth/sessions', { schema: sessionsResponseSchema, signal })).sessions;
 
-/** Sensitive: may fail with reauth_required (403). */
+/** Another device: sensitive, may fail with reauth_required (403). This device: a sign-out, never needs it. */
 export const revokeSession = (id: string): Promise<void> => apiRequest<void>(`/auth/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
 /** Sensitive: may fail with reauth_required (403). includeCurrent=false signs out every other device. */

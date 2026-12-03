@@ -3,7 +3,7 @@ import type { HealthResponse, PublicHealthResponse } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { getCoreLayers } from '../../assistant/core';
 import { ensureInstructionRevisions } from '../../assistant/ledger';
-import { requireAuth } from '../../middleware/require-auth';
+import { requireOwner } from '../../middleware/require-auth';
 import type { Services } from '../../services';
 
 const REQUIRED_TABLES = ['users', 'instruction_revisions', 'personality_settings', 'user_preferences', 'ai_usage'] as const;
@@ -18,8 +18,9 @@ export function healthRoutes(services: Services) {
     return c.json(body);
   });
 
-  // Full detail, only for a signed-in session.
-  routes.get('/details', requireAuth(services), async (c) => {
+  // Full detail, only for the designated owner (owner_binding). Any other account's session gets 403 owner_required,
+  // and with no binding (an ambiguous legacy database) nobody does: diagnose from the server logs instead.
+  routes.get('/details', requireOwner(services), async (c) => {
     const log = c.get('logger');
     const started = performance.now();
     let dbStatus: 'ok' | 'error' = 'ok';

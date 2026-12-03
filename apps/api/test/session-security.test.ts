@@ -87,12 +87,14 @@ describe('session cookie (F2.2)', () => {
     expect((await me(app, token)).status).toBe(401);
   });
 
-  it('removes a dead cookie from the browser when it is presented', async () => {
+  it('answers a dead or unknown cookie with a plain 401 and NO Set-Cookie (R1: a refusal never deletes cookies)', async () => {
     const { app } = setup();
-    const res = await app.request('/api/v1/auth/me', { headers: sessionCookieHeader('A'.repeat(43)) });
-    expect(res.status).toBe(401);
-    expect((await errorOf(res)).code).toBe('invalid_session');
-    expect(parseSetCookie(res.headers.getSetCookie()[0]!).attributes.get('max-age')).toBe('0');
+    for (const token of ['A'.repeat(43), 'not-a-token']) {
+      const res = await app.request('/api/v1/auth/me', { headers: sessionCookieHeader(token) });
+      expect(res.status).toBe(401);
+      expect((await errorOf(res)).code).toBe('invalid_session');
+      expect(res.headers.getSetCookie()).toEqual([]);
+    }
   });
 
   it('treats an ambiguous Cookie header (the session name twice) as no session at all', async () => {
@@ -301,9 +303,10 @@ describe('rotation on sign-in, re-authentication and password change', () => {
 });
 
 describe('re-authentication boundary: sensitive operations need a password proof within 10 minutes', () => {
+  // Operations that affect OTHER sessions. (Password change is not here: it verifies the current password itself.)
   const SENSITIVE: [string, string, unknown][] = [
-    ['POST', '/auth/password', { currentPassword: PASSWORD, newPassword: 'a brand new passphrase' }],
     ['POST', '/auth/sessions/revoke-all', { includeCurrent: false }],
+    ['POST', '/auth/sessions/revoke-all', { includeCurrent: true }],
     ['DELETE', '/auth/sessions/unknown-session-id', undefined],
   ];
 
@@ -346,7 +349,13 @@ describe('re-authentication boundary: sensitive operations need a password proof
     await db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('intruder', 'intruder@example.test', 'I', 'x')");
     const { createSession } = await import('../src/auth/sessions');
     const { token } = await createSession(db, services.config.sessionKeys, 'intruder', services.config.session, clock.now(), { deviceLabel: 'Test' });
-    for (const [method, path, body] of [...SENSITIVE, ['GET', '/auth/sessions', undefined] as [string, string, unknown], ['POST', '/auth/reauth', { password: 'x' }] as [string, string, unknown]]) {
+    for (const [method, path, body] of [
+      ...SENSITIVE,
+      ['GET', '/auth/sessions', undefined] as [string, string, unknown],
+      ['POST', '/auth/reauth', { password: 'x' }] as [string, string, unknown],
+      ['POST', '/auth/password', { currentPassword: 'x', newPassword: 'another long passphrase' }] as [string, string, unknown],
+      ['GET', '/health/details', undefined] as [string, string, unknown],
+    ]) {
       const res = await client(app, token)(method, path, body);
       expect(res.status, path).toBe(403);
       expect((await errorOf(res)).code, path).toBe('owner_required');

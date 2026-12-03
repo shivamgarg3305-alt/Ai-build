@@ -24,13 +24,15 @@ import {
   revokeUserSession,
   revokeUserSessions,
   rotateSession,
+  changePasswordAtomically,
+  wasRotated,
   type NewSession,
 } from '../../auth/sessions';
 import { AuthThrottle, keyRef, type ThrottleKey } from '../../auth/throttle';
 import { findPasswordHash, findUserByEmail, findUserById, registerOwner } from '../../auth/users';
 import { AppError } from '../../errors';
 import { parseJson } from '../../middleware/validate';
-import { requireRecentAuth } from '../../middleware/reauth';
+import { isRecentlyAuthenticated, reauthRequired, requireRecentAuth } from '../../middleware/reauth';
 import { requireAuth, requireOwner } from '../../middleware/require-auth';
 import { nowOf, type Services } from '../../services';
 
@@ -174,15 +176,27 @@ export function authRoutes(services: Services) {
     }
     await throttle.recordSuccess(keys[1]!, keys[0]!);
     const rotated = await rotateSession(db, config.sessionKeys, auth, now);
-    if (!rotated) throw sessionEnded(); // revoked while re-authenticating
+    if (!rotated) {
+      // R2: a concurrent re-authentication of this same session won the rotation race. This request also proved the
+      // password, and the browser already received the winner's fresh cookie (auth_time = now), so the right answer
+      // is success WITHOUT a cookie: the old token stays dead and gains nothing. A REVOKED session has no successor
+      // and is still refused.
+      if (await wasRotated(db, auth)) {
+        c.get('logger').info('re-authentication lost a concurrent rotation race; the session was already rotated');
+        c.header('cache-control', 'no-store');
+        return c.body(null, 204);
+      }
+      throw sessionEnded();
+    }
     await recordAudit(db, { userId: auth.userId, event: 'auth.reauthenticated' }, now);
     issueCookie(c, rotated, now);
     return c.body(null, 204);
   });
 
-  // Owner only, sensitive: needs a re-authentication within 10 minutes AND the current password (F2.1). Success
-  // revokes every OTHER session and rotates this one.
-  routes.post('/password', requireRecentAuth(services), async (c) => {
+  // Owner only. The CURRENT password is always required (even right after a re-authentication), and its successful
+  // verification is the fresh proof of identity, so there is no separate re-authentication prompt. The password update,
+  // the revocation of every other session and the rotation of this one (auth_time = now) are ONE atomic batch.
+  routes.post('/password', requireOwner(services), async (c) => {
     const auth = c.get('auth');
     if (!auth) throw AppError.unauthorized();
     const input = await parseJson(c, changePasswordRequestSchema);
@@ -201,16 +215,14 @@ export function authRoutes(services: Services) {
       throw new AppError(400, 'password_unchanged', 'Choose a new password that differs from the current one.');
     }
     const newHash = await hashPassword(input.newPassword, policy());
-    const revoked = (await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ? AND id <> ?', [auth.userId, auth.sessionId]))!.n;
-    await db.batch([
-      { sql: 'UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?', params: [newHash, now.toISOString(), auth.userId] },
-      { sql: 'DELETE FROM sessions WHERE user_id = ? AND id <> ?', params: [auth.userId, auth.sessionId] },
-    ]);
-    // Privilege change: this session's token is rotated too.
-    const rotated = await rotateSession(db, config.sessionKeys, auth, now);
-    await recordAudit(db, { userId: auth.userId, event: 'auth.password_changed', metadata: { revokedSessions: revoked } }, now);
-    if (rotated) issueCookie(c, rotated, now);
-    else c.header('set-cookie', clearedSessionCookie());
+    const outcome = await changePasswordAtomically(db, config.sessionKeys, auth, { verified: account.passwordHash, next: newHash }, now);
+    if (outcome.status === 'session_gone') throw sessionEnded(); // revoked meanwhile: nothing was changed
+    if (outcome.status === 'conflict') {
+      // Another password change committed first: nothing was changed by this request.
+      throw new AppError(409, 'password_change_conflict', 'The password was changed by another request. Sign in again with the current password.');
+    }
+    await recordAudit(db, { userId: auth.userId, event: 'auth.password_changed', metadata: { revokedSessions: outcome.revokedOthers } }, now);
+    issueCookie(c, outcome.session, now);
     return c.body(null, 204);
   });
 
@@ -222,13 +234,15 @@ export function authRoutes(services: Services) {
     return c.json(body);
   });
 
-  // Sensitive: revoking a session needs a re-authentication within 10 minutes.
-  routes.delete('/sessions/:id', requireRecentAuth(services), async (c) => {
+  // Revoking ANOTHER device's session is sensitive (re-authentication within 10 minutes). Revoking THIS device's own
+  // session is a sign-out: it only removes access, so it needs no re-authentication (the same as POST /logout).
+  routes.delete('/sessions/:id', requireOwner(services), async (c) => {
     const auth = c.get('auth');
     if (!auth) throw AppError.unauthorized();
     const id = c.req.param('id');
-    if (!(await revokeUserSession(db, auth.userId, id))) throw AppError.notFound('Session not found.');
     const current = id === auth.sessionId;
+    if (!current && !isRecentlyAuthenticated(auth, services)) throw reauthRequired(services);
+    if (!(await revokeUserSession(db, auth.userId, id))) throw AppError.notFound('Session not found.');
     await recordAudit(db, { userId: auth.userId, event: 'auth.session_revoked', metadata: { current } }, nowOf(services));
     if (current) c.header('set-cookie', clearedSessionCookie());
     return c.body(null, 204);

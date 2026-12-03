@@ -16,8 +16,10 @@ const describe = (action: Action) =>
 const when = (iso: string) => new Date(iso).toLocaleString();
 
 /**
- * Device and session visibility (F2.2). Revoking is a sensitive operation: when the server answers reauth_required
- * (no password proof in the last 10 minutes), the owner is asked for the password, then the action is retried once.
+ * Device and session visibility (F2.2). Signing out ANOTHER device (one, all others, or everywhere) is sensitive: when
+ * the server answers reauth_required (no password proof in the last 10 minutes), the owner is asked for the password,
+ * then the action is retried once. Signing out THIS device is an ordinary sign-out and never asks for the password.
+ * "Sign out everywhere" ends this device too, so it is confirmed before anything is sent.
  * Labels are self-reported by each browser and are for recognition only.
  */
 export function SessionsCard() {
@@ -30,6 +32,8 @@ export function SessionsCard() {
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  /** "Sign out everywhere" also ends THIS device, so it is confirmed first (F2.2 review R5). */
+  const [confirmingAll, setConfirmingAll] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -103,6 +107,7 @@ export function SessionsCard() {
     setNeedsPassword(false);
     setPassword('');
     setMessage(null);
+    setConfirmingAll(false);
   };
 
   if (loadError) {
@@ -148,9 +153,32 @@ export function SessionsCard() {
 
       {message ? <p className="notice" role="status">{message}</p> : null}
 
+      {confirmingAll ? (
+        <div className="reauth" role="alertdialog" aria-labelledby="confirm-all-title" aria-describedby="confirm-all-text">
+          <strong id="confirm-all-title">Sign out everywhere?</strong>
+          <p className="hint" id="confirm-all-text">
+            Every device will be signed out, <strong>including this one</strong>. You will need to sign in again here too.
+          </p>
+          <div className="msg-actions">
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => {
+                setConfirmingAll(false);
+                void start({ kind: 'all' });
+              }}
+            >
+              Sign out everywhere, including this device
+            </button>
+            <button type="button" className="btn" disabled={busy} onClick={cancel}>Cancel</button>
+          </div>
+        </div>
+      ) : null}
+
       <div className="msg-actions">
         <button type="button" className="btn" disabled={busy || sessions.length < 2} onClick={() => void start({ kind: 'others' })}>Sign out all other devices</button>
-        <button type="button" className="btn" disabled={busy} onClick={() => void start({ kind: 'all' })}>Sign out everywhere</button>
+        <button type="button" className="btn" disabled={busy || confirmingAll} onClick={() => { setMessage(null); setConfirmingAll(true); }}>Sign out everywhere</button>
       </div>
     </div>
   );

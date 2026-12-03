@@ -81,15 +81,57 @@ describe('SessionsCard (device and session visibility)', () => {
     expect(screen.getAllByRole('listitem')).toHaveLength(2);
   });
 
-  it('signing out everywhere ends this session too and re-checks it with the server', async () => {
+  it('"Sign out everywhere" asks for confirmation first, saying this device is included; Cancel sends nothing', async () => {
+    const { count } = mockFetch({ 'GET /auth/me': () => json({ user }), 'GET /auth/sessions': () => json({ sessions }) });
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out everywhere' }));
+    const dialog = screen.getByRole('alertdialog', { name: 'Sign out everywhere?' });
+    expect(dialog.textContent).toContain('including this one');
+    expect(within(dialog).getByRole('button', { name: 'Sign out everywhere, including this device' })).toBeTruthy();
+    expect(count('POST /auth/sessions/revoke-all')).toBe(0); // nothing sent before confirming
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(count('POST /auth/sessions/revoke-all')).toBe(0);
+  });
+
+  it('confirming "everywhere" sends includeCurrent: true, ends this session, and re-checks it with the server', async () => {
     let signedIn = true;
-    const { count } = mockFetch({
+    const { count, calls } = mockFetch({
       'GET /auth/me': () => (signedIn ? json({ user }) : apiError(401, 'unauthorized', 'Authentication is required.')),
       'GET /auth/sessions': () => json({ sessions }),
       'POST /auth/sessions/revoke-all': () => { signedIn = false; return json({ revoked: 2 }); },
     });
     renderCard();
     fireEvent.click(await screen.findByRole('button', { name: 'Sign out everywhere' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign out everywhere, including this device' }));
     await waitFor(() => expect(count('GET /auth/me')).toBe(2));
+    expect(calls.filter((c) => c.key === 'POST /auth/sessions/revoke-all').map((c) => c.body)).toEqual([{ includeCurrent: true }]);
+  });
+
+  it('"Sign out all other devices" stays a separate one-step action with includeCurrent: false', async () => {
+    const { calls } = mockFetch({
+      'GET /auth/me': () => json({ user }),
+      'GET /auth/sessions': () => json({ sessions }),
+      'POST /auth/sessions/revoke-all': () => json({ revoked: 1 }),
+    });
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out all other devices' }));
+    expect((await screen.findByRole('status')).textContent).toBe('Every other device was signed out.');
+    expect(screen.queryByRole('alertdialog')).toBeNull();
+    expect(calls.filter((c) => c.key === 'POST /auth/sessions/revoke-all').map((c) => c.body)).toEqual([{ includeCurrent: false }]);
+  });
+
+  it('signing out THIS device never asks for the password', async () => {
+    let signedIn = true;
+    const { count } = mockFetch({
+      'GET /auth/me': () => (signedIn ? json({ user }) : apiError(401, 'unauthorized', 'Authentication is required.')),
+      'GET /auth/sessions': () => json({ sessions }),
+      'DELETE /auth/sessions/s-this': () => { signedIn = false; return new Response(null, { status: 204 }); },
+    });
+    renderCard();
+    fireEvent.click(await screen.findByRole('button', { name: 'Sign out this device' }));
+    await waitFor(() => expect(count('GET /auth/me')).toBe(2));
+    expect(screen.queryByRole('form', { name: 'Confirm with your password' })).toBeNull();
+    expect(count('POST /auth/reauth')).toBe(0);
   });
 });

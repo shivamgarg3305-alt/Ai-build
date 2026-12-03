@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, fetchAiStatus, login, reauthenticate, sendConversation } from './api';
 import { onUnauthorized } from './session';
-import { apiError, json, mockFetch, reply, status } from '../test/helpers';
+import { apiError, deferred, json, mockFetch, reply, status } from '../test/helpers';
 
 describe('api client', () => {
   afterEach(() => vi.useRealTimers());
@@ -48,11 +48,63 @@ describe('api client', () => {
     expect(await pending).toMatchObject({ code: 'timeout', retryable: true });
   });
 
-  it('signs the user out when the server says the session is gone', async () => {
+  it('signs the user out when the server CONFIRMS the session is gone', async () => {
     const listener = vi.fn();
     const off = onUnauthorized(listener);
-    mockFetch({ 'GET /assistant/ai/status': () => apiError(401, 'invalid_session', 'Your session is invalid or has expired.') });
+    const { count } = mockFetch({
+      'GET /assistant/ai/status': () => apiError(401, 'invalid_session', 'Your session is invalid or has expired.'),
+      'GET /auth/me': () => apiError(401, 'invalid_session', 'Your session is invalid or has expired.'),
+    });
     await expect(fetchAiStatus()).rejects.toMatchObject({ status: 401 });
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(count('GET /auth/me')).toBe(1); // confirmed once, not retried
+    expect(count('GET /assistant/ai/status')).toBe(1);
+    off();
+  });
+
+  it('R2: a stale 401 (the cookie was rotated meanwhile) does not sign out; the request is retried once and succeeds', async () => {
+    const listener = vi.fn();
+    const off = onUnauthorized(listener);
+    let first = true;
+    const { count } = mockFetch({
+      'GET /assistant/ai/status': () => (first ? ((first = false), apiError(401, 'invalid_session', 'Your session is invalid or has expired.')) : json(status())),
+      'GET /auth/me': () => json({ user: { id: 'u1', email: 'o@example.test', displayName: 'O', createdAt: '2026-11-15T00:00:00.000Z' } }),
+    });
+    expect((await fetchAiStatus()).state).toBe('ready');
+    expect(listener).not.toHaveBeenCalled();
+    expect(count('GET /assistant/ai/status')).toBe(2);
+    off();
+  });
+
+  it('R2: a 401 that arrives while a re-authentication is in flight waits for it before checking the session', async () => {
+    const listener = vi.fn();
+    const off = onUnauthorized(listener);
+    const reauth = deferred<Response>();
+    let rotated = false;
+    const order: string[] = [];
+    mockFetch({
+      'POST /auth/reauth': () => reauth.promise,
+      'GET /assistant/ai/status': () => (order.push(rotated ? 'status:new-cookie' : 'status:old-cookie'), rotated ? json(status()) : apiError(401, 'invalid_session', 'Your session is invalid or has expired.')),
+      'GET /auth/me': () => (order.push(rotated ? 'me:new-cookie' : 'me:old-cookie'), rotated ? json({ user: { id: 'u1', email: 'o@example.test', displayName: 'O', createdAt: '2026-11-15T00:00:00.000Z' } }) : apiError(401, 'invalid_session', 'x')),
+    });
+    const pendingReauth = reauthenticate('correct horse battery staple');
+    const pendingStatus = fetchAiStatus();
+    await new Promise((resolve) => setTimeout(resolve, 20)); // the stale 401 has arrived; the re-authentication has not
+    rotated = true;
+    reauth.resolve(new Response(null, { status: 204 }));
+    await pendingReauth;
+    expect((await pendingStatus).state).toBe('ready');
+    expect(order).toEqual(['status:old-cookie', 'me:new-cookie', 'status:new-cookie']);
+    expect(listener).not.toHaveBeenCalled();
+    off();
+  });
+
+  it('R2: a refused re-authentication is final (it is the rotation itself; no retry loop)', async () => {
+    const listener = vi.fn();
+    const off = onUnauthorized(listener);
+    const { count } = mockFetch({ 'POST /auth/reauth': () => apiError(401, 'invalid_session', 'Your session is invalid or has expired.') });
+    await expect(reauthenticate('x')).rejects.toMatchObject({ code: 'invalid_session' });
+    expect(count('POST /auth/reauth')).toBe(1);
     expect(listener).toHaveBeenCalledTimes(1);
     off();
   });

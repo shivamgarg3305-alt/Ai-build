@@ -1,6 +1,6 @@
 import type { MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../app-env';
-import { clearedSessionCookie, readSessionToken } from '../auth/cookie';
+import { readSessionToken } from '../auth/cookie';
 import { checkOwner } from '../auth/owner';
 import { resolveSession } from '../auth/sessions';
 import { AppError } from '../errors';
@@ -10,16 +10,19 @@ import { nowOf, type Services } from '../services';
  * Any valid session whose key is still configured, presented ONLY as the HttpOnly session cookie (F2.2). There is no
  * Authorization/bearer path: a token never has to exist where page script could read it. Grants identity, not owner
  * authority. Absolute and idle expiry are enforced by resolveSession.
+ *
+ * A refused token gets a plain 401 and NO Set-Cookie. Clearing the cookie here would be unsafe: a request that still
+ * carried the old token when the session was rotated (sign-in, re-authentication, password change) can finish AFTER
+ * the rotation response, and its clearing header would then delete the browser's NEW, valid cookie. A dead cookie is
+ * harmless (it authenticates nothing) and is replaced by the next sign-in. Cookies are cleared only by deliberate
+ * session removal (sign-out, revoking this device, signing out everywhere).
  */
 export function requireAuth(services: Services): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = readSessionToken(c.req.header('cookie'));
     if (!token) throw AppError.unauthorized();
     const auth = await resolveSession(services.db, services.config.sessionKeys, token, nowOf(services), services.config.session);
-    if (!auth) {
-      c.header('set-cookie', clearedSessionCookie()); // a dead cookie is removed from the browser
-      throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
-    }
+    if (!auth) throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
     c.set('auth', auth);
     await next();
   };
