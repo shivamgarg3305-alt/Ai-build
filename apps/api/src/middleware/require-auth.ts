@@ -1,6 +1,7 @@
 import type { MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../app-env';
-import { readSessionToken } from '../auth/cookie';
+import { clearedSessionCookie, readSessionToken } from '../auth/cookie';
+import { mayClearRefusedSessionCookie } from '../auth/devices';
 import { checkOwner } from '../auth/owner';
 import { resolveSession } from '../auth/sessions';
 import { AppError } from '../errors';
@@ -11,18 +12,26 @@ import { nowOf, type Services } from '../services';
  * Authorization/bearer path: a token never has to exist where page script could read it. Grants identity, not owner
  * authority. Absolute and idle expiry are enforced by resolveSession.
  *
- * A refused token gets a plain 401 and NO Set-Cookie. Clearing the cookie here would be unsafe: a request that still
+ * A refused token gets a plain 401, normally with NO Set-Cookie. Clearing the cookie blindly would be unsafe: a request that still
  * carried the old token when the session was rotated (sign-in, re-authentication, password change) can finish AFTER
  * the rotation response, and its clearing header would then delete the browser's NEW, valid cookie. A dead cookie is
- * harmless (it authenticates nothing) and is replaced by the next sign-in. Cookies are cleared only by deliberate
- * session removal (sign-out, revoking this device, signing out everywhere).
+ * harmless (it authenticates nothing) and is replaced by the next sign-in. Cookies are cleared by deliberate session
+ * removal (sign-out, revoking this device, signing out everywhere), and (F7 follow-up) a refused cookie is deleted
+ * only when mayClearRefusedSessionCookie proves this browser holds no newer session (see devices.ts). The 401 body is
+ * the same either way.
  */
 export function requireAuth(services: Services): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = readSessionToken(c.req.header('cookie'));
     if (!token) throw AppError.unauthorized();
     const auth = await resolveSession(services.db, services.config.sessionKeys, token, nowOf(services), services.config.session);
-    if (!auth) throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    if (!auth) {
+      const header = c.req.header('cookie');
+      if (await mayClearRefusedSessionCookie(services.db, services.config.deviceKeys, header, nowOf(services))) {
+        c.header('set-cookie', clearedSessionCookie(), { append: true });
+      }
+      throw AppError.unauthorized('Your session is invalid or has expired.', 'invalid_session');
+    }
     c.set('auth', auth);
     await next();
   };

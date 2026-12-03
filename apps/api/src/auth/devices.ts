@@ -204,6 +204,42 @@ export async function recordDeviceFailure(db: Database, device: { deviceId: stri
 }
 
 /** Statements that revoke one device of one user and delete that device's sessions (for use inside a batch). */
+/**
+ * F7 follow-up: decides whether a REFUSED session cookie may be deleted in the browser. Read-only: it never touches
+ * throttles, rotation or reuse detection (presentDevice does those at sign-in only).
+ *
+ * Deleting the cookie on a 401 is unsafe in general (requireAuth explains the rotation race), so it is allowed only
+ * when the server can tell that this browser holds no newer session:
+ *   1. the request proves its trusted-device secret (the CURRENT hash; the device may since have been revoked). A
+ *      browser without a provable device cookie gets the old behaviour (no clearing), so a forged or garbage cookie
+ *      learns nothing about any session;
+ *   2. no session of that browser's device exists any more (a rotation copies device_id, a re-sign-in reuses it);
+ *   3. no session of that owner was created or rotated in the last `recentMs` (a sign-in that may have issued this
+ *      browser a new device, a recovery or registration that creates a session without one, or a rotation that the
+ *      refused request raced).
+ * What it reveals (whether the device still has a session, and whether a session was created in the last minute) goes
+ * only to the holder of that device's secret: the browser itself.
+ */
+export async function mayClearRefusedSessionCookie(
+  db: Database,
+  keys: readonly SessionKey[],
+  cookieHeader: string | null | undefined,
+  now: Date,
+  recentMs = 60_000,
+): Promise<boolean> {
+  const cookie = readDeviceCookie(cookieHeader);
+  if (!cookie || keys.length === 0) return false;
+  const row = await db.first<{ user_id: string; token_hash: string; key_version: string }>('SELECT user_id, token_hash, key_version FROM trusted_devices WHERE id = ?', [cookie.deviceId]);
+  const key = row ? keys.find((k) => k.id === row.key_version) : undefined;
+  if (!row || !key || !sameHex(row.token_hash, await hmacHex(key.secret, cookie.secret))) return false;
+  const busy = await db.first('SELECT 1 AS hit FROM sessions WHERE user_id = ? AND (device_id = ? OR created_at >= ?) LIMIT 1', [
+    row.user_id,
+    cookie.deviceId,
+    new Date(now.getTime() - recentMs).toISOString(),
+  ]);
+  return busy === null;
+}
+
 export function revocationStatements(userId: string, deviceId: string, reason: DeviceRevocationReason, ts: string): SqlStatement[] {
   return [
     {
