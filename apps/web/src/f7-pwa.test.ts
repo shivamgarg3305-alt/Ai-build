@@ -1,11 +1,14 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
+import { inflateSync } from 'node:zlib';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 // @ts-expect-error -- a plain .mjs build script without type declarations
 import { checkCss, checkHtml, checkJs } from '../scripts/check-dist.mjs';
+// @ts-expect-error -- a plain .mjs build script without type declarations
+import { ICONS, renderIcon } from '../scripts/generate-icons.mjs';
 import { applyUpdate, onUpdateReady, registerServiceWorker, resetPwaForTests, workerScriptUrl } from './lib/pwa';
 
 // F7: installability, the service worker's caching rules and the update flow. jsdom has no service worker, so the
@@ -28,13 +31,64 @@ function pngSize(relative: string): { width: number; height: number } {
   return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
 }
 
+/**
+ * Decodes a non-interlaced 8-bit RGB or RGBA PNG into RGBA pixels. Written independently of
+ * scripts/generate-icons.mjs, and it applies all five PNG row filters, so the committed files are checked as any
+ * decoder would read them, whatever produced them.
+ */
+function decodePng(bytes: Buffer): { width: number; height: number; rgba: Uint8Array } {
+  expect(bytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+  let at = 8;
+  let width = 0, height = 0, colourType = -1;
+  const idat: Buffer[] = [];
+  while (at < bytes.length) {
+    const length = bytes.readUInt32BE(at);
+    const type = bytes.subarray(at + 4, at + 8).toString('latin1');
+    const data = bytes.subarray(at + 8, at + 8 + length);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      colourType = data[9]!;
+      expect({ depth: data[8], interlace: data[12] }).toEqual({ depth: 8, interlace: 0 });
+    } else if (type === 'IDAT') idat.push(data);
+    else expect(['IEND', 'tEXt', 'pHYs', 'sRGB', 'gAMA', 'iCCP', 'cHRM'], `chunk ${type}`).toContain(type); // no palette, tRNS or extra colour info
+    at += 12 + length;
+  }
+  expect([2, 6]).toContain(colourType);
+  const channels = colourType === 6 ? 4 : 3;
+  const stride = width * channels;
+  const raw = inflateSync(Buffer.concat(idat));
+  const out = new Uint8Array(height * stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)]!;
+    expect(filter, 'PNG row filter').toBeLessThanOrEqual(4);
+    for (let i = 0; i < stride; i++) {
+      const x = raw[y * (stride + 1) + 1 + i]!;
+      const a = i >= channels ? out[y * stride + i - channels]! : 0;
+      const b = y > 0 ? out[(y - 1) * stride + i]! : 0;
+      const c = y > 0 && i >= channels ? out[(y - 1) * stride + i - channels]! : 0;
+      const p = a + b - c, pa = Math.abs(p - a), pb = Math.abs(p - b), pc = Math.abs(p - c);
+      const pred = [0, a, b, (a + b) >> 1, pa <= pb && pa <= pc ? a : pb <= pc ? b : c][filter];
+      out[y * stride + i] = (x + pred!) & 0xff;
+    }
+  }
+  const rgba = new Uint8Array(width * height * 4);
+  for (let n = 0; n < width * height; n++) {
+    rgba.set(out.subarray(n * channels, n * channels + 3), n * 4);
+    rgba[n * 4 + 3] = channels === 4 ? out[n * channels + 3]! : 255;
+  }
+  return { width, height, rgba };
+}
+
+const INSTALL_ICONS = ['/icons/icon-192.png', '/icons/icon-512.png', '/icons/icon-maskable-512.png', '/icons/apple-touch-icon.png'];
+
 describe('F7 manifest and installation', () => {
   it('is a valid standalone web app manifest named EVIE, scoped to the whole origin', () => {
     expect(manifest).toMatchObject({ id: '/', name: 'EVIE', short_name: 'EVIE', start_url: '/', scope: '/', display: 'standalone', background_color: '#FFFFFF', theme_color: '#FFFFFF' });
     expect(manifest.short_name.length).toBeLessThanOrEqual(12); // fits under a home-screen icon
   });
 
-  it('lists only icons that exist, with their real sizes: PNG 192 and 512 for install, a maskable 512, and the SVG', () => {
+  it('lists only icons that exist, with their real sizes: PNG 192 and 512 for install and a maskable 512, all PNG', () => {
     for (const icon of manifest.icons) {
       expect(existsSync(join(root, 'public', icon.src)), icon.src).toBe(true);
       expect(icon.src.startsWith('/')).toBe(true);
@@ -47,6 +101,8 @@ describe('F7 manifest and installation', () => {
     expect(png('any', '192x192')).toBe(true);
     expect(png('any', '512x512')).toBe(true);
     expect(png('maskable', '512x512')).toBe(true);
+    // The coloured placeholder SVG is not an installation icon (it stays only as the browser-tab favicon).
+    expect(manifest.icons.map((i) => i.type)).toEqual(['image/png', 'image/png', 'image/png']);
   });
 
   it('gives iPhone Safari a 180px home-screen icon, an EVIE title and a resizing keyboard viewport', () => {
@@ -57,7 +113,41 @@ describe('F7 manifest and installation', () => {
     expect(html).toMatch(/interactive-widget=resizes-content/);
   });
 
-  it('keeps the logo itself unchanged (the PNG icons are rasterised from it, never redrawn)', () => {
+  it('installation icons are strictly monochrome: every decoded pixel is exactly #000000 or #FFFFFF and fully opaque', () => {
+    for (const icon of INSTALL_ICONS) {
+      const { width, height, rgba } = decodePng(readFileSync(join(root, 'public', icon)));
+      expect(pngSize(icon)).toEqual({ width, height });
+      const counts = { black: 0, white: 0, other: 0 };
+      for (let n = 0; n < rgba.length; n += 4) {
+        const [r, g, b, a] = rgba.subarray(n, n + 4);
+        if (a === 255 && r === 0 && g === 0 && b === 0) counts.black++;
+        else if (a === 255 && r === 255 && g === 255 && b === 255) counts.white++;
+        else counts.other++;
+      }
+      expect(counts.other, `${icon}: no grey, tinted, translucent or coloured pixel`).toBe(0);
+      expect(counts.black, `${icon}: has black artwork`).toBeGreaterThan(width * height * 0.1);
+      // White background: all four corners and the whole outer border are white.
+      const border: number[] = [];
+      for (let i = 0; i < width; i++) for (const [x, y] of [[i, 0], [i, height - 1], [0, i], [width - 1, i]] as const) border.push(rgba[(y * width + x) * 4]!);
+      expect(new Set(border), `${icon}: the whole outer border is white`).toEqual(new Set([255]));
+    }
+  });
+
+  it('keeps the maskable artwork inside the platform safe zone (the central circle of radius 40%), on a full-bleed white background', () => {
+    const { width, height, rgba } = decodePng(readFileSync(join(root, 'public/icons/icon-maskable-512.png')));
+    let farthest = 0;
+    for (let y = 0; y < height; y++)
+      for (let x = 0; x < width; x++)
+        if (rgba[(y * width + x) * 4] === 0) farthest = Math.max(farthest, Math.hypot(x + 0.5 - width / 2, y + 0.5 - height / 2));
+    expect(farthest).toBeGreaterThan(0);
+    expect(farthest).toBeLessThanOrEqual(0.4 * width - 0.1 * width); // inside the safe circle with a 10% margin
+  });
+
+  it('the committed icons are exactly what scripts/generate-icons.mjs produces (nothing edited by hand)', () => {
+    for (const icon of ICONS as { name: string }[]) expect(Buffer.compare(renderIcon(icon), readFileSync(join(root, 'public/icons', icon.name))), icon.name).toBe(0);
+  });
+
+  it('keeps the placeholder logo itself unchanged (the installation icons do not use or alter it)', () => {
     const sha = createHash('sha256').update(readFileSync(join(root, 'public/icon.svg'))).digest('hex');
     expect(sha).toBe('37ce1c5fff62d86a39f7e73a81a94001a31bee2d4ab306c7b0f5312bb41fa1ed');
   });
