@@ -58,8 +58,11 @@ export const status = (over: Partial<AiStatus> = {}): AiStatus => ({
   ...over,
 });
 
+let replyCounter = 0;
+export const TEST_CONVERSATION_ID = 'c0ffee00-0000-4000-8000-000000000001';
 export const reply = (text: string, over: Partial<RespondResponse> = {}): RespondResponse => ({
-  message: { role: 'assistant', content: text },
+  conversationId: TEST_CONVERSATION_ID,
+  message: { id: `reply-${++replyCounter}`, role: 'assistant', content: text },
   complete: true,
   finishReason: 'stop',
   trace: {

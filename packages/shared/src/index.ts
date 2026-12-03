@@ -173,7 +173,8 @@ export const personalitySettingsSchema = z.object({ proactivity: proactivitySche
 export type PersonalitySettings = z.infer<typeof personalitySettingsSchema>;
 export const DEFAULT_PERSONALITY_SETTINGS: PersonalitySettings = { proactivity: 'balanced' };
 
-export const updatePersonalityRequestSchema = z.object({ proactivity: proactivitySchema });
+/** Strict (F2.4): unknown keys, such as a client-supplied owner id, are rejected, not ignored. */
+export const updatePersonalityRequestSchema = z.strictObject({ proactivity: proactivitySchema });
 export const personalityResponseSchema = z.object({
   settings: personalitySettingsSchema,
   revision: z.number().int().nonnegative(),
@@ -185,13 +186,14 @@ export const PREFERENCE_MAX_COUNT = 50;
 export const INSTRUCTION_ITEM_MAX_CHARS = 1000;
 export const INSTRUCTION_ITEMS_MAX = 20;
 
-export const createPreferenceRequestSchema = z.object({ text: z.string().trim().min(1).max(PREFERENCE_MAX_CHARS) });
+/** Strict (F2.4): unknown keys, such as a client-supplied owner id, are rejected, not ignored. */
+export const createPreferenceRequestSchema = z.strictObject({ text: z.string().trim().min(1).max(PREFERENCE_MAX_CHARS) });
 export const preferenceSchema = z.object({ id: z.string(), text: z.string(), createdAt: z.string() });
 export type Preference = z.infer<typeof preferenceSchema>;
 export const preferencesResponseSchema = z.object({ preferences: z.array(preferenceSchema) });
 export const preferenceResponseSchema = z.object({ preference: preferenceSchema });
 
-export const instructionPreviewRequestSchema = z.object({
+export const instructionPreviewRequestSchema = z.strictObject({
   sessionContext: z.array(z.string()).max(50).default([]),
   taskInstructions: z.array(z.string()).max(50).default([]),
 });
@@ -265,13 +267,14 @@ export const conversationMessageSchema = z.strictObject({
 });
 export type ConversationMessage = z.infer<typeof conversationMessageSchema>;
 
-/** Strict: unknown keys (system, model, provider, temperature, apiKey, ...) are rejected, not ignored. */
+/**
+ * F2.4: the conversation is SERVER-OWNED. The client sends only its new message and, to continue a conversation, that
+ * conversation's id; the history comes from the database, scoped to the signed-in owner. Strict: unknown keys (system,
+ * model, provider, temperature, apiKey, userId, ownerId, messages, ...) are rejected, not ignored.
+ */
 export const respondRequestSchema = z.strictObject({
-  messages: z
-    .array(conversationMessageSchema)
-    .min(1)
-    .max(CONVERSATION_MAX_MESSAGES)
-    .refine((messages) => messages[messages.length - 1]?.role === 'user', { message: 'The last message must be a user message.' }),
+  conversationId: z.string().uuid().optional(),
+  message: z.string().trim().min(1).max(MESSAGE_MAX_CHARS),
 });
 export type RespondRequest = z.infer<typeof respondRequestSchema>;
 
@@ -301,7 +304,9 @@ export const responseTraceSchema = z.object({
 export type ResponseTrace = z.infer<typeof responseTraceSchema>;
 
 export const respondResponseSchema = z.object({
-  message: z.object({ role: z.literal('assistant'), content: z.string() }),
+  /** The conversation the exchange was stored in (new when the request named none). */
+  conversationId: z.string(),
+  message: z.object({ id: z.string(), role: z.literal('assistant'), content: z.string() }),
   /** false when the model stopped early (for example it hit the output limit). Never shown as a finished reply. */
   complete: z.boolean(),
   finishReason: z.enum(['stop', 'length', 'other']),
@@ -314,6 +319,23 @@ export const respondResponseSchema = z.object({
   }),
 });
 export type RespondResponse = z.infer<typeof respondResponseSchema>;
+
+/** A stored message as the owner sees it. Only user and assistant messages are ever returned. */
+export const storedMessageSchema = z.object({
+  id: z.string(),
+  role: z.enum(['user', 'assistant']),
+  content: z.string(),
+  createdAt: z.string(),
+  /** false for an assistant reply that was cut off (never shown as finished). */
+  complete: z.boolean(),
+});
+export type StoredMessage = z.infer<typeof storedMessageSchema>;
+
+export const conversationResponseSchema = z.object({
+  conversation: z.object({ id: z.string(), createdAt: z.string(), updatedAt: z.string() }).nullable(),
+  messages: z.array(storedMessageSchema),
+});
+export type ConversationResponse = z.infer<typeof conversationResponseSchema>;
 
 export const aiStatusSchema = z.object({
   state: z.enum(['disabled', 'cooling_down', 'limit_reached', 'ready']),

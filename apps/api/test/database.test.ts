@@ -8,7 +8,7 @@ const EXPECTED_TABLES = [
   'messages', 'owner_binding', 'permissions', 'personality_settings', 'projects', 'recovery_batches', 'recovery_codes',
   'sessions', 'tasks', 'trusted_devices', 'user_preferences', 'users',
 ];
-const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql'];
+const MIGRATION_FILES = ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql', '0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql', '0009_ownership.sql'];
 
 describe('migrations', () => {
   it('create every table and are idempotent', async () => {
@@ -49,9 +49,11 @@ describe('SqliteDatabase', () => {
 
   it('enforces foreign keys', async () => {
     const db = await fresh();
+    await expect(db.run("INSERT INTO conversations (id, user_id) VALUES ('c', 'nope')")).rejects.toThrow(/FOREIGN KEY/i);
+    // F2.4: a message naming no owner (or a conversation that is not its owner's) is refused before the key check.
     await expect(
       db.run("INSERT INTO messages (id, conversation_id, role, content) VALUES ('m', 'nope', 'user', 'hi')"),
-    ).rejects.toThrow(/FOREIGN KEY/i);
+    ).rejects.toThrow(/owner_mismatch/);
   });
 
   it('rolls back a failed batch entirely', async () => {

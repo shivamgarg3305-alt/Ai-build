@@ -1,4 +1,4 @@
-import { respondResponseSchema, type AiStatus, type ConversationMessage, type RespondResponse } from '@assistant/shared';
+import { CONVERSATION_MAX_MESSAGES, respondResponseSchema, type AiStatus, type RespondResponse } from '@assistant/shared';
 import { GEMINI_DATA_NOTICE, type AiActivation } from '../ai/config';
 import { AiProviderError, sanitizeProviderText } from '../ai/errors';
 import type { AiGenerateResult, AiProvider } from '../ai/types';
@@ -13,11 +13,15 @@ import {
 import { AppError } from '../errors';
 import type { Services } from '../services';
 import { fitContext } from './context';
+import { appendExchange, findConversation, loadHistory, type HistoryMessage } from './conversations';
 import { buildAiRequest } from './pipeline';
 import { loadAssembly } from './service';
 
 export interface RespondInput {
-  messages: readonly ConversationMessage[];
+  /** The owner's conversation to continue; absent starts a new one. Never trusted: it is looked up by owner. */
+  conversationId?: string | undefined;
+  /** The owner's new message. The history comes from the database, never from the client. */
+  message: string;
   /** Server-side seam for later phases (memory, voice). NOT accepted from HTTP clients. */
   sessionContext?: readonly string[];
   taskInstructions?: readonly string[];
@@ -33,9 +37,12 @@ export interface RespondContext {
 }
 
 const NO_MEMORY_NOTE =
-  'No long-term memory is available yet. Only the messages supplied in this request are known to you. Do not claim to remember anything else.';
+  'No long-term memory is available yet. Only the messages of this conversation shown here are known to you. Do not claim to remember anything else.';
 const droppedNote = (n: number): string =>
   `${n} earlier message${n === 1 ? ' was' : 's were'} of this conversation left out because of length limits and ${n === 1 ? 'is' : 'are'} not available to you. Do not pretend to recall ${n === 1 ? 'it' : 'them'}.`;
+
+/** The same answer for a conversation that does not exist and one that belongs to another owner. */
+const conversationNotFound = () => AppError.notFound('Conversation not found.');
 
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -123,9 +130,10 @@ const statusOf = (error: AiProviderError): UsageOutcome['status'] =>
   error.kind === 'rate_limited' ? 'rate_limited' : error.kind === 'quota_exhausted' ? 'quota_exhausted' : error.kind === 'cancelled' ? 'cancelled' : error.kind === 'timeout' ? 'timeout' : 'error';
 
 /**
- * Receives the conversation supplied by the application, builds the instruction with the Phase 2 pipeline,
- * enforces the usage limits, calls the provider, and returns the reply together with a trace that ties it to
- * the exact instruction used. Persistence of the conversation is Phase 4; nothing about it is stored here.
+ * Continues the owner's conversation (or starts one): loads its history from the database, scoped to the owner from
+ * the server-side session, builds the instruction with the Phase 2 pipeline, enforces the usage limits, calls the
+ * provider, stores the answered exchange atomically, and returns the reply with a trace that ties it to the exact
+ * instruction used. A failed request stores no message. (F2.4: the client never supplies history or ownership.)
  */
 export async function respond(ctx: RespondContext, input: RespondInput): Promise<RespondResponse> {
   const { services, userId, requestId } = ctx;
@@ -133,6 +141,20 @@ export async function respond(ctx: RespondContext, input: RespondInput): Promise
   const ai = config.ai;
   const clock = ctx.now ?? (() => new Date());
   const sleep = ctx.sleep ?? defaultSleep;
+
+  // 0. The conversation: the owner's own, or a new one. Another owner's conversation reads exactly like a missing one.
+  let conversationId: string;
+  let create = false;
+  let history: { total: number; messages: HistoryMessage[] } = { total: 0, messages: [] };
+  if (input.conversationId !== undefined) {
+    const found = await findConversation(db, userId, input.conversationId);
+    if (!found) throw conversationNotFound();
+    conversationId = found.id;
+    history = await loadHistory(db, userId, found.id, CONVERSATION_MAX_MESSAGES);
+  } else {
+    conversationId = crypto.randomUUID();
+    create = true;
+  }
 
   if (ai.activation !== 'active') throw activationError(ai.activation);
   let provider: AiProvider;
@@ -143,8 +165,10 @@ export async function respond(ctx: RespondContext, input: RespondInput): Promise
   }
 
   // 1. Context the model will actually see, with an honest account of anything left out.
-  const fitted = fitContext(input.messages, ai.context);
-  const notes = [NO_MEMORY_NOTE, ...(fitted.dropped > 0 ? [droppedNote(fitted.dropped)] : [])];
+  const fitted = fitContext([...history.messages, { role: 'user', content: input.message }], ai.context);
+  const received = history.total + 1;
+  const dropped = received - fitted.messages.length; // older than the loaded window, or cut to fit
+  const notes = [NO_MEMORY_NOTE, ...(dropped > 0 ? [droppedNote(dropped)] : [])];
 
   // 2. The Phase 2 instruction: identity, constitution, personality, preferences, session, task.
   const assembly = await loadAssembly(db, userId, {
@@ -220,27 +244,39 @@ export async function respond(ctx: RespondContext, input: RespondInput): Promise
       fingerprint: assembly.fingerprint,
     });
 
+    const trace = {
+      requestId,
+      timestamp: clock().toISOString(),
+      provider: provider.name,
+      model: result.model,
+      instruction: {
+        permanentFingerprint: assembly.permanentFingerprint,
+        fingerprint: assembly.fingerprint,
+        versions: {
+          identity: versions['identity'] ?? 'unknown',
+          constitution: versions['constitution'] ?? 'unknown',
+          personality: versions['personality'] ?? 'unknown',
+        },
+      },
+      ...(reported ? { usage: { inputTokens: reported.inputTokens, outputTokens: reported.outputTokens, totalTokens: reported.inputTokens + reported.outputTokens } } : {}),
+    };
+
+    // 5. Store the answered exchange, owner-scoped and atomic. Nothing is stored if the conversation is gone.
+    const stored = await appendExchange(
+      db,
+      userId,
+      { conversationId, create, userMessage: input.message, reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace } } },
+      clock(),
+    );
+    if (!stored) throw conversationNotFound();
+
     return respondResponseSchema.parse({
-      message: { role: 'assistant', content: result.text },
+      conversationId,
+      message: { id: stored.replyId, role: 'assistant', content: result.text },
       complete: finishReason === 'stop',
       finishReason,
-      trace: {
-        requestId,
-        timestamp: clock().toISOString(),
-        provider: provider.name,
-        model: result.model,
-        instruction: {
-          permanentFingerprint: assembly.permanentFingerprint,
-          fingerprint: assembly.fingerprint,
-          versions: {
-            identity: versions['identity'] ?? 'unknown',
-            constitution: versions['constitution'] ?? 'unknown',
-            personality: versions['personality'] ?? 'unknown',
-          },
-        },
-        ...(reported ? { usage: { inputTokens: reported.inputTokens, outputTokens: reported.outputTokens, totalTokens: reported.inputTokens + reported.outputTokens } } : {}),
-      },
-      context: { received: fitted.received, sent: fitted.messages.length, dropped: fitted.dropped, truncated: fitted.truncated },
+      trace,
+      context: { received, sent: fitted.messages.length, dropped, truncated: dropped > 0 },
     });
   }
 }

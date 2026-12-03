@@ -32,7 +32,7 @@ npx wrangler d1 create assistant                 # prints a database_id
 Edit `wrangler.toml`: set `database_id`, and `APP_ORIGIN` to the exact https origin the Worker will serve (a custom domain or the `workers.dev` URL).
 
 ```bash
-npx wrangler d1 migrations apply DB --remote     # 0001 to 0008
+npx wrangler d1 migrations apply DB --remote     # 0001 to 0009
 openssl rand -base64 48 | npx wrangler secret put SESSION_SECRET
 printf 't1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put THROTTLE_KEYS
 printf 'd1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put DEVICE_KEYS
@@ -63,6 +63,10 @@ npm run start -w @assistant/api
 
 Keep `API_HOST` on loopback behind the reverse proxy. The client address for throttling is the socket address, so the proxy must run on the same machine; a remote proxy would put every client in one throttle bucket. Back up `DATABASE_PATH` and `STORAGE_DIR`.
 
+## Housekeeping (F2.4)
+
+Expired sessions are removed hourly: by a timer in the Node server, and by the cron trigger in `wrangler.toml` (`[triggers]`, the Worker's `scheduled` handler) on Workers. The Workers cron is **unverified** (never deployed).
+
 ## Rolling out schema changes
 
 Add the next numbered migration file, apply it to the target database (`db:migrate` locally, `wrangler d1 migrations apply DB --remote` on Cloudflare), then deploy the code that uses it. Never edit an applied migration.
@@ -71,7 +75,7 @@ Add the next numbered migration file, apply it to the target database (`db:migra
 
 - [ ] `NODE_ENV=production` and `APP_ORIGIN` set to the exact https origin users open
 - [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each
-- [ ] Migrations `0001` to `0008` applied before the new code is deployed
+- [ ] Migrations `0001` to `0009` applied before the new code is deployed (0009 adds owner-scope triggers and `messages.user_id`; upgrade-safe, no row deleted)
 - [ ] `GET /api/v1/health` returns `{"status":"ok"}`; Settings shows the detailed report as healthy
 - [ ] In a browser: the cookie is `__Host-pappu_session`, HttpOnly, Secure, SameSite=Strict; the response headers match `security-headers.ts`; no CSP violations in the console
 - [ ] Owner account created, `BOOTSTRAP_TOKEN` removed, and a second registration refused (403)

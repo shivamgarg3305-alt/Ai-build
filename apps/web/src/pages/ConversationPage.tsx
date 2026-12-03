@@ -71,7 +71,7 @@ export function ConversationPage() {
             <StatePanel
               visual={<span className="state-mark" aria-hidden="true"><ChatIcon /></span>}
               title="Your conversation will live here"
-              description="This conversation is not stored yet: it is cleared when you reload the page, and the assistant only knows what is shown here."
+              description="This conversation is kept on your server, visible only to your account. The assistant only knows what is shown here."
             />
           </div>
         ) : (

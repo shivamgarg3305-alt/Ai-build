@@ -2,6 +2,7 @@
 import { AiProviderRegistry } from './ai/registry';
 import { registerAiProviders } from './ai/setup';
 import { createApp } from './app';
+import { purgeExpiredSessions } from './auth/sessions';
 import { D1Adapter, type D1DatabaseLike } from './db/d1';
 import { loadConfig } from './env';
 import { InProcessJobRunner } from './jobs/in-process';
@@ -49,5 +50,11 @@ function getApp(env: WorkerEnv) {
 export default {
   fetch(request: Request, env: WorkerEnv): Response | Promise<Response> {
     return getApp(env).fetch(request);
+  },
+  // Housekeeping (V13), run by the cron in wrangler.toml: remove session rows that can never authenticate again.
+  // (Not executed on Cloudflare; verified locally only.)
+  async scheduled(_event: unknown, env: WorkerEnv): Promise<void> {
+    const config = loadConfig(env);
+    await purgeExpiredSessions(new D1Adapter(env.DB), config.session, new Date());
   },
 };

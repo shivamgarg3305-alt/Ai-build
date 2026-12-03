@@ -14,7 +14,7 @@ Phase 3 connects the assistant to Google Gemini and adds the conversation engine
 ## Architecture
 
 ```
-Browser (React)          POST /api/v1/assistant/respond   { messages: [{role, content}, ...] }   (session cookie)
+Browser (React)          POST /api/v1/assistant/respond   { conversationId?, message }   (session cookie; F2.4: history is server-owned)
    |                                   |
    |                      strict validation: only user/assistant roles, last must be user, unknown keys rejected
    |                                   |
@@ -134,7 +134,7 @@ The app never switches provider or model, never enables billing, and never retri
 - **Ledger.** Every attempt is a row in `ai_usage`: request id, provider, model, status, provider-reported tokens, latency, and the instruction fingerprints. **No prompt, message or instruction text is stored.**
 - **Limits.** Before each call, **one SQL statement** checks the per-minute count, the daily request count and the daily token budget (estimates for in-flight requests, provider-reported numbers once known) and records the attempt. Because check and insert are one statement, simultaneous requests cannot overshoot: verified with 8 simultaneous requests against a limit of 3 on Node/SQLite and on D1 (exactly 3 passed).
 - **Cool-downs.** After a rate limit, a quota failure, or rejected credentials/model, further requests are refused locally **without calling the provider** until the cool-down ends: the provider's `retryDelay` (at least 60 s), the next Pacific midnight for a daily quota, or five minutes for configuration errors. Cool-downs live in the database, so they survive restarts and apply across stateless Worker instances. When one ends, requests resume with no restart. Verified: 5 further requests after a quota failure reached the provider 0 times, including after a restart.
-- **Quota exhaustion for the user.** The API returns 429 `ai_quota_exhausted` with `Retry-After` and `details.retryAfterSeconds`. The server does not store the message (permanent storage is Phase 4), so the **browser keeps it**: the failed message stays in the thread, marked failed, with Retry and Edit. Nothing is lost.
+- **Quota exhaustion for the user.** The API returns 429 `ai_quota_exhausted` with `Retry-After` and `details.retryAfterSeconds`. Since F2.4 the server stores a conversation only when an exchange is answered; a failed request stores nothing, so the **browser keeps it**: the failed message stays in the thread, marked failed, with Retry and Edit. Nothing is lost.
 - **Monitoring.** `GET /api/v1/assistant/ai/status` and Settings → Assistant AI show state (`ready`, `disabled`, `cooling_down`, `limit_reached`), requests and tokens today against the limits, any pause and its reason. It calls no provider, so it costs no quota.
 - **Free quotas change.** Google sets quotas per project (not per key), differs by model, can change at any time, and is shown in AI Studio. Nothing here promises unlimited or free use. Set `AI_REQUESTS_PER_MINUTE`, `AI_REQUESTS_PER_DAY` and `AI_TOKENS_PER_DAY` **at or below** what AI Studio shows for your project.
 

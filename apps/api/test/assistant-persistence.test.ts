@@ -61,6 +61,9 @@ describe('ledger integrity', () => {
   it('refuses a permanent layer whose content changed without a version bump', async () => {
     const first = boot();
     await ensureInstructionRevisions(first.db); // a first run records the ledger
+    // F2.4: the ledger is append-only, so tampering needs the trigger dropped first (as a direct attacker would).
+    await expect(first.db.run("UPDATE instruction_revisions SET content_hash = 'deadbeef' WHERE layer = 'identity'")).rejects.toThrow(/append_only/);
+    await first.db.run('DROP TRIGGER instruction_revisions_no_update');
     const tampered = await first.db.run("UPDATE instruction_revisions SET content_hash = 'deadbeef' WHERE layer = 'identity'");
     expect(tampered.changes).toBe(1); // guard against a vacuous test
     await first.stop();
@@ -75,6 +78,9 @@ describe('ledger integrity', () => {
     const first = boot();
     await ensureInstructionRevisions(first.db);
     const token = await registerOwner(first.app); // detailed health is for a signed-in session (F2.2)
+    // F2.4: the ledger is append-only, so tampering needs the trigger dropped first (as a direct attacker would).
+    await expect(first.db.run("UPDATE instruction_revisions SET content_hash = 'deadbeef' WHERE layer = 'constitution'")).rejects.toThrow(/append_only/);
+    await first.db.run('DROP TRIGGER instruction_revisions_no_update');
     const tampered = await first.db.run("UPDATE instruction_revisions SET content_hash = 'deadbeef' WHERE layer = 'constitution'");
     expect(tampered.changes).toBe(1);
     await first.stop();

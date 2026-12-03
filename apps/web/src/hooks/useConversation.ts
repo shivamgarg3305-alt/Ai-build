@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ResponseTrace } from '@assistant/shared';
-import { ApiError, sendConversation } from '../lib/api';
+import { ApiError, fetchCurrentConversation, sendMessage } from '../lib/api';
 
 export interface MessageError {
   code: string;
@@ -23,9 +23,10 @@ export interface ChatMessage {
 }
 
 /**
- * The conversation as the browser knows it. It is NOT stored anywhere (permanent storage is a later phase):
- * reloading the page clears it. Every request carries the whole visible thread, because the model remembers nothing.
- * A message that could not be answered stays in place, marked failed, so it is never lost.
+ * The conversation as the browser shows it (F2.4: the SERVER owns it). On mount the owner's most recent stored
+ * conversation is loaded; each request sends only the new message and the conversation's id, and the server loads the
+ * history itself. A message that could not be answered is not stored by the server; it stays here, marked failed, so
+ * it is never lost.
  */
 export function useConversation() {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -34,28 +35,49 @@ export function useConversation() {
   const controllerRef = useRef<AbortController | null>(null);
   const mounted = useRef(true);
   const counter = useRef(0);
+  const conversationRef = useRef<string | null>(null);
   messagesRef.current = messages;
 
   useEffect(() => {
     mounted.current = true;
+    const loading = new AbortController();
+    fetchCurrentConversation(loading.signal)
+      .then((stored) => {
+        // Never overwrite a thread the owner has already started in this page.
+        if (!mounted.current || !stored.conversation || messagesRef.current.length > 0 || conversationRef.current) return;
+        conversationRef.current = stored.conversation.id;
+        setMessages(
+          stored.messages.map((m) => ({
+            id: m.id,
+            role: m.role,
+            content: m.content,
+            status: 'sent' as const,
+            ...(m.role === 'assistant' && !m.complete ? { incomplete: true } : {}),
+          })),
+        );
+      })
+      .catch(() => {
+        // Not loaded (offline, signed out): the page still works and a new conversation starts with the next message.
+      });
     return () => {
       mounted.current = false;
+      loading.abort();
       controllerRef.current?.abort();
     };
   }, []);
 
-  const run = useCallback(async (list: ChatMessage[], userId: string) => {
-    const history = list.filter((m) => m.status !== 'failed').map(({ role, content }) => ({ role, content }));
+  const run = useCallback(async (content: string, userId: string) => {
     const controller = new AbortController();
     controllerRef.current = controller;
     setThinking(true);
     try {
-      const reply = await sendConversation(history, controller.signal);
+      const reply = await sendMessage(content, conversationRef.current, controller.signal);
       if (!mounted.current) return;
+      conversationRef.current = reply.conversationId;
       setMessages((current) => [
         ...current.map((m) => (m.id === userId ? { ...m, status: 'sent' as const, error: undefined } : m)),
         {
-          id: `a${++counter.current}`,
+          id: reply.message.id,
           role: 'assistant' as const,
           content: reply.message.content,
           status: 'sent' as const,
@@ -82,18 +104,18 @@ export function useConversation() {
       const user: ChatMessage = { id: `u${++counter.current}`, role: 'user', content, status: 'pending' };
       const next = [...messagesRef.current, user];
       setMessages(next);
-      await run(next, user.id);
+      await run(content, user.id);
     },
     [run],
   );
 
-  /** Sends the failed message again. Safe: generating a reply has no side effect. */
+  /** Sends the failed message again. Safe: a failed request stored nothing on the server. */
   const retry = useCallback(async () => {
     const failed = messagesRef.current.find((m) => m.status === 'failed');
     if (!failed || controllerRef.current) return;
     const next = messagesRef.current.map((m) => (m.id === failed.id ? { ...m, status: 'pending' as const, error: undefined } : m));
     setMessages(next);
-    await run(next, failed.id);
+    await run(failed.content, failed.id);
   }, [run]);
 
   /** Removes the failed message and hands its text back so the user can edit it. */

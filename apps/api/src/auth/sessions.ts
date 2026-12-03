@@ -347,3 +347,19 @@ export async function revokeUserSessions(db: Database, userId: string, exceptSes
       : await db.run('DELETE FROM sessions WHERE user_id = ? AND id <> ?', [userId, exceptSessionId]);
   return changes;
 }
+
+/**
+ * Housekeeping (F2.4, V13): deletes every session row that can never authenticate again (past its absolute expiry,
+ * past the absolute cap from its creation, or idle for longer than the idle timeout). resolveSession already refuses
+ * and deletes such a row when it is presented; this removes the ones that are never presented again. It touches no
+ * live session. Returns how many rows were removed.
+ */
+export async function purgeExpiredSessions(db: Database, policy: SessionPolicy, now: Date): Promise<number> {
+  const t = now.getTime();
+  const iso = (ms: number) => new Date(ms).toISOString();
+  const { changes } = await db.run(
+    'DELETE FROM sessions WHERE expires_at <= ? OR created_at <= ? OR COALESCE(last_seen_at, created_at) <= ?',
+    [iso(t), iso(t - policy.absoluteMs), iso(t - policy.idleMs)],
+  );
+  return changes;
+}

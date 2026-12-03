@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server';
 import { AiProviderRegistry } from './ai/registry';
 import { registerAiProviders } from './ai/setup';
 import { createApp } from './app';
+import { purgeExpiredSessions } from './auth/sessions';
 import { InstructionIntegrityError, ensureInstructionRevisions } from './assistant/ledger';
 import { SqliteDatabase } from './db/sqlite';
 import { loadConfig } from './env';
@@ -66,8 +67,18 @@ const server = serve({ fetch: createApp(services).fetch, port: config.port, host
   logger.info('api listening', { host: info.address, port: info.port, env: config.env, database: config.databasePath, appOrigin: config.appOrigin, servesWeb: Boolean(config.webDistDir) });
 });
 
+// Housekeeping (V13): remove session rows that can never authenticate again. Hourly; never keeps the process alive.
+const SESSION_CLEANUP_MS = 60 * 60_000;
+const cleanup = setInterval(() => {
+  purgeExpiredSessions(db, config.session, new Date())
+    .then((removed) => { if (removed > 0) logger.info('expired sessions removed', { removed }); })
+    .catch((error: unknown) => logger.warn('expired session cleanup failed', { err: error }));
+}, SESSION_CLEANUP_MS);
+cleanup.unref();
+
 async function shutdown(signal: string) {
   logger.info('shutting down', { signal });
+  clearInterval(cleanup);
   server.close();
   await jobs.idle();
   await db.close();

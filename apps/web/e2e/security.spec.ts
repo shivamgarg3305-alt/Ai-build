@@ -405,6 +405,42 @@ test('F2.3: a sign-in makes the browser a trusted device (HttpOnly cookie); trus
   await ctx.close();
 });
 
+test('F2.4: the conversation is server-owned: the stored thread survives a reload, and another account\'s data is never reachable', async () => {
+  // Seed (synthetic) a stored exchange for the owner and a conversation of a second account, directly in the database.
+  const db = new DatabaseSync(DATABASE_PATH);
+  const owner = (db.prepare('SELECT user_id FROM owner_binding').get() as { user_id: string }).user_id;
+  db.prepare("INSERT INTO users (id, email, display_name, password_hash) VALUES ('e2e-other', 'other@example.test', 'Other', 'x')").run();
+  db.prepare("INSERT INTO conversations (id, user_id, created_at, updated_at) VALUES ('11111111-1111-4111-8111-111111111111', ?, '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:01.000Z')").run(owner);
+  db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content, created_at) VALUES ('e2e-m1', '11111111-1111-4111-8111-111111111111', ?, 'user', 'Stored owner question', '2026-01-01T00:00:00.000Z')").run(owner);
+  db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at) VALUES ('e2e-m2', '11111111-1111-4111-8111-111111111111', ?, 'assistant', 'Stored owner answer, Sir.', '{\"complete\":true}', '2026-01-01T00:00:01.000Z')").run(owner);
+  db.prepare("INSERT INTO conversations (id, user_id, created_at, updated_at) VALUES ('22222222-2222-4222-8222-222222222222', 'e2e-other', '2099-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z')").run();
+  db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content) VALUES ('e2e-x1', '22222222-2222-4222-8222-222222222222', 'e2e-other', 'user', 'Other account secret words')").run();
+  // The database itself refuses to attach the owner's message to the other account's conversation.
+  expect(() => db.prepare("INSERT INTO messages (id, conversation_id, user_id, role, content) VALUES ('e2e-bad', '22222222-2222-4222-8222-222222222222', ?, 'user', 'x')").run(owner)).toThrow(/owner_mismatch/);
+  db.close();
+
+  await page.goto('/');
+  await expect(page.getByText('Stored owner answer, Sir.')).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Stored owner question')).toBeVisible();
+  await expect(page.getByText('Other account secret words')).toHaveCount(0);
+
+  // From the page itself (same origin, with the cookie and the CSRF header), another account's conversation is a 404
+  // with no data, and a request that names an owner is refused.
+  const probe = await page.evaluate(async () => {
+    const headers = { 'content-type': 'application/json', 'x-pappu-request': '1' };
+    const read = await fetch('/api/v1/assistant/conversations/22222222-2222-4222-8222-222222222222');
+    const cont = await fetch('/api/v1/assistant/respond', { method: 'POST', headers, body: JSON.stringify({ conversationId: '22222222-2222-4222-8222-222222222222', message: 'what did they say?' }) });
+    const owned = await fetch('/api/v1/assistant/respond', { method: 'POST', headers, body: JSON.stringify({ message: 'hi', userId: 'e2e-other' }) });
+    return { read: [read.status, await read.text()], cont: [cont.status, await cont.text()], owned: owned.status };
+  });
+  expect(probe.read[0]).toBe(404);
+  expect(probe.cont[0]).toBe(404);
+  expect(probe.owned).toBe(400);
+  for (const body of [probe.read[1], probe.cont[1]]) expect(String(body)).not.toContain('Other account secret words');
+  await expectClean('server-owned conversation');
+});
+
 test('signing out deletes the cookie, and the old token no longer works anywhere', async ({ playwright }) => {
   const token = (await sessionCookies())[0]!.value;
   await page.goto('/settings');

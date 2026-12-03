@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { ConversationPage } from './ConversationPage';
-import { apiError, deferred, json, mockFetch, reply, status } from '../test/helpers';
+import { apiError, deferred, json, mockFetch, reply, status, TEST_CONVERSATION_ID } from '../test/helpers';
 
 // F2.2: the session is the browser's HttpOnly cookie; these tests mock the API, so no client-side setup is needed.
 
@@ -10,6 +10,7 @@ const sendButton = () => screen.getByRole('button', { name: 'Send' }) as HTMLBut
 const type = (text: string) => fireEvent.change(composer(), { target: { value: text } });
 const readyRoutes = (respond: Parameters<typeof mockFetch>[0][string]) => ({
   'GET /assistant/ai/status': () => json(status()),
+  'GET /assistant/conversations/current': () => json({ conversation: null, messages: [] }),
   'POST /assistant/respond': respond,
 });
 async function open() {
@@ -105,10 +106,10 @@ describe('Conversation: sending and receiving', () => {
     const call = calls.find((c) => c.key === 'POST /assistant/respond')!;
     expect(call.headers.get('authorization')).toBeNull();
     expect(call.headers.get('x-pappu-request')).toBe('1');
-    expect(call.body).toEqual({ messages: [{ role: 'user', content: 'Good evening' }] });
+    expect(call.body).toEqual({ message: 'Good evening' }); // F2.4: no history, no owner id
   });
 
-  it('sends the whole visible thread, in order, with each new message', async () => {
+  it('sends only the new message and continues the server-owned conversation by its id', async () => {
     let n = 0;
     const { calls } = mockFetch(readyRoutes(() => json(reply(`Reply ${++n}, Sir.`))));
     await open();
@@ -120,9 +121,8 @@ describe('Conversation: sending and receiving', () => {
     await screen.findByText('Reply 2, Sir.');
 
     const bodies = calls.filter((c) => c.key === 'POST /assistant/respond').map((c) => c.body);
-    expect(bodies[1]).toEqual({ messages: [
-      { role: 'user', content: 'first' }, { role: 'assistant', content: 'Reply 1, Sir.' }, { role: 'user', content: 'second' },
-    ] });
+    expect(bodies[0]).toEqual({ message: 'first' });
+    expect(bodies[1]).toEqual({ conversationId: TEST_CONVERSATION_ID, message: 'second' });
   });
 
   it('sends on Enter but not on Shift+Enter', async () => {
@@ -229,7 +229,7 @@ describe('Conversation: errors and retry', () => {
     expect(await screen.findByText('Back again, Sir.')).toBeTruthy();
     expect(screen.queryByRole('alert')).toBeNull();
     const respondCalls = calls.filter((c) => c.key === 'POST /assistant/respond');
-    expect(respondCalls[1]!.body).toEqual({ messages: [{ role: 'user', content: 'Important question' }] }); // same message, once
+    expect(respondCalls[1]!.body).toEqual({ message: 'Important question' }); // same message, once
   });
 
   it('reports a network failure clearly and recovers on retry', async () => {
@@ -283,5 +283,34 @@ describe('Conversation: errors and retry', () => {
     expect(screen.getByText('Take your time')).toBeTruthy();
     expect(calls.find((c) => c.key === 'POST /assistant/respond')!.signal?.aborted).toBe(true);
     expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy();
+  });
+});
+
+describe('Conversation: server-owned history (F2.4)', () => {
+  it('shows the stored conversation on open and continues it by id, sending no history', async () => {
+    const stored = {
+      conversation: { id: 'stored-1', createdAt: '2026-11-15T10:00:00.000Z', updatedAt: '2026-11-15T10:00:01.000Z' },
+      messages: [
+        { id: 'm1', role: 'user', content: 'Earlier question', createdAt: '2026-11-15T10:00:00.000Z', complete: true },
+        { id: 'm2', role: 'assistant', content: 'Earlier answer, Sir.', createdAt: '2026-11-15T10:00:01.000Z', complete: true },
+      ],
+    };
+    const { calls } = mockFetch({ ...readyRoutes(() => json(reply('Continued, Sir.', { conversationId: 'stored-1' }))), 'GET /assistant/conversations/current': () => json(stored) });
+    await open();
+    expect(await screen.findByText('Earlier answer, Sir.')).toBeTruthy();
+    type('Next question');
+    fireEvent.click(sendButton());
+    await screen.findByText('Continued, Sir.');
+    const body = calls.find((c) => c.key === 'POST /assistant/respond')!.body;
+    expect(body).toEqual({ conversationId: 'stored-1', message: 'Next question' });
+  });
+
+  it('still works when the stored conversation cannot be loaded', async () => {
+    const { calls } = mockFetch({ ...readyRoutes(() => json(reply('Fresh, Sir.'))), 'GET /assistant/conversations/current': () => apiError(500, 'internal_error', 'Something went wrong on the server.') });
+    await open();
+    type('Hello');
+    fireEvent.click(sendButton());
+    expect(await screen.findByText('Fresh, Sir.')).toBeTruthy();
+    expect(calls.find((c) => c.key === 'POST /assistant/respond')!.body).toEqual({ message: 'Hello' });
   });
 });

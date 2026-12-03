@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import {
   assistantIdentityResponseSchema,
+  CONVERSATION_MAX_MESSAGES,
+  type ConversationResponse,
   createPreferenceRequestSchema,
   instructionPreviewRequestSchema,
   PREFERENCE_MAX_COUNT,
@@ -19,6 +21,7 @@ import { IDENTITY_DECLARATION, IDENTITY_VERSION } from '../../assistant/identity
 import { LAYER_ORDER } from '../../assistant/layers';
 import { ensureInstructionRevisions, listRevisions } from '../../assistant/ledger';
 import { ADDRESS_TERM, COMMUNICATION_RULES, PERSONALITY_VERSION, TRAITS } from '../../assistant/personality';
+import { deleteConversation, findConversation, latestConversation, listMessages, type ConversationRow } from '../../assistant/conversations';
 import { getAiStatus, respond } from '../../assistant/respond';
 import { loadAssembly } from '../../assistant/service';
 import {
@@ -145,16 +148,46 @@ export function assistantRoutes(services: Services) {
   // Provider readiness and usage. Calls no provider, so it never consumes quota.
   routes.get('/ai/status', async (c) => c.json(await getAiStatus(services)));
 
-  // The conversation engine. The client supplies ONLY user/assistant messages; the system instruction is
-  // always built server-side by the Phase 2 pipeline, and provider/model/credentials are never client input.
+  // The conversation engine. The client supplies ONLY its new message and, to continue, a conversation id; the
+  // history is the owner's stored conversation, the system instruction is always built server-side by the Phase 2
+  // pipeline, and provider/model/credentials/ownership are never client input (F2.4).
   routes.post('/respond', async (c) => {
     const input = await parseJson(c, respondRequestSchema);
     const body = await respond(
       { services, userId: userIdOf(c), requestId: c.get('requestId'), signal: c.req.raw.signal },
-      { messages: input.messages },
+      { conversationId: input.conversationId, message: input.message },
     );
     c.header('cache-control', 'no-store');
     return c.json(body);
+  });
+
+  // The owner's stored conversations. Another owner's conversation, a missing one and a malformed id all get the
+  // same 404 with no data.
+  const conversationBody = async (userId: string, conversation: ConversationRow | null): Promise<ConversationResponse> => ({
+    conversation,
+    messages: conversation ? await listMessages(db, userId, conversation.id, CONVERSATION_MAX_MESSAGES) : [],
+  });
+
+  routes.get('/conversations/current', async (c) => {
+    const userId = userIdOf(c);
+    c.header('cache-control', 'no-store');
+    return c.json(await conversationBody(userId, await latestConversation(db, userId)));
+  });
+
+  routes.get('/conversations/:id', async (c) => {
+    const userId = userIdOf(c);
+    const conversation = await findConversation(db, userId, c.req.param('id'));
+    if (!conversation) throw AppError.notFound('Conversation not found.');
+    c.header('cache-control', 'no-store');
+    return c.json(await conversationBody(userId, conversation));
+  });
+
+  routes.delete('/conversations/:id', async (c) => {
+    const userId = userIdOf(c);
+    const id = c.req.param('id');
+    if (!(await deleteConversation(db, userId, id))) throw AppError.notFound('Conversation not found.');
+    await recordAudit(db, { userId, event: 'assistant.conversation_deleted', entityType: 'conversation', entityId: id }, new Date());
+    return c.body(null, 204);
   });
 
   return routes;

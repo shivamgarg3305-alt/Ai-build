@@ -7,6 +7,7 @@ import {
   errorResponseSchema,
   healthResponseSchema,
   meResponseSchema,
+  conversationResponseSchema,
   respondResponseSchema,
   devicesResponseSchema,
   recoveryCodesResponseSchema,
@@ -17,7 +18,7 @@ import {
   type RecoveryStatus,
   type AiStatus,
   type AuthSessionResponse,
-  type ConversationMessage,
+  type ConversationResponse,
   type HealthResponse,
   type PublicUser,
   type RespondResponse,
@@ -240,6 +241,19 @@ export const acknowledgeRecoveryNotice = (): Promise<void> => apiRequest<void>('
 // ---- assistant ---------------------------------------------------------------------------------------------------
 export const fetchAiStatus = (signal?: AbortSignal): Promise<AiStatus> => apiRequest('/assistant/ai/status', { schema: aiStatusSchema, signal });
 
-/** Sends ONLY user/assistant messages. The server builds the system instruction and chooses the provider and model. */
-export const sendConversation = (messages: readonly ConversationMessage[], signal?: AbortSignal): Promise<RespondResponse> =>
-  apiRequest('/assistant/respond', { method: 'POST', body: { messages }, schema: respondResponseSchema, signal, timeoutMs: RESPOND_TIMEOUT_MS });
+/**
+ * Sends ONLY the new message and, to continue, the conversation's id (F2.4: the server owns the conversation and loads
+ * its history itself). The server builds the system instruction and chooses the provider and model.
+ */
+export const sendMessage = (message: string, conversationId: string | null, signal?: AbortSignal): Promise<RespondResponse> =>
+  apiRequest('/assistant/respond', {
+    method: 'POST',
+    body: conversationId ? { conversationId, message } : { message },
+    schema: respondResponseSchema,
+    signal,
+    timeoutMs: RESPOND_TIMEOUT_MS,
+  });
+
+/** The owner's most recent stored conversation (empty when there is none). */
+export const fetchCurrentConversation = (signal?: AbortSignal): Promise<ConversationResponse> =>
+  apiRequest('/assistant/conversations/current', { schema: conversationResponseSchema, signal });

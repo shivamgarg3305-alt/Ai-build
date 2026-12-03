@@ -30,3 +30,8 @@ database_name = "assistant"
 # Fill in after `npx wrangler d1 create assistant` prints the id.
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
 migrations_dir = "migrations"
+
+# F2.4 housekeeping (V13): hourly removal of session rows that can never authenticate again (worker.ts `scheduled`).
+# UNVERIFIED on Cloudflare (never deployed).
+[triggers]
+crons = ["17 * * * *"]
