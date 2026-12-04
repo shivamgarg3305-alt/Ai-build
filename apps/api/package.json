@@ -16,7 +16,8 @@
     "security:recovery-key": "tsx src/security/recovery-key-cli.ts",
     "security:export-verify": "tsx src/security/export-verify-cli.ts",
     "security:deletion-journal": "tsx src/security/deletion-journal-cli.ts",
-    "security:encryption": "tsx src/security/encryption-cli.ts"
+    "security:encryption": "tsx src/security/encryption-cli.ts",
+    "security:backup": "tsx src/security/backup-cli.ts"
   },
   "dependencies": {
     "@assistant/shared": "*",

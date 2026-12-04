@@ -148,7 +148,7 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
    - Everything after the backup is gone, including sessions, devices, permission changes and audit entries.
    - The audit chain cannot detect a whole-database rollback; an older consistent backup verifies as consistent ([AUDIT.md](AUDIT.md)).
    - Sessions or devices revoked after the backup **come back**. So after a restore, run runbook 3 (**sign out everywhere**), review permissions, and consider rotating `SESSION_KEYS` and `DEVICE_KEYS` if the restore followed a compromise.
-5. **Deleted records come back with an older backup.** The deletion journal (runbook 8a) records every deletion, and `replayDeletions` (ENCRYPTION.md section 12) can re-apply those made after the backup, but the **restore procedure that runs it is not built yet**. Until it is, after restoring an older backup, check the journal (`npm run security:deletion-journal -w @assistant/api -- status`) and delete again, by hand, anything you had deleted after the backup. Never restore the journal file from the same backup as the database.
+5. **Deleted records and older backups:** use runbook 8d (`security:backup -- restore`), which re-applies every deletion made after the backup. Never restore the journal file from the same backup as the database.
 
 **Once encryption at rest exists (F10, designed, not implemented):** a restore becomes a **forward-recovery** procedure. In order, it checks:
 
@@ -204,4 +204,19 @@ Real personal data must not be stored until production key storage is decided (E
 5. Start the server. Reads now come from the encrypted copies; a damaged copy is refused (`encryption_integrity_error`), never replaced by the plaintext.
 6. **To go back:** stop the server, `-- rollback` (type `ROLL BACK TO PLAINTEXT READS`). It reports the plaintext comparison; `plaintext_changed` must never appear (if it does, stop and investigate).
 7. `-- status` shows the state at any time.
+
+## 8d. Backups and restore [host, Linux only; synthetic data only]
+
+Setup (once): set `BACKUP_KEYS=b1:<base64url of 32 random bytes>` (its own secret), `BACKUP_DIR` and `JOURNAL_BACKUP_DIR` (two dedicated directories, outside the database and journal directories). Then `npm run security:backup -w @assistant/api -- key-setup` (owner password, the offline recovery key, then type `CREATE BACKUP KEY RECOVERY COPIES`). Keep `BACKUP_KEYS` with your other escrowed secrets; the recovery key alone can still open every backup.
+
+**Backup:** stop the server; `-- create` (type `CREATE BACKUP`). It refuses if the audit log or the deletion journal does not verify. `-- list` shows every set; `-- verify <id>` (and `--journal`) checks one end to end without installing anything. Copy the backup directories to offline media yourself; nothing is deleted automatically.
+
+**Restore:** stop the server; `-- restore <id>` (type `RESTORE DATABASE FROM BACKUP`).
+- Everything written since the backup is lost; the replaced database is kept (renamed aside and copied, with hashes, into `BACKUP_DIR/restore-evidence/`).
+- Every session, trusted device, recovery-code set and unfinished action is invalidated. Sign in with the password that was valid **at backup time**, then generate new recovery codes.
+- Deletions made after the backup are re-applied from the journal. If they cannot all be proven (the live database is lost and the journal holds rebuilt deletions after the backup), the restore is refused.
+- **Journal lost:** add `--journal-backup <id>`; if that journal backup is older than the database backup, add `--journal-gap` and type `ACCEPT JOURNAL GAP` (deletions between the two cannot be re-applied).
+- **Audit log failing:** only with `--audit-failure-recovery` and `RESTORE DESPITE AUDIT FAILURE`; the failing database is kept as evidence and the restore is recorded as such.
+- **Server wrapping key or backup key lost:** add `--with-recovery-key` and type the offline recovery key (hidden).
+- **Interrupted:** `-- restore-recover` (type `RECOVER INTERRUPTED RESTORE`); the server cannot start until it succeeds.
 

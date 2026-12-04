@@ -20,6 +20,14 @@ export class SqliteDatabase implements Database {
     return new SqliteDatabase(raw);
   }
 
+  /**
+   * F10.11: a read-only connection (never writes, never checkpoints, never changes the journal mode on close), for
+   * snapshots of a live database (VACUUM INTO reads through its WAL) and for examining evidence copies.
+   */
+  static openReadOnly(path: string): SqliteDatabase {
+    return new SqliteDatabase(new DatabaseSync(path, { readOnly: true }));
+  }
+
   async all<T>(sql: string, params: SqlValue[] = []): Promise<T[]> {
     return this.raw.prepare(sql).all(...(params as SQLInputValue[])) as unknown as T[];
   }

@@ -47,6 +47,11 @@ const envSchema = z.object({
   // Node) its own SQLite file in a DIFFERENT directory from the database. Without both, deletion is refused (decision 10).
   DELETION_JOURNAL_KEYS: z.string().min(1).optional(),
   DELETION_JOURNAL_PATH: z.string().min(1).optional(),
+  // F10.11: backups. BACKUP_KEYS="b2:<base64url of 32 bytes>,b1:<...>" (newest first; its own secret, never a content
+  // key); BACKUP_DIR and JOURNAL_BACKUP_DIR: dedicated directories, outside the database and journal directories.
+  BACKUP_KEYS: z.string().min(1).optional(),
+  BACKUP_DIR: z.string().min(1).optional(),
+  JOURNAL_BACKUP_DIR: z.string().min(1).optional(),
   // One-time secret required to create the owner account. Registration is refused when it is not set.
   BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
   // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
@@ -229,6 +234,17 @@ function parseContentWrapKeys(keys: string | undefined, problems: string[]): Ses
   return parsed;
 }
 
+/** F10.11: BACKUP_KEYS, like CONTENT_WRAP_KEYS: each base64url of exactly 32 bytes; "rk" reserved. */
+function parseBackupKeys(keys: string | undefined, problems: string[]): SessionKey[] {
+  if (keys === undefined) return [];
+  const parsed = parseKeyList('BACKUP_KEYS', keys, problems);
+  for (const k of parsed) {
+    if (k.id === 'rk') problems.push('BACKUP_KEYS: the key id "rk" is reserved for the offline recovery key');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(k.secret)) problems.push(`BACKUP_KEYS: the key "${k.id}" must be base64url of exactly 32 bytes (43 characters)`);
+  }
+  return parsed;
+}
+
 function parseSessionKeys(keys: string | undefined, secret: string | undefined, problems: string[]): SessionKey[] {
   if (keys !== undefined && secret !== undefined) {
     problems.push('SESSION_KEYS and SESSION_SECRET: set one, not both (move the old secret into SESSION_KEYS as v1)');
@@ -301,6 +317,8 @@ export interface AppConfig {
   contentWrapKeys: SessionKey[];
   /** The deletion journal's keys and (Node) file. Empty keys or no path: the journal is unavailable, deletion refused. */
   deletionJournal: { keys: SessionKey[]; path: string | null };
+  /** F10.11: backup keys (newest first) and the dedicated backup directories (null when not configured). */
+  backup: { keys: SessionKey[]; dir: string | null; journalDir: string | null };
   devices: DevicePolicy;
   /** Absent: registration is refused. */
   bootstrapToken: string | undefined;
@@ -345,6 +363,22 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     if (norm(e.DELETION_JOURNAL_PATH) === norm(e.DATABASE_PATH)) extra.push('DELETION_JOURNAL_PATH: must not be the database file (the journal is a separate database)');
     else if (dir(e.DELETION_JOURNAL_PATH) === dir(e.DATABASE_PATH)) extra.push('DELETION_JOURNAL_PATH: must be in a different directory from DATABASE_PATH (so the database backups never include it)');
   }
+  const backupKeys = parseBackupKeys(e.BACKUP_KEYS, extra);
+  {
+    // F10.11: backup directories are dedicated: never the database's or the journal's directory, nor inside them.
+    const abs = (p: string) => p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/(^|\/)(\.\/)+/g, '$1').replace(/\/$/, '');
+    const parent = (p: string) => (abs(p).includes('/') ? abs(p).replace(/\/[^/]*$/, '') : '.') || '/';
+    // "." (or an empty path) contains every relative path.
+    const inside = (child: string, dir: string) => (abs(dir) === '.' || abs(dir) === '' ? !abs(child).startsWith('/') : abs(child) === abs(dir) || abs(child).startsWith(`${abs(dir)}/`));
+    const live = [e.DATABASE_PATH ? parent(e.DATABASE_PATH) : null, e.DELETION_JOURNAL_PATH && e.DELETION_JOURNAL_PATH !== ':memory:' ? parent(e.DELETION_JOURNAL_PATH) : null].filter((d): d is string => d !== null);
+    for (const [name, value] of [['BACKUP_DIR', e.BACKUP_DIR], ['JOURNAL_BACKUP_DIR', e.JOURNAL_BACKUP_DIR]] as const) {
+      if (value === undefined) continue;
+      if (live.some((d) => inside(value, d) || inside(d, value))) extra.push(`${name}: must be a dedicated directory outside (and not containing) the database and deletion-journal directories`);
+    }
+    if (e.BACKUP_DIR && e.JOURNAL_BACKUP_DIR && (inside(e.BACKUP_DIR, e.JOURNAL_BACKUP_DIR) || inside(e.JOURNAL_BACKUP_DIR, e.BACKUP_DIR))) {
+      extra.push('JOURNAL_BACKUP_DIR: must be separate from BACKUP_DIR (journal backups are never stored with database backups)');
+    }
+  }
   // F2.7: every subsystem has its OWN secrets. A secret appearing in two subsystems (or twice in one key list) is
   // refused at startup (fail closed). Messages name variables only, never values.
   checkSecretSeparation(
@@ -354,6 +388,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
       ['DEVICE_KEYS', device.ephemeral ? [] : device.keys.map((k) => k.secret)],
       ['AUDIT_KEYS', audit.ephemeral ? [] : audit.keys.map((k) => k.secret)],
       ['CONTENT_WRAP_KEYS', contentWrapKeys.map((k) => k.secret)],
+      ['BACKUP_KEYS', backupKeys.map((k) => k.secret)],
       ['DELETION_JOURNAL_KEYS', journalKeys.map((k) => k.secret)],
       ['BOOTSTRAP_TOKEN', e.BOOTSTRAP_TOKEN ? [e.BOOTSTRAP_TOKEN] : []],
       ['GEMINI_API_KEY', e.GEMINI_API_KEY ? [e.GEMINI_API_KEY] : []],
@@ -396,6 +431,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     auditKeysEphemeral: audit.ephemeral,
     contentWrapKeys,
     deletionJournal: { keys: journalKeys, path: e.DELETION_JOURNAL_PATH ?? null },
+    backup: { keys: backupKeys, dir: e.BACKUP_DIR ?? null, journalDir: e.JOURNAL_BACKUP_DIR ?? null },
     devices: { ...DEVICE_POLICY },
     session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,
