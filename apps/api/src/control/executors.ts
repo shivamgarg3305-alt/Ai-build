@@ -135,8 +135,8 @@ export const REGISTRY: Readonly<Record<ActionType, ActionDefinition>> = {
     }),
     executor: {
       kind: 'internal',
-      async perform({ db, userId }, _key, p) {
-        if (!(await removePreference(db, userId, String(p['preferenceId'])))) throw new ActionFailure('not_found');
+      async perform({ db, userId, now }, _key, p) {
+        if (!(await removePreference(db, userId, String(p['preferenceId']), now))) throw new ActionFailure('not_found');
         return { removed: true };
       },
       async lookup({ db, userId }, _key, p) {

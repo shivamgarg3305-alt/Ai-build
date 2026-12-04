@@ -148,7 +148,7 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
    - Everything after the backup is gone, including sessions, devices, permission changes and audit entries.
    - The audit chain cannot detect a whole-database rollback; an older consistent backup verifies as consistent ([AUDIT.md](AUDIT.md)).
    - Sessions or devices revoked after the backup **come back**. So after a restore, run runbook 3 (**sign out everywhere**), review permissions, and consider rotating `SESSION_KEYS` and `DEVICE_KEYS` if the restore followed a compromise.
-5. A deletion journal (re-applying deletions after a restore) is planned for a later stage and does not exist yet.
+5. **Deleted records come back with an older backup.** The deletion journal (runbook 8a) records every deletion, and `replayDeletions` (ENCRYPTION.md section 12) can re-apply those made after the backup, but the **restore procedure that runs it is not built yet**. Until it is, after restoring an older backup, check the journal (`npm run security:deletion-journal -w @assistant/api -- status`) and delete again, by hand, anything you had deleted after the backup. Never restore the journal file from the same backup as the database.
 
 **Once encryption at rest exists (F10, designed, not implemented):** a restore becomes a **forward-recovery** procedure. In order, it checks:
 
@@ -160,3 +160,19 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
 6. an authentication sweep that reports counts only.
 
 A plaintext backup from before the encryption commit is never restored for use. If the wrapping key is lost, the offline recovery key alone recovers every key (ENCRYPTION.md, section 10). See [ENCRYPTION.md](ENCRYPTION.md), sections 10, 13 and 14, including the key-loss scenarios.
+
+## 8a. Deleting is paused (deletion journal)
+
+**What you see:** deleting or rejecting anything fails with "Deleting is paused…" (`deletion_journal_unavailable` or `deletion_journal_integrity_failed`), and Settings → Security shows a critical warning. Nothing was deleted. Excluding from recall, reading and exporting still work: exclude anything you need hidden now.
+
+**Why:** every deletion is first written to a separate, signed deletion journal, so a restored backup cannot bring the record back. If the journal cannot be written or does not verify, EVIE refuses to delete rather than delete something that could come back.
+
+1. **Not configured** (`deletion_journal_unavailable`, the warning says "not configured"): set `DELETION_JOURNAL_KEYS` (`npm run setup` generates one for a new `.env`; otherwise `j1:` followed by 32+ random characters, different from every other secret) and `DELETION_JOURNAL_PATH` (a file in a **different directory** from `DATABASE_PATH`), then restart. **[host]**
+2. **Cannot be opened or written** (disk full, permissions, file moved): fix the file system problem and restart. Do not create a new empty journal in place of one that existed: the history of what was deleted would be lost.
+3. **Integrity failure** (`deletion_journal_integrity_failed`):
+   - Run `npm run security:deletion-journal -w @assistant/api -- verify` **[host]**. It prints the failure code and position only.
+   - `unknown_key_version`: a journal key that signed entries was removed from `DELETION_JOURNAL_KEYS`. Put it back (keep the new key first); verify again.
+   - `mac_invalid`, `sequence_gap`, `head_mismatch`: the journal was changed, truncated or replaced outside EVIE. **Stop.** Copy the journal file aside as evidence. Do not edit, repair or delete it, and do not restore any database backup until it is understood. Treat it like a suspected compromise (runbook 1). Restore the journal from its own backup only when that backup verifies.
+   - Deleting resumes after a restart whose startup verification succeeds.
+4. **Journal lost with no usable backup:** rebuilding it is not built yet (it needs a decision; ENCRYPTION.md section 12). Do not hand-create entries.
+

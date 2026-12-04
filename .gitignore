@@ -80,3 +80,6 @@ desktop.ini
 
 # Claude Code per-user settings (may hold personal configuration)
 .claude/settings.local.json
+
+# Deletion journal data (its own database; DELETION_JOURNAL_PATH in .env.example). Anchored: not src/journal/.
+/apps/api/journal/

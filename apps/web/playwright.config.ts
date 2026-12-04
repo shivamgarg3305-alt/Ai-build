@@ -31,6 +31,9 @@ const serverEnv: Record<string, string> = {
   THROTTLE_KEYS: `t1:${'e2e-synthetic-throttle-key-'.padEnd(48, 't')}`,
   DEVICE_KEYS: `d1:${'e2e-synthetic-device-key-'.padEnd(48, 'd')}`,
   AUDIT_KEYS: `a1:${'e2e-synthetic-audit-key-'.padEnd(48, 'a')}`,
+  // The deletion journal: its own key and its own file, in a different directory from the database (section 12).
+  DELETION_JOURNAL_KEYS: `j1:${'e2e-synthetic-journal-key-'.padEnd(48, 'j')}`,
+  DELETION_JOURNAL_PATH: join(DB_DIR, 'journal', 'deletion-journal.db'),
   BOOTSTRAP_TOKEN,
   AI_ENABLED: 'false',
 };

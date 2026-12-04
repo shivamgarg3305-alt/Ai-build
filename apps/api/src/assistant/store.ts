@@ -1,4 +1,5 @@
 import { DEFAULT_PERSONALITY_SETTINGS, personalitySettingsSchema, type PersonalitySettings, type Preference } from '@assistant/shared';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
@@ -65,7 +66,11 @@ export async function addPreference(db: Database, userId: string, text: string, 
   return preference;
 }
 
-export async function removePreference(db: Database, userId: string, id: string): Promise<boolean> {
-  const { changes } = await db.run('DELETE FROM user_preferences WHERE id = ? AND user_id = ?', [id, userId]);
-  return changes > 0;
+export async function removePreference(db: Database, userId: string, id: string, now: Date = new Date()): Promise<boolean> {
+  // Section 12: only an existing preference of this owner is journaled (intent, the deletion, committed).
+  if (!(await db.first('SELECT id FROM user_preferences WHERE id = ? AND user_id = ?', [id, userId]))) return false;
+  return journaledDeletion(db, { kind: 'preference', recordId: id, ownerId: userId }, now, async () => {
+    const { changes } = await db.run('DELETE FROM user_preferences WHERE id = ? AND user_id = ?', [id, userId]);
+    return changes > 0;
+  }, (done) => done);
 }

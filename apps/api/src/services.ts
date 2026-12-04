@@ -1,3 +1,4 @@
+import type { DeletionJournal } from './journal/deletion-journal';
 import type { Context } from 'hono';
 import type { AppEnv } from './app-env';
 import type { AppConfig } from './env';
@@ -27,6 +28,8 @@ export interface Services {
    * where Vite serves the app and proxies /api, so the browser still sees one origin).
    */
   staticAssets?: (request: Request) => Promise<Response>;
+  /** The deletion journal (docs/ENCRYPTION.md section 12). Absent or null: unavailable, so deletion is refused. */
+  deletionJournal?: DeletionJournal | null;
   /** Clock for authentication decisions (tests substitute it to move time). Defaults to the system clock. */
   now?: () => Date;
 }

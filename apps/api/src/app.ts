@@ -3,6 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { API_PREFIX } from '@assistant/shared';
 import type { AppEnv } from './app-env';
 import { attachContentKeys } from './crypto/dual-write';
+import { attachDeletionJournal } from './journal/deletion-journal';
 import { applySecurityHeaders, isApiPath } from './http/security-headers';
 import { csrfProtection } from './middleware/csrf';
 import { errorHandler, notFoundHandler } from './middleware/error-handler';
@@ -20,6 +21,8 @@ import type { Services } from './services';
 export function createApp(services: Services) {
   // F10.6: dual-write finds the server wrapping keys through the database handle (src/crypto/dual-write.ts).
   attachContentKeys(services.db, services.config.contentWrapKeys);
+  // The deletion journal travels with the database handle too (src/journal/deletion-journal.ts).
+  attachDeletionJournal(services.db, services.deletionJournal);
   const app = new Hono<AppEnv>();
 
   app.use('*', requestContext(services.logger));

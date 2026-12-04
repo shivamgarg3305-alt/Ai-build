@@ -34,6 +34,7 @@ import {
 import { withAuditChain } from '../auth/audit';
 import { findEnabledPermission, permissionDenied, revokePermission, setPermission, type GrantInfo } from '../control/permissions';
 import { sealerFor } from '../crypto/dual-write';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
 import { integrationContentUnchanged, lookupIntegrationRecords } from '../crypto/keyed-lookup';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
@@ -591,22 +592,25 @@ export async function deleteRecord(ctx: IntegrationContext, id: string): Promise
   const row = await loadRecord(ctx, id);
   if (row.status === 'deleted') return;
   const ts = ctx.now.toISOString();
-  const ok = await auditedRecord(ctx, id, 'integration.record_deleted', { provider: row.provider, scope: row.scope }, (claim) => [
+  // Section 12: journaled write-ahead (intent, this erasure, committed); refused while the journal is unavailable.
+  const ok = await journaledDeletion(ctx.db, { kind: 'integration_record', recordId: id, ownerId: ctx.userId }, ctx.now, () => auditedRecord(ctx, id, 'integration.record_deleted', { provider: row.provider, scope: row.scope }, (claim) => [
     { sql: `${eraseSql} AND provider = ? AND scope = ? AND external_id = ?`, params: [ts, claim, ts, ctx.userId, row.provider, row.scope, row.external_id] },
-  ]);
+  ]), (done) => done);
   if (!ok) throw new AppError(409, 'record_conflict', 'This record was changed by another request. Reload and try again.');
 }
 
 /** Deletes every record imported from one provider. Nothing else in EVIE is touched. */
-export async function deleteProviderRecords(ctx: IntegrationContext, providerId: string): Promise<number> {
+export async function deleteProviderRecords(ctx: IntegrationContext, providerId: string, options: { createdUpTo?: string } = {}): Promise<number> {
   const provider = providerFor(providerId);
-  const count = (await ctx.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM integration_records WHERE user_id = ? AND provider = ? AND status <> 'deleted'", [ctx.userId, provider.definition.id]))!.n;
+  // Re-applying a journaled provider deletion (section 14) erases only what existed when the owner deleted it.
+  const upTo = options.createdUpTo === undefined ? { sql: '', params: [] as string[] } : { sql: ' AND created_at <= ?', params: [options.createdUpTo] };
+  const count = (await ctx.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM integration_records WHERE user_id = ? AND provider = ? AND status <> 'deleted'${upTo.sql}`, [ctx.userId, provider.definition.id, ...upTo.params]))!.n;
   if (count === 0) return 0;
   const ts = ctx.now.toISOString();
-  await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
+  await journaledDeletion(ctx.db, { kind: 'integration_records_provider', recordId: provider.definition.id, ownerId: ctx.userId }, ctx.now, () => withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
     const audit = await link.insert({ userId: ctx.userId, event: 'integration.records_deleted', entityType: 'integration', entityId: provider.definition.id, metadata: { provider: provider.definition.id, records: count } }, ctx.now);
-    return { statements: [{ sql: `${eraseSql} AND provider = ?`, params: [ts, crypto.randomUUID(), ts, ctx.userId, provider.definition.id] }, audit.statement], result: undefined };
-  });
+    return { statements: [{ sql: `${eraseSql} AND provider = ?${upTo.sql}`, params: [ts, crypto.randomUUID(), ts, ctx.userId, provider.definition.id, ...upTo.params] }, audit.statement], result: undefined };
+  }));
   return count;
 }
 

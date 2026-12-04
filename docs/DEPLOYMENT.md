@@ -37,6 +37,7 @@ openssl rand -base64 48 | npx wrangler secret put SESSION_SECRET
 printf 't1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put THROTTLE_KEYS
 printf 'd1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put DEVICE_KEYS
 printf 'a1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put AUDIT_KEYS   # back it up separately (docs/AUDIT.md)
+printf 'j1:%s' "$(openssl rand -base64 48)" | npx wrangler secret put DELETION_JOURNAL_KEYS   # deletion journal; also needs a separate D1 binding DELETION_JOURNAL_DB (unverified); without it, deleting is refused
 openssl rand -base64 48 | npx wrangler secret put BOOTSTRAP_TOKEN
 npx wrangler deploy
 curl -s https://<your origin>/api/v1/health         # {"status":"ok"}: liveness only
@@ -57,12 +58,13 @@ npm ci
 npm run build
 export NODE_ENV=production APP_ORIGIN=https://pappu.example.com WEB_DIST_DIR=../web/dist \
        SESSION_SECRET=<32+ random chars> THROTTLE_KEYS=t1:<32+ random chars> DEVICE_KEYS=d1:<32+ random chars> AUDIT_KEYS=a1:<32+ random chars> BOOTSTRAP_TOKEN=<32+ random chars> \
-       DATABASE_PATH=/var/lib/assistant/assistant.db STORAGE_DIR=/var/lib/assistant/storage API_HOST=127.0.0.1
+       DATABASE_PATH=/var/lib/assistant/assistant.db STORAGE_DIR=/var/lib/assistant/storage API_HOST=127.0.0.1 \
+       DELETION_JOURNAL_KEYS=j1:<32+ random chars> DELETION_JOURNAL_PATH=/var/lib/assistant-journal/deletion-journal.db
 npm run db:migrate
 npm run start -w @assistant/api
 ```
 
-Keep `API_HOST` on loopback behind the reverse proxy. The client address for throttling is the socket address, so the proxy must run on the same machine; a remote proxy would put every client in one throttle bucket. Back up `DATABASE_PATH` and `STORAGE_DIR`.
+Keep `API_HOST` on loopback behind the reverse proxy. The client address for throttling is the socket address, so the proxy must run on the same machine; a remote proxy would put every client in one throttle bucket. Back up `DATABASE_PATH` and `STORAGE_DIR`, and the deletion journal (`DELETION_JOURNAL_PATH`, its own directory) **separately**: it must never be restored from the same backup as the database (ENCRYPTION.md section 12).
 
 ## Housekeeping (F2.4)
 
@@ -76,6 +78,7 @@ Add the next numbered migration file, apply it to the target database (`db:migra
 
 - [ ] `NODE_ENV=production` and `APP_ORIGIN` set to the exact https origin users open
 - [ ] `SESSION_SECRET` (or `SESSION_KEYS`), `THROTTLE_KEYS`, `DEVICE_KEYS`, `AUDIT_KEYS` and `BOOTSTRAP_TOKEN` set as secrets, 32+ random characters each, all different; `AUDIT_KEYS` backed up separately from the database
+- [ ] `DELETION_JOURNAL_KEYS` set (its own secret) and, on Node, `DELETION_JOURNAL_PATH` in a different directory from the database; `npm run security:deletion-journal -w @assistant/api -- verify` reports VERIFIED. Without the journal every deletion is refused.
 - [ ] F7: `/sw.js` is served from the origin root with `Cache-Control: no-cache` (the Node server does this; on Workers Static Assets it is unverified). `/offline.html` and `/icons/*` are served. EVIE was checked on a real iPhone (Safari, Add to Home Screen) and a real Android phone (Chrome, Install app) on the real HTTPS origin (docs/CROSS_DEVICE.md).
 - [ ] Migrations `0001` to `0015` applied before the new code is deployed (0010: audit chain, legacy audit rows kept and sealed on first start; 0011: permissions and actions; 0012: emergency switches; 0013: message sequence numbers and duplicate-safe retries; 0014: memory vault; 0015: life timeline and knowledge graph)
 - [ ] `npm run security:keys -w @assistant/api` passes with the production configuration, and every secret is distinct (docs/SECURITY.md)

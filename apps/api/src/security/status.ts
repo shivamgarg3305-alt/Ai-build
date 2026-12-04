@@ -8,6 +8,7 @@ import type { AppConfig, SessionKey } from '../env';
 import { SWITCH_LABELS, listSwitches } from './switches';
 import { keyHierarchyStatus } from '../crypto/key-store';
 import { loadServerWrappingKeys } from '../crypto/key-wrapping';
+import { journalOf } from '../journal/deletion-journal';
 
 /** F10.3: the encryption key hierarchy's state, without any key material. */
 async function encryptionStatus(db: Database, config: AppConfig, ownerId: string): Promise<NonNullable<SecurityStatus['encryption']>> {
@@ -64,11 +65,15 @@ export async function keyReport(db: Database, config: AppConfig): Promise<KeySta
   const throttle = await versionCounts(db, 'SELECT key_id AS v, COUNT(*) AS n FROM auth_throttle GROUP BY key_id');
   const devices = await versionCounts(db, 'SELECT key_version AS v, COUNT(*) AS n FROM trusted_devices WHERE revoked_at IS NULL GROUP BY key_version');
   const audit = await versionCounts(db, 'SELECT key_version AS v, COUNT(*) AS n FROM audit_logs WHERE chain_seq IS NOT NULL GROUP BY key_version');
+  // Section 12: the deletion journal lives in its own database; its entries name the journal key version that signed them.
+  const journal = journalOf(db);
+  const journalUse = journal ? await versionCounts(journal.db, 'SELECT key_version AS v, COUNT(*) AS n FROM deletion_journal GROUP BY key_version') : new Map<string, number>();
   return [
     keySet('SESSION_KEYS / SESSION_SECRET', 'Session token HMAC (sign-in cookies)', config.sessionKeys, false, sessions),
     keySet('THROTTLE_KEYS', 'Sign-in throttle bucket HMAC (email and address privacy)', config.throttleKeys, config.throttleKeysEphemeral, throttle),
     keySet('DEVICE_KEYS', 'Trusted-device token HMAC', config.deviceKeys, config.deviceKeysEphemeral, devices),
     keySet('AUDIT_KEYS', 'Audit-chain HMAC (tamper evidence)', config.auditKeys, config.auditKeysEphemeral, audit),
+    keySet('DELETION_JOURNAL_KEYS', 'Deletion-journal HMAC (erased records stay erased after a restore)', config.deletionJournal.keys, false, journalUse),
     { name: 'BOOTSTRAP_TOKEN', purpose: 'One-time owner registration', required: false, configured: config.bootstrapToken !== undefined, ephemeral: false, versions: [], missingVersions: [] },
     { name: 'GEMINI_API_KEY', purpose: 'AI provider credential (used only when live AI is on)', required: false, configured: config.ai.apiKey !== undefined, ephemeral: false, versions: [], missingVersions: [] },
   ];
@@ -94,9 +99,17 @@ export async function securityStatus(db: Database, config: AppConfig, ownerId: s
   for (const key of keys) {
     if (key.ephemeral) warn('warning', 'ephemeral_key', `${key.name} is a temporary per-process key (test mode only). Nothing it protects survives a restart.`);
     for (const missing of key.missingVersions) {
-      if (key.name === 'AUDIT_KEYS') warn('critical', 'audit_key_missing', `Audit entries signed with key "${missing.id}" (${missing.inUse}) cannot be verified: that key is no longer configured.`);
+      if (key.name === 'DELETION_JOURNAL_KEYS') warn('critical', 'deletion_journal_key_missing', `${missing.inUse} deletion-journal entr${missing.inUse === 1 ? 'y is' : 'ies are'} signed with key "${missing.id}", which is no longer configured: the journal cannot be verified and deleting is paused.`);
+      else if (key.name === 'AUDIT_KEYS') warn('critical', 'audit_key_missing', `Audit entries signed with key "${missing.id}" (${missing.inUse}) cannot be verified: that key is no longer configured.`);
       else warn('info', 'retired_key_in_use', `${missing.inUse} stored record(s) still name ${key.name} version "${missing.id}", which is no longer configured. They no longer work; this is expected after a retirement.`);
     }
+  }
+  // Section 12: deleting is refused while the journal is not configured or failed its integrity check.
+  const journal = journalOf(db);
+  if (!journal) warn('critical', 'deletion_journal_unavailable', 'The deletion journal is not configured or could not be opened, so deleting is paused (excluding, reading and exporting still work). Set DELETION_JOURNAL_KEYS and DELETION_JOURNAL_PATH; see the deletion-journal runbook.');
+  else {
+    const health = journal.health;
+    if (!health.ok) warn('critical', 'deletion_journal_integrity_failed', `The deletion journal failed its integrity check (${health.code}), so deleting is paused. Follow the deletion-journal runbook; do not repair or delete the journal.`);
   }
   if (config.bootstrapToken !== undefined) warn('warning', 'bootstrap_token_set', 'BOOTSTRAP_TOKEN is still configured although the owner exists. Remove it from the server configuration.');
   if (config.ai.activation === 'active') warn('info', 'ai_active', 'Live AI is on: conversation text is sent to the AI provider.');

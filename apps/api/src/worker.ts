@@ -4,6 +4,7 @@ import { registerAiProviders } from './ai/setup';
 import { createApp } from './app';
 import { purgeExpiredSessions } from './auth/sessions';
 import { D1Adapter, type D1DatabaseLike } from './db/d1';
+import { DeletionJournal } from './journal/deletion-journal';
 import { loadConfig } from './env';
 import { InProcessJobRunner } from './jobs/in-process';
 import { createLogger } from './logger';
@@ -14,6 +15,8 @@ interface AssetsBinding {
 
 interface WorkerEnv {
   DB: D1DatabaseLike;
+  /** The deletion journal's separate D1 database (docs/ENCRYPTION.md section 12; unverified). */
+  DELETION_JOURNAL_DB?: D1DatabaseLike;
   /** Workers Static Assets (wrangler.toml [assets]): the built PWA on the same origin as the API. */
   ASSETS?: AssetsBinding;
   [key: string]: unknown;
@@ -36,6 +39,8 @@ function getApp(env: WorkerEnv) {
       config,
       logger,
       db: new D1Adapter(env.DB),
+      // The deletion journal's own D1 database (UNVERIFIED on Cloudflare). Without it, deletion is refused.
+      deletionJournal: env.DELETION_JOURNAL_DB && config.deletionJournal.keys.length > 0 ? new DeletionJournal(new D1Adapter(env.DELETION_JOURNAL_DB), config.deletionJournal.keys) : null,
       ai,
       jobs: new InProcessJobRunner(logger),
       // Set by Cloudflare's edge; a client cannot override it.

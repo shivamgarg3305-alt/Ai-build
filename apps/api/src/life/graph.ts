@@ -38,6 +38,7 @@ import type {
 import { attribution, claimSchema, type Confidence, type KnowledgeKind } from '../assistant/evidence';
 import { withAuditChain } from '../auth/audit';
 import { sealerFor, type Sealer } from '../crypto/dual-write';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { asciiLower, likeContains, readerFor, scan } from '../crypto/encrypted-read';
 import { lifeSearchText } from '../crypto/search-text';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
@@ -534,7 +535,8 @@ export async function deleteEntity(ctx: LifeContext, id: string): Promise<void> 
       params: [await sealer.seal('life_entity_versions', 'details', { rowId: v.id, recordVersion: v.version }, '{}'), ts, v.id, id, ctx.userId, v.version, ...guardParams],
     });
   }
-  await audited(ctx, 'life_entities', id, 'life.entity_deleted', { type: row.type, from: row.status, versionsErased: row.version, linksErased: links?.n ?? 0 }, (claim) => [
+  // Section 12: journaled write-ahead (intent, this erasure, committed); refused while the journal is unavailable.
+  await journaledDeletion(ctx.db, { kind: 'life_entity', recordId: id, ownerId: ctx.userId }, ctx.now, () => audited(ctx, 'life_entities', id, 'life.entity_deleted', { type: row.type, from: row.status, versionsErased: row.version, linksErased: links?.n ?? 0 }, (claim) => [
     {
       sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, updated_at = ?
             WHERE user_id = ? AND status <> 'deleted' AND ((from_kind = 'entity' AND from_id = ?) OR (to_kind = 'entity' AND to_id = ?)) AND ${guard}`,
@@ -545,7 +547,7 @@ export async function deleteEntity(ctx: LifeContext, id: string): Promise<void> 
       sql: "UPDATE life_entities SET status = 'deleted', title = '', title_ct = NULL, search_text = '', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
       params: [ts, claim, ts, id, ctx.userId, row.status, row.version],
     },
-  ]);
+  ]));
 }
 
 // ---- reading entities ---------------------------------------------------------------------------------------------
@@ -904,9 +906,9 @@ export async function setLinkStatus(ctx: LifeContext, id: string, status: 'activ
 export async function deleteLink(ctx: LifeContext, id: string): Promise<void> {
   const l = await loadLink(ctx.db, ctx.userId, id);
   if (l.status === 'deleted') throw new AppError(409, 'life_final', 'This relationship was already deleted.');
-  await audited(ctx, 'life_links', id, 'life.link_deleted', { relation: l.relation, from: l.status }, (claim) => [
+  await journaledDeletion(ctx.db, { kind: 'life_link', recordId: id, ownerId: ctx.userId }, ctx.now, () => audited(ctx, 'life_links', id, 'life.link_deleted', { relation: l.relation, from: l.status }, (claim) => [
     { sql: "UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ?", params: [claim, ctx.now.toISOString(), id, ctx.userId, l.status] },
-  ]);
+  ]));
 }
 
 // ---- decisions ----------------------------------------------------------------------------------------------------

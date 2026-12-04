@@ -10,6 +10,7 @@
 // authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
 // numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
 import type { StoredMessage } from '@assistant/shared';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement } from '../db/types';
@@ -220,7 +221,11 @@ export async function renameConversation(db: Database, userId: string, id: strin
 }
 
 /** Deletes the owner's conversation and, by cascade, its messages. False when it is not the owner's (or absent). */
-export async function deleteConversation(db: Database, userId: string, id: string): Promise<boolean> {
-  const { changes } = await db.run('DELETE FROM conversations WHERE id = ? AND user_id = ?', [id, userId]);
-  return changes > 0;
+export async function deleteConversation(db: Database, userId: string, id: string, now: Date = new Date()): Promise<boolean> {
+  // Section 12: only an existing conversation of this owner is journaled (intent, the deletion, committed).
+  if (!(await db.first('SELECT id FROM conversations WHERE id = ? AND user_id = ?', [id, userId]))) return false;
+  return journaledDeletion(db, { kind: 'conversation', recordId: id, ownerId: userId }, now, async () => {
+    const { changes } = await db.run('DELETE FROM conversations WHERE id = ? AND user_id = ?', [id, userId]);
+    return changes > 0;
+  }, (done) => done);
 }

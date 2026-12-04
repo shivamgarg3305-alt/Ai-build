@@ -16,6 +16,8 @@ import { loadConfig } from '../src/env';
 import { InProcessJobRunner } from '../src/jobs/in-process';
 import { createLogger } from '../src/logger';
 import type { Services } from '../src/services';
+import { DeletionJournal } from '../src/journal/deletion-journal';
+import { JOURNAL_MIGRATIONS_DIR } from '../src/journal/node-journal';
 
 export const MIGRATIONS_DIR = fileURLToPath(new URL('../migrations', import.meta.url));
 export const SECRET = 'test-secret-'.padEnd(48, 'x');
@@ -31,6 +33,15 @@ export const THROTTLE_SECRET = 'test-throttle-key-'.padEnd(48, 't');
 export const DEVICE_SECRET = 'test-device-key-'.padEnd(48, 'd');
 /** F2.5 audit-chain key (its own secret, never shared with the others). */
 export const AUDIT_SECRET = 'test-audit-key-'.padEnd(48, 'a');
+/** Deletion-journal key (its own secret). Every test app has a journal (in memory) unless a test passes deletionJournal. */
+export const JOURNAL_SECRET = 'test-journal-key-'.padEnd(48, 'j');
+
+/** A fresh, migrated in-memory deletion journal (its own database, as in production). */
+export function testJournal(keys = [{ id: 'j1', secret: JOURNAL_SECRET }]): DeletionJournal {
+  const jdb = SqliteDatabase.open(':memory:');
+  migrateSqlite(jdb, JOURNAL_MIGRATIONS_DIR);
+  return new DeletionJournal(jdb, keys);
+}
 /** The app origin in tests (the development default). */
 export const APP_ORIGIN = 'http://localhost:5173';
 /** What the PAPPU web client sends on every state-changing request (F2.2 CSRF defence). */
@@ -60,13 +71,14 @@ function createTestAppInner(options: { migrate?: boolean; dbPath?: string; env?:
   const ai = new AiProviderRegistry();
   if (options.provider) ai.register(options.provider);
   const services: Services = {
-    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}`, PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, APP_ORIGIN, ...options.env }),
+    config: loadConfig({ NODE_ENV: 'test', SESSION_SECRET: SECRET, BOOTSTRAP_TOKEN: BOOTSTRAP, THROTTLE_KEYS: `t1:${THROTTLE_SECRET}`, DEVICE_KEYS: `d1:${DEVICE_SECRET}`, AUDIT_KEYS: `a1:${AUDIT_SECRET}`, DELETION_JOURNAL_KEYS: `j1:${JOURNAL_SECRET}`, DELETION_JOURNAL_PATH: ':memory:', PASSWORD_PBKDF2_ITERATIONS: TEST_ITERATIONS, APP_ORIGIN, ...options.env }),
     logger,
     db,
     ai,
     jobs: new InProcessJobRunner(logger, () => 1),
     // Tests choose the client address with a header; production entry points never read this header.
     clientIp: (c) => c.req.header('x-test-ip') ?? TEST_IP,
+    deletionJournal: testJournal(),
     ...options.overrides,
   };
   return { app: createApp(services), db, services };

@@ -10,6 +10,7 @@ import { loadConfig } from './env';
 import { ConfigError } from './errors';
 import { InProcessJobRunner } from './jobs/in-process';
 import { loadDotEnv } from './load-env';
+import { openNodeJournal } from './journal/node-journal';
 import { createLogger } from './logger';
 import type { Services } from './services';
 import { nodeStaticAssets } from './static/node-assets';
@@ -62,8 +63,24 @@ try {
 } catch (error) {
   logger.error('audit chain could not be sealed or verified', { err: error });
 }
+// The deletion journal: opened and fully verified at startup. Unavailable or not verified: every deletion is refused
+// (decision 10) until the journal verifies again; everything else keeps working.
+let deletionJournal: Awaited<ReturnType<typeof openNodeJournal>> = null;
+try {
+  deletionJournal = await openNodeJournal(config);
+  if (!deletionJournal) logger.error('deletion journal NOT configured (DELETION_JOURNAL_KEYS and DELETION_JOURNAL_PATH): deletion is refused until it is');
+  else {
+    const v = await deletionJournal.verify();
+    if (v.status === 'verified') logger.info('deletion journal verified', { entries: v.entries });
+    else logger.error('deletion journal NOT verified: deletion is refused', { entries: v.entries, codes: v.failures.map((f) => f.code) });
+  }
+} catch (error) {
+  logger.error('deletion journal could not be opened: deletion is refused', { err: error });
+  deletionJournal = null;
+}
 const services: Services = {
   config,
+  deletionJournal,
   logger,
   db,
   storage: new LocalFsStorage(config.storageDir),

@@ -133,8 +133,9 @@ export function assistantRoutes(services: Services) {
   routes.delete('/preferences/:id', requireRecentAuth(services), async (c) => {
     const userId = userIdOf(c);
     const id = c.req.param('id');
-    if (!(await removePreference(db, userId, id))) throw AppError.notFound('Preference not found.');
-    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.preference_removed', entityType: 'user_preference', entityId: id }, new Date());
+    const now = new Date();
+    if (!(await removePreference(db, userId, id, now))) throw AppError.notFound('Preference not found.');
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.preference_removed', entityType: 'user_preference', entityId: id }, now);
     return c.body(null, 204);
   });
 
@@ -231,8 +232,9 @@ export function assistantRoutes(services: Services) {
   routes.delete('/conversations/:id', requireRecentAuth(services), async (c) => {
     const userId = userIdOf(c);
     const id = c.req.param('id');
-    if (!(await deleteConversation(db, userId, id))) throw AppError.notFound('Conversation not found.');
-    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.conversation_deleted', entityType: 'conversation', entityId: id }, new Date());
+    const now = new Date();
+    if (!(await deleteConversation(db, userId, id, now))) throw AppError.notFound('Conversation not found.');
+    await recordAudit(db, services.config.auditKeys, { userId, event: 'assistant.conversation_deleted', entityType: 'conversation', entityId: id }, now);
     return c.body(null, 204);
   });
 

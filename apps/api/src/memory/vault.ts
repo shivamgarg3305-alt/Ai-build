@@ -16,6 +16,7 @@
 import type { MemoryCategory, MemoryDetail, MemoryExport, MemoryInfo, MemoryStatus, MemoryVersionInfo } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import { sealerFor, type Sealer } from '../crypto/dual-write';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { likeContains, readerFor, scan } from '../crypto/encrypted-read';
 import { lookupMemoryConflicts, lookupMemoryDuplicates } from '../crypto/keyed-lookup';
 import { normalise } from '../crypto/search-text';
@@ -323,7 +324,9 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
   // F10.6 dual-write: erased values clear their encrypted copies; the tombstone's metadata '{}' keeps a copy bound to
   // the memory's (unchanged) version.
   const metadataCt = await (await sealerFor(ctx.db, ctx.userId)).seal('memories', 'metadata', { rowId: id, recordVersion: row.version }, '{}');
-  const ok = await audited(ctx, id, event, { from: row.status, versionsErased: row.version }, (claim) => [
+  // Section 12: journaled write-ahead (intent, this erasure, committed); refused while the journal is unavailable.
+  const journal = { kind: to === 'rejected' ? ('memory_candidate' as const) : ('memory' as const), recordId: id, ownerId: ctx.userId };
+  const ok = await journaledDeletion(ctx.db, journal, ctx.now, () => audited(ctx, id, event, { from: row.status, versionsErased: row.version }, (claim) => [
     // F6: relationships that touch this memory are erased with it (their notes and sources; tombstones remain).
     {
       sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, updated_at = ?
@@ -342,7 +345,7 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
             WHERE id = ? AND user_id = ? AND status = ? AND version = ?`,
       params: [to, ts, claim, ts, metadataCt, id, ctx.userId, row.status, row.version],
     },
-  ]);
+  ]), (done) => done);
   if (!ok) throw conflictError();
 }
 

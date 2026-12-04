@@ -7,7 +7,7 @@ import { migrateSqlite } from '../src/db/migrate-node';
 import { SqliteDatabase } from '../src/db/sqlite';
 import type { Database } from '../src/db/types';
 import { loadConfig } from '../src/env';
-import { AI_ACTIVE_ENV, AI_KEY, AUDIT_SECRET, BOOTSTRAP, CSRF_HEADERS, DEVICE_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, fakeProvider, loginOwner, registerOwner, sessionTokenOf } from './helpers';
+import { AI_ACTIVE_ENV, AI_KEY, AUDIT_SECRET, BOOTSTRAP, JOURNAL_SECRET, CSRF_HEADERS, DEVICE_SECRET, MIGRATIONS_DIR, PASSWORD, SECRET, THROTTLE_SECRET, client, createTestApp, fakeProvider, loginOwner, registerOwner, sessionTokenOf } from './helpers';
 
 const START = Date.parse('2026-12-01T10:00:00.000Z');
 const MIN = 60_000;
@@ -332,11 +332,11 @@ describe('F2.7 owner-only security status', () => {
     expect(res.status).toBe(200);
     expect(res.headers.get('cache-control')).toBe('no-store');
     const text = await res.text();
-    for (const secret of [SECRET, THROTTLE_SECRET, DEVICE_SECRET, AUDIT_SECRET, BOOTSTRAP, AI_KEY]) expect(text).not.toContain(secret);
+    for (const secret of [SECRET, THROTTLE_SECRET, DEVICE_SECRET, AUDIT_SECRET, JOURNAL_SECRET, BOOTSTRAP, AI_KEY]) expect(text).not.toContain(secret);
     const status = securityStatusSchema.parse(JSON.parse(text));
     expect(status.audit.status).toBe('verified');
     expect(status.keys.map((k) => [k.name, k.configured])).toEqual([
-      ['SESSION_KEYS / SESSION_SECRET', true], ['THROTTLE_KEYS', true], ['DEVICE_KEYS', true], ['AUDIT_KEYS', true], ['BOOTSTRAP_TOKEN', true], ['GEMINI_API_KEY', true],
+      ['SESSION_KEYS / SESSION_SECRET', true], ['THROTTLE_KEYS', true], ['DEVICE_KEYS', true], ['AUDIT_KEYS', true], ['DELETION_JOURNAL_KEYS', true], ['BOOTSTRAP_TOKEN', true], ['GEMINI_API_KEY', true],
     ]);
     expect(status.switches.map((s) => [s.name, s.active])).toEqual([
       ['ai_responses', true], ['action_execution', true], ['permission_grants', true], ['device_enrollment', true], ['integrations', false], ['recording', false],

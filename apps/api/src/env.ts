@@ -42,6 +42,11 @@ const envSchema = z.object({
   AUDIT_KEYS: z.string().min(1).optional(),
   // F10.1: the server wrapping key for encryption at rest (docs/ENCRYPTION.md). Optional and UNUSED by the app so far.
   CONTENT_WRAP_KEYS: z.string().min(1).optional(),
+  // The deletion journal (docs/ENCRYPTION.md section 12, decision 5): its own HMAC keys, DELETION_JOURNAL_KEYS=
+  // "j1:secret" (the FIRST signs new entries; every key that ever signed an entry must stay listed), and (self-hosted
+  // Node) its own SQLite file in a DIFFERENT directory from the database. Without both, deletion is refused (decision 10).
+  DELETION_JOURNAL_KEYS: z.string().min(1).optional(),
+  DELETION_JOURNAL_PATH: z.string().min(1).optional(),
   // One-time secret required to create the owner account. Registration is refused when it is not set.
   BOOTSTRAP_TOKEN: z.string().min(32, 'must be at least 32 characters').max(256).optional(),
   // PBKDF2-SHA256 iterations for NEW password hashes. Owner-approved minimum and default: 600,000 (OWASP 2023
@@ -294,6 +299,8 @@ export interface AppConfig {
    * every other subsystem's secrets. Never logged or returned.
    */
   contentWrapKeys: SessionKey[];
+  /** The deletion journal's keys and (Node) file. Empty keys or no path: the journal is unavailable, deletion refused. */
+  deletionJournal: { keys: SessionKey[]; path: string | null };
   devices: DevicePolicy;
   /** Absent: registration is refused. */
   bootstrapToken: string | undefined;
@@ -330,6 +337,14 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
   const device = parseThrottleKeys(e.DEVICE_KEYS, e.NODE_ENV, extra, 'DEVICE_KEYS', 'd1');
   const audit = parseThrottleKeys(e.AUDIT_KEYS, e.NODE_ENV, extra, 'AUDIT_KEYS', 'a1');
   const contentWrapKeys = parseContentWrapKeys(e.CONTENT_WRAP_KEYS, extra);
+  const journalKeys = e.DELETION_JOURNAL_KEYS === undefined ? [] : parseKeyList('DELETION_JOURNAL_KEYS', e.DELETION_JOURNAL_KEYS, extra);
+  if (e.DELETION_JOURNAL_PATH !== undefined && e.DELETION_JOURNAL_PATH !== ':memory:') {
+    // Compared after normalising separators, "./" and repeated slashes ("data/x.db" and "./data//y.db" are one directory).
+    const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/{2,}/g, '/').replace(/(^|\/)(\.\/)+/g, '$1');
+    const dir = (p: string) => (norm(p).includes('/') ? norm(p).replace(/\/[^/]*$/, '') : '.') || '/';
+    if (norm(e.DELETION_JOURNAL_PATH) === norm(e.DATABASE_PATH)) extra.push('DELETION_JOURNAL_PATH: must not be the database file (the journal is a separate database)');
+    else if (dir(e.DELETION_JOURNAL_PATH) === dir(e.DATABASE_PATH)) extra.push('DELETION_JOURNAL_PATH: must be in a different directory from DATABASE_PATH (so the database backups never include it)');
+  }
   // F2.7: every subsystem has its OWN secrets. A secret appearing in two subsystems (or twice in one key list) is
   // refused at startup (fail closed). Messages name variables only, never values.
   checkSecretSeparation(
@@ -339,6 +354,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
       ['DEVICE_KEYS', device.ephemeral ? [] : device.keys.map((k) => k.secret)],
       ['AUDIT_KEYS', audit.ephemeral ? [] : audit.keys.map((k) => k.secret)],
       ['CONTENT_WRAP_KEYS', contentWrapKeys.map((k) => k.secret)],
+      ['DELETION_JOURNAL_KEYS', journalKeys.map((k) => k.secret)],
       ['BOOTSTRAP_TOKEN', e.BOOTSTRAP_TOKEN ? [e.BOOTSTRAP_TOKEN] : []],
       ['GEMINI_API_KEY', e.GEMINI_API_KEY ? [e.GEMINI_API_KEY] : []],
     ],
@@ -379,6 +395,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     auditKeys: audit.keys,
     auditKeysEphemeral: audit.ephemeral,
     contentWrapKeys,
+    deletionJournal: { keys: journalKeys, path: e.DELETION_JOURNAL_PATH ?? null },
     devices: { ...DEVICE_POLICY },
     session: { absoluteMs: e.SESSION_TTL_HOURS * 3_600_000, ...SESSION_POLICY_DEFAULTS },
     bootstrapToken: e.BOOTSTRAP_TOKEN,

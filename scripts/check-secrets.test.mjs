@@ -126,6 +126,10 @@ describe('setup-env', () => {
     const throttle = /^THROTTLE_KEYS=t1:(.*)$/m.exec(env)?.[1] ?? '';
     assert.ok(throttle.length >= 32, 'THROTTLE_KEYS must be generated with a secret of at least 32 characters');
     assert.ok(!(result.stdout + result.stderr).includes(throttle));
+    const journal = /^DELETION_JOURNAL_KEYS=j1:(.*)$/m.exec(env)?.[1] ?? '';
+    assert.ok(journal.length >= 32, 'DELETION_JOURNAL_KEYS must be generated with a secret of at least 32 characters');
+    assert.ok(!(result.stdout + result.stderr).includes(journal));
+    assert.match(env, /^DELETION_JOURNAL_PATH=\.\/journal\//m, 'the journal lives outside the database directory');
     if (process.platform !== 'win32') assert.equal(statSync(join(root, '.env')).mode & 0o777, 0o600);
   });
 
