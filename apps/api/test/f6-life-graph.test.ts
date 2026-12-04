@@ -1,6 +1,7 @@
 // F6: life understanding: timeline, knowledge graph, historical understanding, goals, decisions and retrieval.
 // Synthetic data only; a fake provider records what would be sent.
 import { createHash } from 'node:crypto';
+import { openExport } from '../src/crypto/export-envelope';
 import { rmSync } from 'node:fs';
 import {
   errorResponseSchema,
@@ -499,17 +500,18 @@ describe('F6 owner rights: status, exclusion, deletion and export', () => {
     const m = await ctx.entity({ type: 'milestone', title: 'Synthetic export milestone' });
     await ctx.link({ from: ctx.E(m.id), to: ctx.E(g.id), relation: 'part_of' });
     await ctx.version(g.id, { change: 'progress', details: { progress: 10 }, note: 'Started' });
-    const res = await ctx.call('GET', '/life/export');
+    // F10.9: encrypted by default; opened with its passphrase, the documented format is inside, unchanged.
+    const res = await ctx.call('POST', '/life/export', { passphrase: 'synthetic export passphrase' });
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-disposition')).toMatch(/^attachment; filename="evie-life-\d{4}-\d{2}-\d{2}\.json"$/);
+    expect(res.headers.get('content-disposition')).toMatch(/^attachment; filename="evie-life-\d{4}-\d{2}-\d{2}\.encrypted\.json"$/);
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const raw = (await res.json()) as { entities: unknown; links: unknown };
+    const raw = (await openExport(await res.text(), 'synthetic export passphrase')).archive as { entities: unknown; links: unknown };
     const body = lifeExportSchema.parse(raw);
     expect(body.entities.map((e) => [e.title, e.versions.length])).toEqual([['Synthetic export goal', 2], ['Synthetic export milestone', 1]]);
     expect(body.links).toHaveLength(1);
     expect(createHash('sha256').update(JSON.stringify({ entities: raw.entities, links: raw.links })).digest('hex')).toBe(body.sha256);
     ctx.clock.advance(11 * MIN);
-    expect((await ctx.call('GET', '/life/export')).status).toBe(403);
+    expect((await ctx.call('POST', '/life/export', { passphrase: 'synthetic export passphrase' })).status).toBe(403);
     expect(await ctx.db.all("SELECT id FROM audit_logs WHERE event = 'life.exported'")).toHaveLength(1);
   });
 });
@@ -523,7 +525,7 @@ describe('F6 security boundaries and audit', () => {
     const { token } = await createSession(ctx.db, ctx.services.config.sessionKeys, 'other', ctx.services.config.session, ctx.clock.now(), { deviceLabel: 'O' });
     const other = client(ctx.app, token);
     for (const [m, p, b] of [
-      ['GET', '/life/entities'], ['GET', `/life/entities/${e.id}`], ['GET', '/life/timeline'], ['GET', '/life/export'], ['GET', `/life/links/${l.id}`],
+      ['GET', '/life/entities'], ['GET', `/life/entities/${e.id}`], ['GET', '/life/timeline'], ['POST', '/life/export', { passphrase: 'synthetic export passphrase' }], ['POST', '/life/export/plaintext', { confirmation: 'EXPORT WITHOUT ENCRYPTION' }], ['GET', `/life/links/${l.id}`],
       ['POST', '/life/entities', { type: 'person', title: 'x' }], ['POST', `/life/entities/${e.id}/versions`, { change: 'corrected', title: 'x' }],
       ['POST', '/life/links', { from: ctx.E(e.id), to: ctx.E(e.id), relation: 'relates_to' }], ['DELETE', `/life/entities/${e.id}`], ['DELETE', `/life/links/${l.id}`],
     ] as const) {

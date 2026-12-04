@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import {
+  encryptedExportRequestSchema,
+  plaintextExportRequestSchema,
   LIFE_ENTITY_TYPES,
   LIFE_STATUSES,
   correctLifeLinkRequestSchema,
@@ -33,6 +35,7 @@ import {
   timeline,
   type LifeContext,
 } from '../../life/graph';
+import { EXPORT_MIN_ITERATIONS, sealExport } from '../../crypto/export-envelope';
 import { requireOwner } from '../../middleware/require-auth';
 import { requireRecentAuth } from '../../middleware/reauth';
 import { parseJson } from '../../middleware/validate';
@@ -95,13 +98,26 @@ export function lifeRoutes(services: Services) {
     return c.json(await timeline(ctx(c), { types, status: statuses as LifeStatus[] | undefined, from: q['from'], to: q['to'], q: q['q'], memories: q['memories'] !== '0' }));
   });
 
-  // Registered before /entities/:id. A download: attachment, never cached.
-  routes.get('/export', requireRecentAuth(services), async (c) => {
+  // F10.9 (decision 9): encrypted by default under the owner's export passphrase; a readable export only through the
+  // separate, confirmed action. Recent password, audited (format and counts only), never cached.
+  routes.post('/export', requireRecentAuth(services), async (c) => {
+    const { passphrase } = await parseJson(c, encryptedExportRequestSchema);
     const life = ctx(c);
     const body = await exportLife(life);
-    await recordAudit(db, config.auditKeys, { userId: life.userId, event: 'life.exported', metadata: { entities: body.entities.length, links: body.links.length } }, life.now);
+    const sealed = await sealExport('evie-life-export', body, passphrase, Math.max(EXPORT_MIN_ITERATIONS, config.password.iterations));
+    await recordAudit(db, config.auditKeys, { userId: life.userId, event: 'life.exported', metadata: { format: 'encrypted', entities: body.entities.length, links: body.links.length } }, life.now);
     noStore(c);
-    c.header('content-disposition', `attachment; filename="evie-life-${body.exportedAt.slice(0, 10)}.json"`);
+    c.header('content-disposition', `attachment; filename="evie-life-${body.exportedAt.slice(0, 10)}.encrypted.json"`);
+    return c.json(sealed);
+  });
+
+  routes.post('/export/plaintext', requireRecentAuth(services), async (c) => {
+    await parseJson(c, plaintextExportRequestSchema);
+    const life = ctx(c);
+    const body = await exportLife(life);
+    await recordAudit(db, config.auditKeys, { userId: life.userId, event: 'life.exported', metadata: { format: 'plaintext', entities: body.entities.length, links: body.links.length } }, life.now);
+    noStore(c);
+    c.header('content-disposition', `attachment; filename="evie-life-${body.exportedAt.slice(0, 10)}-PLAINTEXT.json"`);
     return c.json(body);
   });
 

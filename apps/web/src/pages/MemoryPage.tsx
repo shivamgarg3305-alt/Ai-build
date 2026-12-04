@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { MEMORY_CATEGORIES, type MemoryCategory, type MemoryDetail, type MemoryInfo } from '@assistant/shared';
+import { ExportPanel } from '../components/ExportPanel';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
 import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
@@ -10,6 +11,7 @@ import {
   createMemory,
   deleteMemory,
   exportMemories,
+  exportMemoriesPlaintext,
   searchMemories,
   fetchMemory,
   rejectMemory,
@@ -100,19 +102,6 @@ export function MemoryPage() {
     });
   };
 
-  const download = () =>
-    void flow.start('export your memories', async () => {
-      const text = await exportMemories();
-      setExported(text);
-      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `evie-memories-${new Date().toISOString().slice(0, 10)}.json`;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      flow.setMessage('Export ready. It is not encrypted: keep it somewhere safe.');
-    });
-
   const candidates = (memories ?? []).filter((m) => m.status === 'candidate');
   const stored = (memories ?? []).filter((m) => m.status !== 'candidate');
 
@@ -140,8 +129,9 @@ export function MemoryPage() {
           <option value="">All categories</option>
           {MEMORY_CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}
         </select>
-        <button type="button" className="btn" disabled={flow.busy} onClick={download}>Export</button>
       </div>
+
+      <ExportPanel what="memories" prefix="evie-memories" flow={flow} encrypted={exportMemories} plaintext={exportMemoriesPlaintext} onPlaintext={setExported} />
 
       <ReauthForm flow={flow} id="memory-reauth-password" />
       {flow.message ? <p className="notice" role="status">{flow.message}</p> : null}

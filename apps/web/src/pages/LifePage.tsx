@@ -15,6 +15,7 @@ import {
   type LifeTime,
   type TimelineResponse,
 } from '@assistant/shared';
+import { ExportPanel } from '../components/ExportPanel';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
 import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
@@ -26,6 +27,7 @@ import {
   deleteLifeEntity,
   deleteLifeLink,
   exportLife,
+  exportLifePlaintext,
   fetchLifeEntities,
   fetchLifeEntity,
   fetchTimeline,
@@ -207,18 +209,6 @@ export function LifePage() {
     });
   };
 
-  const download = () =>
-    void flow.start('export your life records', async () => {
-      const text = await exportLife();
-      const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `evie-life-${new Date().toISOString().slice(0, 10)}.json`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      flow.setMessage('Export ready. It is not encrypted: keep it somewhere safe.');
-    });
-
   const stateOptions = open?.type === 'goal' ? GOAL_STATES : open?.type === 'milestone' ? MILESTONE_STATES : open?.type === 'decision' ? (['decided', 'reversed'] as const) : [];
 
   return (
@@ -231,8 +221,9 @@ export function LifePage() {
         {VIEWS.map((v) => (
           <button key={v.id} type="button" className="btn" aria-pressed={view === v.id} onClick={() => setView(v.id)}>{v.label}</button>
         ))}
-        <button type="button" className="btn" disabled={flow.busy} onClick={download}>Export</button>
       </div>
+
+      <ExportPanel what="life records" prefix="evie-life" flow={flow} encrypted={exportLife} plaintext={exportLifePlaintext} />
 
       <form className="panel memory-add" onSubmit={add} aria-label="Record something">
         <label htmlFor="life-title">Record a person, place, event, goal, decision, preference …</label>

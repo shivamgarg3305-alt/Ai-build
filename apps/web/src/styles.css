@@ -229,6 +229,12 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
   border: var(--rule) solid var(--black); border-radius: var(--radius-sm);
 }
 .memory-bar input { flex: 1 1 12rem; min-width: 0; }
+/* F10.9 export panel: the same black-on-white controls as the rest of the vault. */
+.export-panel { display: grid; gap: 0.5rem; margin-bottom: 1rem; }
+.export-panel form { display: grid; gap: 0.4rem; }
+.export-panel label { font-weight: 600; }
+.export-panel input { font: inherit; min-height: 2.75rem; padding: 0.4rem 0.5rem; color: var(--black); background: var(--white); border: var(--rule) solid var(--black); border-radius: var(--radius-sm); min-width: 0; }
+.export-panel summary { cursor: pointer; min-height: 2.75rem; display: inline-flex; align-items: center; text-decoration: underline; text-underline-offset: 3px; }
 .memory-item { align-items: flex-start; }
 .memory-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
 .memory-history { margin: 0.5rem 0 0; padding-left: 1.25rem; font-size: 0.88rem; }

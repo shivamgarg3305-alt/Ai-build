@@ -940,6 +940,26 @@ export const lifeExportSchema = z.object({
 });
 export type LifeExport = z.infer<typeof lifeExportSchema>;
 
+// ---- F10.9: encrypted export (docs/ENCRYPTION.md section 11, decision 9) ------------------------------------------
+
+/** The export passphrase follows the account password policy (12 to 128 characters). It is never stored or logged. */
+export const encryptedExportRequestSchema = z.strictObject({ passphrase: passwordSchema });
+/** Typed by the owner to take a readable (unencrypted) export: the deliberate, separate control decision 9 requires. */
+export const PLAINTEXT_EXPORT_CONFIRMATION = 'EXPORT WITHOUT ENCRYPTION';
+export const plaintextExportRequestSchema = z.strictObject({ confirmation: z.literal(PLAINTEXT_EXPORT_CONFIRMATION) });
+/** The encrypted export file: AES-256-GCM under a key derived from the passphrase (PBKDF2-SHA256, >= 600,000). */
+export const encryptedExportSchema = z.object({
+  format: z.literal('evie-encrypted-export'),
+  formatVersion: z.literal(1),
+  content: z.enum(['evie-memory-export', 'evie-life-export']),
+  kdf: z.literal('PBKDF2-SHA256'),
+  iterations: z.number().int().min(600_000),
+  salt: z.string(),
+  nonce: z.string(),
+  ciphertext: z.string(),
+});
+export type EncryptedExport = z.infer<typeof encryptedExportSchema>;
+
 // ---- Integrations (F8) --------------------------------------------------------------------------------------------
 /**
  * The integration catalogue. F8 has LOCAL MOCK PROVIDERS ONLY: no real account, network or external service. Each

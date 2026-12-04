@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import {
+  encryptedExportRequestSchema,
+  plaintextExportRequestSchema,
   MEMORY_CATEGORIES,
   MEMORY_STATUSES,
   correctMemoryRequestSchema,
@@ -25,6 +27,7 @@ import {
   setStatus,
   type VaultContext,
 } from '../../memory/vault';
+import { EXPORT_MIN_ITERATIONS, sealExport } from '../../crypto/export-envelope';
 import { requireOwner } from '../../middleware/require-auth';
 import { requireRecentAuth } from '../../middleware/reauth';
 import { parseJson } from '../../middleware/validate';
@@ -77,13 +80,28 @@ export function memoryRoutes(services: Services) {
     return c.json({ memories, ...(limited ? { limited: true } : {}) });
   });
 
-  // Registered before /:id. A download: attachment, never cached.
-  routes.get('/export', requireRecentAuth(services), async (c) => {
+  // F10.9 (decision 9): the export is ENCRYPTED by default, under a passphrase the owner chooses now (the file opens
+  // with that passphrase alone, independent of the server's keys). A readable export is a separate, deliberate action:
+  // the typed confirmation phrase. Both need a password entered in the last 10 minutes, are audited with their format
+  // and counts only, and are downloads that are never cached. Registered before /:id.
+  routes.post('/export', requireRecentAuth(services), async (c) => {
+    const { passphrase } = await parseJson(c, encryptedExportRequestSchema);
     const vault = ctx(c);
     const body = await exportMemories(vault);
-    await recordAudit(db, config.auditKeys, { userId: vault.userId, event: 'memory.exported', metadata: { memories: body.memories.length } }, vault.now);
+    const sealed = await sealExport('evie-memory-export', body, passphrase, Math.max(EXPORT_MIN_ITERATIONS, config.password.iterations));
+    await recordAudit(db, config.auditKeys, { userId: vault.userId, event: 'memory.exported', metadata: { format: 'encrypted', memories: body.memories.length } }, vault.now);
     noStore(c);
-    c.header('content-disposition', `attachment; filename="evie-memories-${body.exportedAt.slice(0, 10)}.json"`);
+    c.header('content-disposition', `attachment; filename="evie-memories-${body.exportedAt.slice(0, 10)}.encrypted.json"`);
+    return c.json(sealed);
+  });
+
+  routes.post('/export/plaintext', requireRecentAuth(services), async (c) => {
+    await parseJson(c, plaintextExportRequestSchema);
+    const vault = ctx(c);
+    const body = await exportMemories(vault);
+    await recordAudit(db, config.auditKeys, { userId: vault.userId, event: 'memory.exported', metadata: { format: 'plaintext', memories: body.memories.length } }, vault.now);
+    noStore(c);
+    c.header('content-disposition', `attachment; filename="evie-memories-${body.exportedAt.slice(0, 10)}-PLAINTEXT.json"`);
     return c.json(body);
   });
 

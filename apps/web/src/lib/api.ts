@@ -16,6 +16,8 @@ import {
   actionsResponseSchema,
   permissionsResponseSchema,
   memoriesResponseSchema,
+  encryptedExportSchema,
+  PLAINTEXT_EXPORT_CONFIRMATION,
   lifeEntitiesResponseSchema,
   lifeEntityResponseSchema,
   lifeExportSchema,
@@ -389,7 +391,12 @@ export const setMemoryExcluded = (id: string, excluded: boolean): Promise<void> 
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
 /** Sensitive: may fail with reauth_required (403). Returns the export document as text, to be saved by the owner. */
-export const exportMemories = async (): Promise<string> => JSON.stringify(await apiRequest('/memories/export', { schema: memoryExportSchema }), null, 2);
+/** F10.9: the encrypted export (decision 9), as the file text to save. */
+export const exportMemories = async (passphrase: string): Promise<string> =>
+  JSON.stringify(await apiRequest('/memories/export', { method: 'POST', body: { passphrase }, schema: encryptedExportSchema }), null, 2);
+/** F10.9: the readable export, only through the separate confirmed control. */
+export const exportMemoriesPlaintext = async (): Promise<string> =>
+  JSON.stringify(await apiRequest('/memories/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: memoryExportSchema }), null, 2);
 
 // ---- life: timeline and knowledge graph (F6) ---------------------------------------------------------------------
 const lifeId = (id: string) => encodeURIComponent(id);
@@ -442,7 +449,10 @@ export const setLifeLinkStatus = (id: string, status: 'active' | 'outdated' | 'd
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteLifeLink = (id: string): Promise<void> => apiRequest<void>(`/life/links/${lifeId(id)}`, { method: 'DELETE' });
 /** Sensitive: may fail with reauth_required (403). */
-export const exportLife = async (): Promise<string> => JSON.stringify(await apiRequest('/life/export', { schema: lifeExportSchema }), null, 2);
+export const exportLife = async (passphrase: string): Promise<string> =>
+  JSON.stringify(await apiRequest('/life/export', { method: 'POST', body: { passphrase }, schema: encryptedExportSchema }), null, 2);
+export const exportLifePlaintext = async (): Promise<string> =>
+  JSON.stringify(await apiRequest('/life/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: lifeExportSchema }), null, 2);
 
 // ---- integrations (F8: local mock providers only) ----------------------------------------------------------------
 const provider = (id: string) => encodeURIComponent(id);

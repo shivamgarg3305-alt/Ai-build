@@ -117,15 +117,16 @@ async function snapshot(s: S, ids: Record<string, string>) {
     `/assistant/conversations/${ids['conv']!}`, `/assistant/conversations/${ids['conv']!}/messages`,
     '/notifications/preferences',
     '/memories', '/memories?q=garden', '/memories?q=BLOOD%20type', '/memories?q=green&history=1', '/memories?q=%C3%A4lvsj%C3%B6', '/memories?q=%C3%84lvsj%C3%B6', '/memories?q=%C3%A4ngen&history=1', '/memories?q=ngen&history=1', '/memories?q=lived&history=1', '/memories?limit=2', '/memories?status=deleted',
-    `/memories/${ids['blood']!}`, `/memories/${ids['colour']!}`, `/memories/${ids['gone']!}`, '/memories/export',
+    `/memories/${ids['blood']!}`, `/memories/${ids['colour']!}`, `/memories/${ids['gone']!}`, 'POST /memories/export/plaintext',
     '/life/entities', '/life/entities?q=garden', '/life/entities?q=tomatoes', `/life/entities/${ids['e1']!}`, `/life/entities/${ids['e2']!}`, `/life/links/${ids['link']!}`,
-    '/life/timeline', '/life/timeline?q=garden', '/life/export',
+    '/life/timeline', '/life/timeline?q=garden', 'POST /life/export/plaintext',
     '/integrations', '/integrations/records', '/integrations/records?history=1',
     '/actions', `/actions/${ids['action']!}`, '/operator/sandbox',
   ];
   const out: Record<string, unknown> = {};
   for (const p of paths) {
-    const res = await s.api('GET', p);
+    // (Exports since F10.9: the confirmed readable export, so the whole archive is compared.)
+    const res = p.startsWith('POST ') ? await s.api('POST', p.slice(5), { confirmation: 'EXPORT WITHOUT ENCRYPTION' }) : await s.api('GET', p);
     out[p] = { status: res.status, body: (await res.text()).replace(/"requestId":"[^"]*"/g, '"requestId":"-"') };
   }
   out['recall:memories'] = await retrieveForMessage(s.db, s.userId, 'what about the garden and my blood type?');

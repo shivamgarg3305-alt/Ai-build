@@ -182,7 +182,7 @@ A **link correction** creates a new link that supersedes the old one. The old li
 | Correct a relationship | `POST /api/v1/life/links/:id/corrections` | supersedes |
 | Dispute or retire a relationship | `POST /api/v1/life/links/:id/status` | |
 | Delete a relationship | `DELETE /api/v1/life/links/:id` | **recent password required** |
-| Export | `GET /api/v1/life/export` | **recent password required**; `evie-life-export` v1 with SHA-256 of `JSON.stringify({entities, links})` |
+| Export | `POST /api/v1/life/export` `{passphrase}` (encrypted, the default) or `POST /api/v1/life/export/plaintext` `{confirmation}` (readable) | **recent password required**; inside: `evie-life-export` v1 with SHA-256 of `JSON.stringify({entities, links})` (ENCRYPTION.md, F10.9) |
 
 Deleting an **F5 memory** also erases every relationship that touches it, in the same atomic batch.
 

@@ -149,8 +149,8 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Memories are categorised and versioned. Every version carries the F3 evidence classification and its provenance (source, conversation, message, event time and record time).
   - Corrections add versions and never overwrite; contradictions stay visible.
   - EVIE proposes memories only from the owner's explicit statements and only as candidates to confirm. It recalls only confirmed, non-excluded memories by keyword (no semantic search). Both are off until the owner grants the permission.
-  - Owner rights: search and filter, inspect history and sources, correct, mark outdated or disputed, exclude from recall, delete (erasure with a tombstone, re-authenticated), and export (documented JSON with a checksum, re-authenticated).
-  - Encryption, encrypted export and restore are designed, with the owner decisions listed, but not implemented.
+  - Owner rights: search and filter, inspect history and sources, correct, mark outdated or disputed, exclude from recall, delete (erasure with a tombstone, re-authenticated), and export (re-authenticated; encrypted by default under a passphrase the owner chooses, with a documented JSON archive and checksum inside; a readable file only by a separate, confirmed action).
+  - Encrypted export is implemented (F10.9). Encryption at rest is built but switched off; importing an export back (restore) is not built.
   - See [docs/MEMORY.md](docs/MEMORY.md) and [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
 - **Permanent conversations and sync foundation (F4):**
   - Create, list, switch and rename conversations, each titled from its first message.

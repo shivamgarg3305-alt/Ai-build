@@ -331,11 +331,99 @@ No path was left partially protected. Rows that only change unencrypted columns 
   - A changed `CONTENT_WRAP_KEYS` needs a restart.
 - **Life search has no web search box**, so its `limited` flag is API-only.
 
+**F10.9 (implemented): encrypted exports (section 11, decision 9; the export part of stage 6).** The memory and life exports are **encrypted by default**. A readable export exists only as the separate, confirmed action section 11 describes.
+
+*The file (`src/crypto/export-envelope.ts`):*
+
+```json
+{ "format": "evie-encrypted-export", "formatVersion": 1, "content": "evie-memory-export" | "evie-life-export",
+  "kdf": "PBKDF2-SHA256", "iterations": 600000, "salt": "<16 bytes, base64url>", "nonce": "<12 bytes>", "ciphertext": "<AES-256-GCM>" }
+```
+
+- **Encryption:**
+  - AES-256-GCM, with the key derived from the owner's **export passphrase** by PBKDF2-SHA256: at least 600,000 iterations (the account password setting), a fresh 16-byte salt and a fresh 12-byte nonce per export.
+  - **Every header field is authenticated** (bound into the associated data), so changing the content type, iteration count, salt or format version makes the file fail to open.
+- **Inside:** the existing export, unchanged (`evie-memory-export` or `evie-life-export`, version 1), including its own SHA-256 checksum. The checksum therefore travels inside the encrypted content, as the design requires.
+- **Independent of the server.** The file holds no server wrapping key, data key, wrapped key, recovery key, encrypted copy or keyed hash. It opens with the passphrase alone, anywhere (tested).
+  - The recovery-key model is untouched: the server's keys protect the database; the export passphrase protects the file.
+  - Losing the passphrase makes that file unreadable. EVIE cannot recover it, and the page says so.
+- **The passphrase:**
+  - It follows the account password policy: 12 to 128 characters, no normalisation.
+  - The design names no separate policy, so the existing approved one is reused.
+  - It is sent in the request body (as the account password is at sign-in), used once, and never stored, logged or echoed (tested).
+- **Opening (`openExport`) refuses, returning nothing:**
+  - a malformed or truncated file; an unknown format, version or KDF;
+  - iterations below 600,000 or above 10,000,000 (so a crafted file cannot make an opener run for hours);
+  - a wrong passphrase or any tampering: one AES-GCM failure, indistinguishable;
+  - an inside of another type than the header says;
+  - an inside whose checksum or structure does not verify (incomplete, or altered before sealing).
+  - Sealing refuses an inconsistent archive too.
+
+*Who may export, and how (unchanged rights, new routes):*
+
+| Route | What | Requires |
+|---|---|---|
+| `POST /api/v1/memories/export` `{passphrase}` | the encrypted memory export, `evie-memories-YYYY-MM-DD.encrypted.json` | the owner; a password entered in the last 10 minutes |
+| `POST /api/v1/life/export` `{passphrase}` | the encrypted life export, `evie-life-YYYY-MM-DD.encrypted.json` | the same |
+| `POST /api/v1/memories/export/plaintext` `{confirmation: "EXPORT WITHOUT ENCRYPTION"}` | the readable export, `…-PLAINTEXT.json` | the same, and the exact confirmation phrase |
+| `POST /api/v1/life/export/plaintext` | the same, for life | the same |
+
+- Every export is a `no-store` attachment, audited (`memory.exported` / `life.exported`) with **its format and counts only**.
+- The former one-click readable `GET …/export` routes are gone.
+- **In the web app:**
+  - "Export (encrypted)" needs the passphrase typed twice.
+  - "Export without encryption" is a separate, collapsed control that shows the warning section 11 requires and enables only when the phrase is typed exactly.
+- **While encrypted reads are on (F10.8),** the export is built from the encrypted copies. Missing keys (503) or a damaged copy (500) produce no file and no audit entry.
+
+*What an export contains, and what it does not:*
+- **Memories:** every memory of the owner, in creation order, with every version, including:
+  - content, evidence kind, confidence, source, basis, event time, recorded time, change and reason;
+  - status (candidate, active, outdated, disputed, rejected, deleted) and the retrieval exclusion;
+  - tombstones with their text erased.
+- **Life:** every entity, with every version and its details, notes, sources, evidence and times, and every relationship. Deleted records appear as tombstones.
+- **Not included** (not in the approved export scope, which names memory and life):
+  - conversations and messages;
+  - preferences and assistant settings;
+  - notification settings;
+  - imported integration records;
+  - actions and the sandbox;
+  - sessions, devices and the audit log;
+  - every encryption key.
+
+*Restoring: what is and is not proven:*
+- **Proven:** an export **opens and verifies with its passphrase alone**, independent of EVIE's server, database, keys and AI provider. This holds in tests, in a real browser download (Playwright), and with the host command:
+
+  ```bash
+  npm run security:export-verify -w @assistant/api -- <file>
+  ```
+
+  It asks for the passphrase hidden, refuses redirected input, and prints only the content type, the export time and counts. It writes nothing and prints no content.
+- **Not proven, and not built:** importing an export back into EVIE. That is a later stage (stage 8; section 14).
+  - **No export should be called restorable into EVIE until that restore exists and is validated.**
+  - What an owner holds today is a verified, documented JSON archive, readable with the passphrase by any tool that implements the envelope above.
+
+*Verified:*
+- `test/f10-encrypted-export.test.ts`: 13 tests.
+- The F5 and F6 export tests now open the encrypted file and check the same contents.
+- A web test covers both controls; the browser test downloads and opens a real export.
+- **Mutation testing:** 13 mutants are each caught:
+  - an unauthenticated header, a fixed salt or nonce;
+  - the inner checks skipped in sealing or opening, the checksum or content check removed, weak iterations accepted;
+  - the readable export without the phrase or without a recent password;
+  - an unencrypted default, the audit without its format.
+
+*Limitations:*
+- **Memory use grows with the archive.** The approved envelope is a single AES-GCM ciphertext, so the whole archive and its encryption are held in memory once (a 1,200-memory, 2,400-version archive is tested).
+  - Truly bounded memory for very large archives would need a **chunked format: an owner decision**, since the approved format is single-shot.
+  - Cloudflare Workers memory and CPU limits for large exports are **not verified**.
+- **Server-side work:** the server derives the key, about the cost of one sign-in.
+- **Import:** see "not proven, and not built" above.
+
 **Still not done:**
 
 - **encryption is off and no existing record is encrypted or hashed**: no backfill has been run and no data is migrated, so the encrypted read path is not in use on any real database;
-- encrypted exports, the deferred keyed hashes, the deletion journal, and the commit and purge steps are not built;
-- with encryption off (the only state used), the application behaves exactly as before.
+- importing an export back into EVIE, the deferred keyed hashes, the deletion journal, and the commit and purge steps are not built;
+- with encryption off (the only state used), the application behaves exactly as before, except that exports are now encrypted by default.
 
 Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
@@ -343,8 +431,9 @@ Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite)
 - Only the foundations above (F10.1 to F10.8) are built:
   - F10.7: the lookup part of stage 2 (not the replacement of the unkeyed hashes);
   - F10.6 and F10.8: stage 3 (dual-write and reading both forms);
-  - F10.8: stage 4 (decrypt-and-match search with its limits).
-  - Stages 5 to 9 below are not built.
+  - F10.8: stage 4 (decrypt-and-match search with its limits);
+  - F10.9: the encrypted-export part of stage 6 (not the deletion journal).
+  - Stages 5, 7 to 9, and the rest of 6, are not built.
 - Keys exist only where an owner has run the setup ceremony. The tests use synthetic keys only.
 - The schema has gained the key tables (0018, 0019), the encrypted columns and migration state (0020), the dual-write rules (0021) and the keyed-hash rules (0022). No existing column has changed. Nine existing rules were re-created (0020, 0022), each with its original condition verbatim; only updates that touch nothing but the new encrypted-copy and keyed-hash columns are let through.
 

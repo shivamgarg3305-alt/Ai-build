@@ -495,16 +495,24 @@ test('F5: the memory vault works in the browser: remember, correct, history, exp
   await page.getByRole('button', { name: 'History: Synthetic browser memory about sailing and rowing' }).click();
   await expect(page.getByRole('list', { name: 'History' }).getByText(/Version 1 \(created/)).toBeVisible();
 
+  // F10.9: the export is encrypted by default, under a passphrase typed twice; it opens with that passphrase alone.
   const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: 'Export' }).click();
+  const exportForm = page.getByRole('form', { name: 'Export memories (encrypted)' });
+  await exportForm.getByLabel('Export passphrase').fill('synthetic browser export passphrase');
+  await exportForm.getByLabel('Repeat the passphrase').fill('synthetic browser export passphrase');
+  await exportForm.getByRole('button', { name: 'Export (encrypted)' }).click();
   const form = page.getByRole('form', { name: 'Confirm with your password' });
   if (await form.isVisible().catch(() => false)) {
     await form.getByLabel('Password').fill(OWNER.password);
     await form.getByRole('button', { name: 'Confirm' }).click();
   }
   const file = await download;
-  expect(file.suggestedFilename()).toMatch(/^evie-memories-\d{4}-\d{2}-\d{2}\.json$/);
-  const exported = JSON.parse(await (await import('node:fs/promises')).readFile((await file.path())!, 'utf8')) as { format: string; memories: { versions: unknown[] }[] };
+  expect(file.suggestedFilename()).toMatch(/^evie-memories-\d{4}-\d{2}-\d{2}\.encrypted\.json$/);
+  const fileText = await (await import('node:fs/promises')).readFile((await file.path())!, 'utf8');
+  expect(fileText).not.toContain('sailing'); // the memory text is not readable in the file
+  const { openExport } = await import('../../api/src/crypto/export-envelope');
+  const opened = await openExport(fileText, 'synthetic browser export passphrase');
+  const exported = opened.archive as { format: string; memories: { versions: unknown[] }[] };
   expect(exported.format).toBe('evie-memory-export');
   expect(exported.memories[0]!.versions).toHaveLength(2);
 

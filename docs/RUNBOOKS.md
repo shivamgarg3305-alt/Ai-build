@@ -126,6 +126,21 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
 
 **[host]** Only a self-hosted SQLite file backup exists today. D1 export and restore **[provider]** is unverified.
 
+**Exporting your archive (F10.9).**
+- **How:** Memory and Life each have "Export (encrypted)". Choose an export passphrase (at least 12 characters) and type it twice. Your password is asked for again if it was not entered in the last 10 minutes.
+- **Keeping it safe:**
+  - Keep the passphrase apart from the file.
+  - Without the passphrase the file cannot be opened, and EVIE cannot recover it: neither the recovery key nor the server key opens an export.
+- **Checking an export file [host]:**
+
+  ```bash
+  npm run security:export-verify -w @assistant/api -- <file>
+  ```
+
+  It asks for the passphrase (hidden) and confirms the file opens, is complete and unaltered (counts only, no content). It needs no EVIE server or key.
+- **Readable export:** "Export without encryption" produces a readable `…-PLAINTEXT.json`. Anyone with that file can read everything in it. Use it only deliberately, and delete it when done.
+- **Restoring:** importing an export back into EVIE is **not built yet**. An export is a verified, readable-with-the-passphrase archive, not yet a restore path.
+
 1. Stop the server. Copy the current database aside (evidence) before replacing anything.
 2. Restore the backup file to `DATABASE_PATH`. Keep the **same key configuration** (every audit key version that signed the backup must be listed). Run `npm run db:migrate` (it applies only missing migrations, never rewrites).
 3. Start the server and check Settings → Security. The audit log should verify.

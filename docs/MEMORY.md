@@ -67,7 +67,7 @@ Evidence is validated by the F3 claim validator (`claimSchema`), with no second 
 | Confirm or reject a suggestion | `POST /api/v1/memories/:id/confirm` and `/reject` | rejecting erases the text |
 | Exclude from recall | `PUT /api/v1/memories/:id/retrieval` | |
 | Delete | `DELETE /api/v1/memories/:id` | **recent password required**; erasure (below) |
-| Export | `GET /api/v1/memories/export` | **recent password required** |
+| Export | `POST /api/v1/memories/export` `{passphrase}` (encrypted, the default) or `POST /api/v1/memories/export/plaintext` `{confirmation}` (readable) | **recent password required**; see ENCRYPTION.md, F10.9 |
 
 Every change is written in one batch with its audit-chain entry (`memory.created`, `.captured`, `.corrected`, `.status_changed`, `.confirmed`, `.rejected`, `.retrieval_excluded`, `.retrieval_included`, `.deleted`, `.exported`). The audit metadata never contains memory text or reasons.
 
@@ -98,4 +98,4 @@ A future backup system must re-apply deletions after a restore (see ENCRYPTION.m
 
 The export includes every memory in creation order with its full history. Tombstones are included with their text erased. The checksum lets the owner verify that a file is complete and unaltered (it is not a signature).
 
-**The export is plaintext JSON.** Encrypted exports wait for the key decisions in ENCRYPTION.md.
+**Since F10.9 this document is the CONTENT of the export, which is encrypted by default** (`evie-encrypted-export`, under a passphrase the owner chooses: ENCRYPTION.md, F10.9). A readable file is only produced by the separate, confirmed "export without encryption" action.

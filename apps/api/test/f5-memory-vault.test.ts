@@ -1,5 +1,6 @@
 // F5: the lifetime memory vault. Synthetic data only; a fake provider records what would be sent.
 import { createHash } from 'node:crypto';
+import { openExport } from '../src/crypto/export-envelope';
 import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -279,16 +280,17 @@ describe('F5 owner rights: deletion and export', () => {
     await ctx.create({ category: 'lesson', content: 'Check the weather before hiking' });
     const { memory } = await ctx.create({ category: 'project', content: 'Synthetic garden redesign' });
     await ctx.call('POST', `/memories/${memory.id}/corrections`, { content: 'Synthetic garden and patio redesign' });
-    const res = await ctx.call('GET', '/memories/export');
+    // F10.9: the export is encrypted by default; opened with its passphrase, the documented format is inside, unchanged.
+    const res = await ctx.call('POST', '/memories/export', { passphrase: 'synthetic export passphrase' });
     expect(res.status).toBe(200);
-    expect(res.headers.get('content-disposition')).toMatch(/^attachment; filename="evie-memories-\d{4}-\d{2}-\d{2}\.json"$/);
+    expect(res.headers.get('content-disposition')).toMatch(/^attachment; filename="evie-memories-\d{4}-\d{2}-\d{2}\.encrypted\.json"$/);
     expect(res.headers.get('cache-control')).toBe('no-store');
-    const body = memoryExportSchema.parse(await res.json());
+    const body = memoryExportSchema.parse((await openExport(await res.text(), 'synthetic export passphrase')).archive);
     expect(body.memories).toHaveLength(2);
     expect(body.memories[1]!.versions.map((v) => v.content)).toEqual(['Synthetic garden redesign', 'Synthetic garden and patio redesign']);
     expect(createHash('sha256').update(JSON.stringify(body.memories)).digest('hex')).toBe(body.sha256);
     ctx.clock.advance(11 * MIN);
-    expect((await ctx.call('GET', '/memories/export')).status).toBe(403);
+    expect((await ctx.call('POST', '/memories/export', { passphrase: 'synthetic export passphrase' })).status).toBe(403);
     expect(await ctx.db.all("SELECT id FROM audit_logs WHERE event = 'memory.exported'")).toHaveLength(1);
   });
 });
@@ -300,7 +302,7 @@ describe('F5 security boundaries and audit', () => {
     await ctx.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('other', 'o@example.test', 'O', 'x')");
     const { token } = await createSession(ctx.db, ctx.services.config.sessionKeys, 'other', ctx.services.config.session, ctx.clock.now(), { deviceLabel: 'O' });
     const other = client(ctx.app, token);
-    for (const [m, p, b] of [['GET', '/memories'], ['GET', `/memories/${memory.id}`], ['GET', '/memories/export'], ['POST', '/memories', { category: 'fact', content: 'x' }], ['DELETE', `/memories/${memory.id}`]] as const) {
+    for (const [m, p, b] of [['GET', '/memories'], ['GET', `/memories/${memory.id}`], ['POST', '/memories/export', { passphrase: 'synthetic export passphrase' }], ['POST', '/memories/export/plaintext', { confirmation: 'EXPORT WITHOUT ENCRYPTION' }], ['POST', '/memories', { category: 'fact', content: 'x' }], ['DELETE', `/memories/${memory.id}`]] as const) {
       const res = await other(m, p, b);
       expect(res.status, `${m} ${p}`).toBe(403);
       expect(await res.text()).not.toContain('Private synthetic fact');
