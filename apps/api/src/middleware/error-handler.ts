@@ -26,6 +26,12 @@ export const errorHandler: ErrorHandler<AppEnv> = (err, c) => {
     log.error('password derivation refused by the runtime', { iterations: err.iterations, err });
     return c.json(body('authentication_unavailable', 'Authentication is temporarily unavailable. Please try again later.', requestId), 503);
   }
+  // F10.6: the database refused a write whose encrypted copy did not match the encryption state (migration 0021):
+  // encryption was switched on or off while this request was saving. Nothing was written; a retry is safe.
+  if (err instanceof Error && /dual_write_required/.test(err.message)) {
+    log.warn('write refused: encryption state changed during the request', { code: 'encryption_state_changed' });
+    return c.json(body('encryption_state_changed', 'Encrypted storage changed while this was being saved. Nothing was saved; please try again.', requestId), 409);
+  }
   if (err instanceof HTTPException) {
     log.warn('http exception', { status: err.status, err });
     return c.json(body('http_error', err.message || 'Request failed.', requestId), err.status);

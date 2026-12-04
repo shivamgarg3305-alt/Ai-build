@@ -1,4 +1,5 @@
 import type { PublicUser } from '@assistant/shared';
+import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 
 interface UserRow {
@@ -32,11 +33,13 @@ export async function registerOwner(
 ): Promise<PublicUser | null> {
   const id = crypto.randomUUID();
   const ts = now.toISOString();
+  // F10.6 dual-write (the new owner's own copies; NULL while encryption is off).
+  const ct = await (await sealerFor(db, id)).sealRow('users', { rowId: id }, { email: input.email, display_name: input.displayName });
   await db.batch([
     {
-      sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at)
-            SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
-      params: [id, input.email, input.displayName, input.passwordHash, ts, ts],
+      sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at, email_ct, display_name_ct)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
+      params: [id, input.email, input.displayName, input.passwordHash, ts, ts, ct['email_ct'] ?? null, ct['display_name_ct'] ?? null],
     },
     { sql: 'INSERT INTO owner_binding (id, user_id, bound_at) SELECT 1, id, ? FROM users WHERE id = ?', params: [ts, id] },
   ]);

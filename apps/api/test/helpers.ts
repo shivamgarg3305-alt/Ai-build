@@ -1,4 +1,11 @@
+import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { afterEach } from 'vitest';
+import { randomKeyBytes, toBase64Url } from '../src/crypto/content-crypto';
+import { FIELD_REGISTRY, readEncryptedField } from '../src/crypto/encrypted-storage';
+import { initialiseKeyHierarchy, loadKeyHierarchy } from '../src/crypto/key-store';
+import { generateRecoveryKey, loadServerWrappingKeys } from '../src/crypto/key-wrapping';
+import type { Database } from '../src/db/types';
 import { CSRF_HEADER, CSRF_HEADER_VALUE, SESSION_COOKIE } from '@assistant/shared';
 import { AiProviderRegistry } from '../src/ai/registry';
 import type { AiGenerateRequest, AiGenerateResult, AiProvider } from '../src/ai/types';
@@ -41,6 +48,12 @@ export function sessionTokenOf(res: Response): string | null {
 export const sessionCookieHeader = (token: string): Record<string, string> => ({ cookie: `${SESSION_COOKIE}=${token}` });
 
 export function createTestApp(options: { migrate?: boolean; dbPath?: string; env?: Record<string, string>; provider?: AiProvider; overrides?: Partial<Services> } = {}) {
+  const created = createTestAppInner(SWEEP ? { ...options, env: { CONTENT_WRAP_KEYS: `sweep:${SWEEP_WRAP_SECRET}`, ...options.env } } : options);
+  if (SWEEP) sweepApps.set(created.app, { db: created.services.db, services: created.services });
+  return created;
+}
+
+function createTestAppInner(options: { migrate?: boolean; dbPath?: string; env?: Record<string, string>; provider?: AiProvider; overrides?: Partial<Services> } = {}) {
   const db = SqliteDatabase.open(options.dbPath ?? ':memory:');
   if (options.migrate !== false) migrateSqlite(db, MIGRATIONS_DIR);
   const logger = createLogger({ level: 'silent' });
@@ -83,7 +96,76 @@ export async function registerOwner(app: Requester): Promise<string> {
     headers: { 'content-type': 'application/json', ...CSRF_HEADERS },
     body: JSON.stringify({ email: 'owner@example.test', displayName: 'Owner', password: PASSWORD, bootstrapToken: BOOTSTRAP }),
   });
-  return requireToken(res);
+  const token = requireToken(res);
+  if (SWEEP) await activateSweep(app);
+  return token;
+}
+
+// ---- F10.6 dual-write sweep (opt-in: npm run test:dual-write-sweep -w @assistant/api) ------------------------------
+// Runs the WHOLE existing suite with encrypted storage switched on: when a test registers the owner, synthetic keys are
+// initialised and the state moves to 'backfilling', so every application write path then runs under dual-write and
+// the database's dual_write_required rules. After each test every stored copy is decrypted and compared with its
+// plaintext, and every value written after activation must have one. Synthetic keys only, generated per run.
+const SWEEP = process.env['EVIE_DUAL_WRITE_SWEEP'] === '1';
+const SWEEP_WRAP_SECRET = toBase64Url(randomKeyBytes());
+const covered = new Set<string>();
+const sweepApps = new Map<unknown, { db: Database; services: Services; ownerId?: string; marks?: Map<string, number> }>();
+
+async function activateSweep(app: Requester): Promise<void> {
+  const entry = sweepApps.get(app);
+  const binding = entry ? await entry.db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1') : null;
+  if (!entry || !binding || entry.ownerId) return;
+  const { db, services } = entry;
+  const wrapKeys = await loadServerWrappingKeys(services.config.contentWrapKeys);
+  await initialiseKeyHierarchy({ db, auditKeys: services.config.auditKeys, userId: binding.user_id, now: new Date(), wrapKeys }, generateRecoveryKey());
+  const marks = new Map<string, number>();
+  for (const t of new Set(FIELD_REGISTRY.map((f) => f.table))) marks.set(t, (await db.first<{ m: number | null }>(`SELECT MAX(rowid) AS m FROM ${t}`))?.m ?? 0);
+  await db.run("UPDATE encryption_state SET state = 'backfilling' WHERE id = 1 AND state = 'plaintext'");
+  entry.ownerId = binding.user_id;
+  entry.marks = marks;
+}
+
+if (SWEEP) {
+  afterEach(async () => {
+    const problems: string[] = [];
+    for (const { db, services, ownerId, marks } of sweepApps.values()) {
+      if (!ownerId || !marks) continue;
+      let keys;
+      try {
+        keys = await loadKeyHierarchy({ db, userId: ownerId, wrapKeys: await loadServerWrappingKeys(services.config.contentWrapKeys) });
+      } catch {
+        continue; // the database was closed or replaced by the test
+      }
+      for (const f of FIELD_REGISTRY) {
+        const version = f.versionColumn ?? 'NULL';
+        const rows = await db
+          .all<{ rid: number; rowId: string; ownerId: string; v: number | null; plain: string | null; ct: string | null }>(
+            `SELECT rowid AS rid, ${f.idColumn} AS rowId, ${f.ownerColumn} AS ownerId, ${version} AS v, ${f.column} AS plain, ${f.ctColumn} AS ct FROM ${f.table}`,
+          )
+          .catch(() => []);
+        for (const row of rows) {
+          const where = `${f.table}.${f.column} rowid ${row.rid}`;
+          const empty = row.plain === null || row.plain === '';
+          if (row.ct !== null && row.rid > (marks.get(f.table) ?? 0)) covered.add(`${f.table}.${f.column}`);
+          if (row.ct === null) {
+            if (!empty && row.rid > (marks.get(f.table) ?? 0) && row.ownerId === ownerId) problems.push(`${where}: written after activation without a copy`);
+            continue;
+          }
+          if (empty) {
+            problems.push(`${where}: copy on an empty value`);
+            continue;
+          }
+          const plain = await readEncryptedField(keys, f, { rowId: String(row.rowId), ownerId: String(row.ownerId), recordVersion: row.v }, row.ct).catch(() => null);
+          if (plain !== row.plain) problems.push(`${where}: copy does not decrypt to the plaintext`);
+        }
+      }
+    }
+    sweepApps.clear();
+    const report = process.env['EVIE_DUAL_WRITE_SWEEP_REPORT'];
+    if (report && covered.size > 0) appendFileSync(report, `${[...covered].join('\n')}\n`);
+    covered.clear();
+    if (problems.length > 0) throw new Error(`dual-write sweep: ${problems.join('; ')}`);
+  });
 }
 
 export async function loginOwner(app: Requester): Promise<string> {

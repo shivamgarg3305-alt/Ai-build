@@ -89,12 +89,16 @@ All of these run **on the server**, in an interactive terminal: `npm run securit
 - **Older backups:** they still open with the lost key. If it could be found, treat them as exposed and destroy them.
 - **If both are lost:** if **both** the recovery key and the server wrapping key are lost, the encrypted archive cannot be recovered.
 
-**Encrypted storage (F10.5): nothing to operate yet.**
+**Encrypted storage (F10.5, F10.6): nothing to operate yet.**
 
-- Migration 0020 only adds empty encrypted columns and the migration-state tables. The application does not use them.
-- There is no command to start a backfill, and none should be run until dual-write (stage 3) exists. See ENCRYPTION.md, F10.5.
-- Settings shows nothing for it yet.
-- If `encryption_state` is ever not `plaintext` on a real database, treat it as unexpected and stop. Rolling back clears only the new columns.
+- Migration 0020 adds the empty encrypted columns and the migration state. 0021 makes the database refuse any write that would let a plaintext value and its encrypted copy disagree.
+- With encryption off (`plaintext`, the default and the only state in use), the application writes no copies and needs no key.
+- There is no command to start a backfill, and none should be run on a real database: the data migration is a later, owner-approved stage. See ENCRYPTION.md, F10.5 and F10.6.
+- **If a request fails with `encryption_state_changed` (409):** encryption was switched on or off while it was saving. Nothing was saved; try again.
+- **If requests fail with `encryption_unavailable` (503):** encryption is on, but the wrapping key is missing or the keys do not load. Nothing was saved.
+  - Restore `CONTENT_WRAP_KEYS` and check the keys with `security:recovery-key status`.
+  - Never turn the rules off to get writes through.
+- If `encryption_state` is ever not `plaintext` on a real database, treat it as unexpected and stop. Rolling back clears only the encrypted copies; plaintext is never touched.
 
 ## 6a. An action needs reconciliation (F9)
 

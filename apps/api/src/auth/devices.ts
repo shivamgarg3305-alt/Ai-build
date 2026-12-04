@@ -11,6 +11,7 @@
 // and (at sign-in) belongs to the account whose password is being tried.
 import { DEVICE_COOKIE, type DeviceInfo } from '@assistant/shared';
 import type { Database, SqlStatement } from '../db/types';
+import { sealerFor } from '../crypto/dual-write';
 import type { DevicePolicy, SessionKey } from '../env';
 import { timingSafeEqual } from './password';
 
@@ -142,10 +143,11 @@ export async function issueDevice(db: Database, keys: readonly SessionKey[], use
     const stale = await db.all<{ id: string }>('SELECT id FROM trusted_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_used_at, created_at LIMIT ?', [userId, overflow]);
     for (const { id } of stale) statements.push(...revocationStatements(userId, id, 'limit', ts));
   }
+  const labelCt = await (await sealerFor(db, userId)).seal('trusted_devices', 'label', { rowId: deviceId }, label);
   statements.push({
-    sql: `INSERT INTO trusted_devices (id, user_id, token_hash, key_version, label, created_at, last_used_at, expires_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    params: [deviceId, userId, await hmacHex(key.secret, secret), key.id, label, ts, ts, expiresAt],
+    sql: `INSERT INTO trusted_devices (id, user_id, token_hash, key_version, label, created_at, last_used_at, expires_at, label_ct)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    params: [deviceId, userId, await hmacHex(key.secret, secret), key.id, label, ts, ts, expiresAt, labelCt],
   });
   await db.batch(statements);
   return { deviceId, secret, expiresAt };

@@ -1,6 +1,7 @@
 import type { SessionInfo } from '@assistant/shared';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { AuthContext } from '../app-env';
+import { sealerFor } from '../crypto/dual-write';
 import type { SessionKey, SessionPolicy } from '../env';
 import { withAuditChain } from './audit';
 
@@ -82,10 +83,11 @@ export async function createSession(
   const expiresAt = new Date(now.getTime() + policy.absoluteMs).toISOString();
   // A new session starts its own lineage, unless it replaces this browser's session of the same user (sign-in again),
   // in which case it continues that lineage (migration 0007, N2).
+  const labelCt = await (await sealerFor(db, userId)).seal('sessions', 'device_label', { rowId: sessionId }, options.deviceLabel);
   await db.run(
-    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId, options.deviceId ?? null],
+    `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id, device_label_ct)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId, options.deviceId ?? null, labelCt],
   );
   return { token, sessionId, expiresAt };
 }
@@ -180,7 +182,7 @@ export async function rotateSession(
   const token = generateToken();
   const sessionId = crypto.randomUUID();
   const ts = now.toISOString();
-  await db.batch([rotationInsert(sessionId, await hashToken(current.secret, token), current.id, ts, old, null), rotationDelete(old, null)]);
+  await db.batch([await rotationInsert(db, sessionId, await hashToken(current.secret, token), current.id, ts, old, null), rotationDelete(old, null)]);
   const row = await db.first<{ expires_at: string }>('SELECT expires_at FROM sessions WHERE id = ?', [sessionId]);
   return row ? { token, sessionId, expiresAt: row.expires_at } : null;
 }
@@ -191,19 +193,24 @@ export async function rotateSession(
  * fixed-format ISO timestamps correctly as text). Inserts nothing if the old row is gone (revoked concurrently) or if
  * `onlyIf` (an extra SQL condition) is false.
  */
-function rotationInsert(
+async function rotationInsert(
+  db: Database,
   sessionId: string,
   tokenHash: string,
   keyId: string,
   ts: string,
   old: { sessionId: string; userId: string },
   onlyIf: { sql: string; params: SqlValue[] } | null,
-): SqlStatement {
+): Promise<SqlStatement> {
+  // F10.6: the copied device label gets its own encrypted copy, bound to the NEW row; the INSERT copies the label only
+  // if it is still the one that was sealed (a label never changes, so this only ever fails on a vanished row).
+  const label = (await db.first<{ device_label: string | null }>('SELECT device_label FROM sessions WHERE id = ? AND user_id = ?', [old.sessionId, old.userId]))?.device_label ?? null;
+  const labelCt = await (await sealerFor(db, old.userId)).seal('sessions', 'device_label', { rowId: sessionId }, label);
   return {
-    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id)
-          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id), device_id
-          FROM sessions WHERE id = ? AND user_id = ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
-    params: [sessionId, tokenHash, ts, keyId, ts, ts, old.sessionId, old.userId, ...(onlyIf?.params ?? [])],
+    sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id, device_label_ct)
+          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id), device_id, ?
+          FROM sessions WHERE id = ? AND user_id = ? AND device_label IS ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
+    params: [sessionId, tokenHash, ts, keyId, ts, ts, labelCt, old.sessionId, old.userId, label, ...(onlyIf?.params ?? [])],
   };
 }
 
@@ -288,7 +295,7 @@ export async function changePasswordAtomically(
         params: [hashes.next, ts, current.userId, hashes.verified, current.sessionId, current.userId],
       },
       audit.statement,
-      rotationInsert(sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
+      await rotationInsert(db, sessionId, await hashToken(key.secret, token), key.id, ts, current, applied),
       // F2.3: every trusted device except the one this change is made from is revoked, in the same batch.
       {
         sql: `UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'password_change'

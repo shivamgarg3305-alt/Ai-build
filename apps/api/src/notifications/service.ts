@@ -24,6 +24,7 @@ import {
   type NotificationPriority,
 } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
+import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -167,6 +168,9 @@ export async function setPreferences(db: Database, auditKeys: readonly SessionKe
     throw AppError.validation([{ path: 'quietHours.timeZone', message: 'Unknown time zone.' }]);
   }
   const ts = now.toISOString();
+  const json = JSON.stringify(preferences);
+  // F10.6 dual-write: keyed by the owner, so the copy is bound to user_id as its row id.
+  const preferencesCt = await (await sealerFor(db, userId)).seal('notification_preferences', 'preferences', { rowId: userId }, json);
   await withAuditChain(db, auditKeys, async (link) => {
     const current = await db.first<{ version: number }>('SELECT version FROM notification_preferences WHERE user_id = ?', [userId]);
     const audit = await link.insert(
@@ -182,8 +186,8 @@ export async function setPreferences(db: Database, auditKeys: readonly SessionKe
     return {
       statements: [
         current
-          ? { sql: 'UPDATE notification_preferences SET preferences = ?, version = version + 1, updated_at = ? WHERE user_id = ?', params: [JSON.stringify(preferences), ts, userId] }
-          : { sql: 'INSERT INTO notification_preferences (user_id, preferences, version, updated_at) VALUES (?, ?, 1, ?)', params: [userId, JSON.stringify(preferences), ts] },
+          ? { sql: 'UPDATE notification_preferences SET preferences = ?, preferences_ct = ?, version = version + 1, updated_at = ? WHERE user_id = ?', params: [json, preferencesCt, ts, userId] }
+          : { sql: 'INSERT INTO notification_preferences (user_id, preferences, version, updated_at, preferences_ct) VALUES (?, ?, 1, ?, ?)', params: [userId, json, ts, preferencesCt] },
         audit.statement,
       ],
       result: undefined,

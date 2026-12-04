@@ -33,6 +33,7 @@ import {
 } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import { findEnabledPermission, permissionDenied, revokePermission, setPermission, type GrantInfo } from '../control/permissions';
+import { sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -210,11 +211,12 @@ export async function connect(ctx: IntegrationContext, providerId: string): Prom
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString();
   const gate = sqlActive(SWITCH);
+  const refCt = await (await sealerFor(ctx.db, ctx.userId)).seal('integration_connections', 'credential_ref', { rowId: id }, ref);
   const ok = await auditedConnection(ctx, id, 'integration.connected', { provider: provider.definition.id, kind: provider.definition.kind }, (claim) => [
     {
-      sql: `INSERT INTO integration_connections (id, user_id, provider, status, credential_ref, credential_expires_at, version, last_claim, connected_at, created_at, updated_at)
-            SELECT ?, ?, ?, 'connected', ?, ?, 1, ?, ?, ?, ? WHERE ${gate.sql}`,
-      params: [id, ctx.userId, provider.definition.id, ref, expires, claim, ts, ts, ts, ...gate.params],
+      sql: `INSERT INTO integration_connections (id, user_id, provider, status, credential_ref, credential_expires_at, version, last_claim, connected_at, created_at, updated_at, credential_ref_ct)
+            SELECT ?, ?, ?, 'connected', ?, ?, 1, ?, ?, ?, ?, ? WHERE ${gate.sql}`,
+      params: [id, ctx.userId, provider.definition.id, ref, expires, claim, ts, ts, ts, refCt, ...gate.params],
     },
     provider.issue(ref, ctx.now),
   ]);
@@ -234,13 +236,14 @@ export async function reconnect(ctx: IntegrationContext, providerId: string): Pr
   if (row.status === 'connected') throw new AppError(409, 'already_connected', `${provider.definition.label} is connected and working.`);
   const ref = `mock-credential:${crypto.randomUUID()}`;
   const ts = ctx.now.toISOString();
+  const refCt = await (await sealerFor(ctx.db, ctx.userId)).seal('integration_connections', 'credential_ref', { rowId: row.id }, ref);
   const ok = await auditedConnection(ctx, row.id, 'integration.reconnected', { provider: provider.definition.id, from: row.status }, (claim) => [
     provider.withdraw(row.credential_ref!, ctx.now),
     provider.issue(ref, ctx.now),
     {
-      sql: `UPDATE integration_connections SET status = 'connected', credential_ref = ?, credential_expires_at = ?, error_code = NULL, last_checked_at = ?, version = ?, last_claim = ?, updated_at = ?
+      sql: `UPDATE integration_connections SET status = 'connected', credential_ref = ?, credential_ref_ct = ?, credential_expires_at = ?, error_code = NULL, last_checked_at = ?, version = ?, last_claim = ?, updated_at = ?
             WHERE id = ? AND user_id = ? AND version = ? AND status = ?`,
-      params: [ref, new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString(), ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, row.status],
+      params: [ref, refCt, new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString(), ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, row.status],
     },
   ]);
   if (!ok) throw conflict();
@@ -270,7 +273,7 @@ export async function disconnect(ctx: IntegrationContext, providerId: string): P
         ...grants.statements,
         provider.withdraw(row.credential_ref!, ctx.now),
         {
-          sql: `UPDATE integration_connections SET status = 'disconnected', credential_ref = NULL, disconnected_at = ?, version = ?, last_claim = ?, updated_at = ?
+          sql: `UPDATE integration_connections SET status = 'disconnected', credential_ref = NULL, credential_ref_ct = NULL, disconnected_at = ?, version = ?, last_claim = ?, updated_at = ?
                 WHERE id = ? AND user_id = ? AND version = ? AND status <> 'disconnected'`,
           params: [ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version],
         },
@@ -392,6 +395,8 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
   const result: ImportResult = { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0, retrievedAt: ts };
   const gate = sqlActive(SWITCH);
   let newlyQuarantined = 0;
+  // F10.6 dual-write: every imported record is written with copies of its title, body and external id.
+  const sealer = await sealerFor(ctx.db, ctx.userId);
   const ok = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
     Object.assign(result, { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0 });
     newlyQuarantined = 0;
@@ -444,12 +449,14 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
         result.quarantined++;
         newlyQuarantined++;
       }
+      const ct = await sealer.sealRow('integration_records', { rowId: id }, { title, body, external_id: externalId });
       statements.push({
-        sql: `INSERT INTO integration_records (id, user_id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, import_claim, last_claim, created_at, updated_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ? WHERE ${applied.sql}`,
+        sql: `INSERT INTO integration_records (id, user_id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, import_claim, last_claim, created_at, updated_at, title_ct, body_ct, external_id_ct)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ? WHERE ${applied.sql}`,
         params: [
           id, ctx.userId, row.id, provider.definition.id, scope.id, item.kind, externalId, title, body, occurredAt, ts, hash,
-          screen.screening, screen.screening === 'quarantined' ? screen.rule : null, current?.id ?? null, current?.excluded ?? 0, claim, claim, ts, ts, ...applied.params,
+          screen.screening, screen.screening === 'quarantined' ? screen.rule : null, current?.id ?? null, current?.excluded ?? 0, claim, claim, ts, ts,
+          ct['title_ct'] ?? null, ct['body_ct'] ?? null, ct['external_id_ct'] ?? null, ...applied.params,
         ],
       });
     }
@@ -556,7 +563,7 @@ export async function setRecordExcluded(ctx: IntegrationContext, id: string, exc
   return recordInfo(await loadRecord(ctx, id), labelOf(row.provider));
 }
 
-const eraseSql = `UPDATE integration_records SET status = 'deleted', title = '', body = '', occurred_at = NULL, content_hash = NULL, erased_at = ?, last_claim = ?, updated_at = ?
+const eraseSql = `UPDATE integration_records SET status = 'deleted', title = '', body = '', title_ct = NULL, body_ct = NULL, occurred_at = NULL, content_hash = NULL, erased_at = ?, last_claim = ?, updated_at = ?
                   WHERE user_id = ? AND status <> 'deleted'`;
 
 /**

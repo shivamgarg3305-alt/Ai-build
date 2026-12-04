@@ -1,4 +1,5 @@
 import { DEFAULT_PERSONALITY_SETTINGS, personalitySettingsSchema, type PersonalitySettings, type Preference } from '@assistant/shared';
+import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 
 export async function getPersonalitySettings(
@@ -27,10 +28,13 @@ export async function savePersonalitySettings(
   settings: PersonalitySettings,
   now: Date,
 ): Promise<number> {
+  const json = JSON.stringify(settings);
+  // F10.6 dual-write: the row is keyed by the owner, so the copy is bound to user_id as its row id.
+  const settingsCt = await (await sealerFor(db, userId)).seal('personality_settings', 'settings', { rowId: userId }, json);
   await db.run(
-    `INSERT INTO personality_settings (user_id, settings, revision, updated_at) VALUES (?, ?, 1, ?)
-     ON CONFLICT(user_id) DO UPDATE SET settings = excluded.settings, revision = revision + 1, updated_at = excluded.updated_at`,
-    [userId, JSON.stringify(settings), now.toISOString()],
+    `INSERT INTO personality_settings (user_id, settings, revision, updated_at, settings_ct) VALUES (?, ?, 1, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET settings = excluded.settings, settings_ct = excluded.settings_ct, revision = revision + 1, updated_at = excluded.updated_at`,
+    [userId, json, now.toISOString(), settingsCt],
   );
   return (await getPersonalitySettings(db, userId)).revision;
 }
@@ -49,11 +53,13 @@ export async function countPreferences(db: Database, userId: string): Promise<nu
 
 export async function addPreference(db: Database, userId: string, text: string, now: Date): Promise<Preference> {
   const preference: Preference = { id: crypto.randomUUID(), text, createdAt: now.toISOString() };
-  await db.run('INSERT INTO user_preferences (id, user_id, text, created_at) VALUES (?, ?, ?, ?)', [
+  const textCt = await (await sealerFor(db, userId)).seal('user_preferences', 'text', { rowId: preference.id }, preference.text);
+  await db.run('INSERT INTO user_preferences (id, user_id, text, created_at, text_ct) VALUES (?, ?, ?, ?, ?)', [
     preference.id,
     userId,
     preference.text,
     preference.createdAt,
+    textCt,
   ]);
   return preference;
 }

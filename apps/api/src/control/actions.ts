@@ -20,6 +20,7 @@
 // approval or a permission.
 import type { ActionInfo, Capability } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
+import { isEncryptedField, sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { isActive, requireActive, sqlActive } from '../security/switches';
@@ -256,12 +257,16 @@ async function transition(
   extraCondition?: (claim: string) => { sql: string; params: SqlValue[] },
 ): Promise<boolean> {
   const ts = ctx.now.toISOString();
+  // F10.6 dual-write: every encrypted column this transition changes (payload, summary, result) gets its new copy in
+  // the same UPDATE. Action rows are unversioned: the copy is bound to the row, column and owner.
+  const encrypted = (Object.keys(changes) as (keyof Changes)[]).filter((c) => isEncryptedField('action_requests', c));
+  const sealed = encrypted.length > 0 ? await (await sealerFor(ctx.db, ctx.userId)).sealRow('action_requests', { rowId: row.id }, Object.fromEntries(encrypted.map((c) => [c, changes[c] ?? null]))) : {};
   const auditId = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
     const claim = crypto.randomUUID();
     // (A trigger refusal below aborts the whole batch: see refusedByDatabase.)
-    const columns = Object.keys(changes) as (keyof Changes)[];
+    const columns = [...(Object.keys(changes) as string[]), ...Object.keys(sealed)];
     const sets = columns.map((c) => `${c} = ?`).join(', ');
-    const values = columns.map((c) => changes[c] ?? null);
+    const values = columns.map((c) => (c in sealed ? sealed[c] : changes[c as keyof Changes]) ?? null);
     const next = row.revision + 1;
     const cond = extraCondition?.(claim);
     const where = `id = ? AND user_id = ? AND revision = ? AND status = ?${cond ? ` AND ${cond.sql}` : ''}`;
@@ -317,15 +322,19 @@ export async function proposeAction(
   const id = crypto.randomUUID();
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + ctx.policy.actionTtlMs).toISOString();
+  const payloadJson = JSON.stringify(payload);
+  const summary = def.summarize(payload);
+  const purpose = options.purpose ?? null;
+  const ct = await (await sealerFor(ctx.db, ctx.userId)).sealRow('action_requests', { rowId: id }, { payload: payloadJson, summary, purpose });
   try {
     await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
       const audit = await link.insert({ userId: ctx.userId, event: 'action.proposed', entityType: 'action', entityId: id, metadata: { type: def.type, origin, payloadHash: hash } }, ctx.now);
       return {
         statements: [
           {
-            sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id)
-                  VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, 1, ?, ?, ?, ?, ?)`,
-            params: [id, ctx.userId, def.type, def.resource, origin, JSON.stringify(payload), hash, def.summarize(payload), ts, ts, expires, options.purpose ?? null, options.clientRequestId ?? null],
+            sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id, payload_ct, summary_ct, purpose_ct)
+                  VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            params: [id, ctx.userId, def.type, def.resource, origin, payloadJson, hash, summary, ts, ts, expires, purpose, options.clientRequestId ?? null, ct['payload_ct'] ?? null, ct['summary_ct'] ?? null, ct['purpose_ct'] ?? null],
           },
           audit.statement,
         ],

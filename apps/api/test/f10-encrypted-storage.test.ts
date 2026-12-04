@@ -8,6 +8,7 @@ import { decryptField, encryptField, randomKeyBytes, toBase64Url } from '../src/
 import {
   BackfillStopped,
   contextOf,
+  encryptForField,
   encryptionState,
   FIELD_REGISTRY,
   KEYED_HASH_COLUMNS,
@@ -45,7 +46,7 @@ async function setup(rows = 5) {
 }
 type S = Awaited<ReturnType<typeof setup>>;
 
-const specOf = (table: string, column: string) => FIELD_REGISTRY.find((f) => f.table === table && f.column === column)!;
+const specOf = (table: string, column: string): (typeof FIELD_REGISTRY)[number] => FIELD_REGISTRY.find((f) => f.table === table && f.column === column)!;
 const plaintextSnapshot = async (s: S) => {
   const out: Record<string, unknown[]> = {};
   for (const table of new Set(FIELD_REGISTRY.map((f) => f.table))) {
@@ -104,11 +105,14 @@ describe('F10.5 migration 0020: additive schema', () => {
 
   it('constraints refuse a malformed ciphertext or keyed hash, and a duplicate email lookup', async () => {
     const s = await setup(1);
+    // (F10.6: an encrypted copy can only be written while encryption is on.)
+    await expect(s.db.run("UPDATE messages SET content_ct = 'enc:v1:dk1:x:y' WHERE id = 'm1'")).rejects.toThrow(/dual_write_required/);
+    await s.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('u2', 'synthetic2@example.test', 'Second', 'x')");
+    await s.db.run("UPDATE encryption_state SET state = 'backfilling'");
     await expect(s.db.run("UPDATE messages SET content_ct = 'plain text' WHERE id = 'm1'")).rejects.toThrow(/CHECK/);
     await expect(s.db.run("UPDATE memories SET content_mac = 'abc' WHERE id = 'mem1'")).rejects.toThrow(/CHECK/);
     await s.db.run("UPDATE messages SET content_ct = 'enc:v1:dk1:x:y' WHERE id = 'm1'");
-    await s.db.run("UPDATE users SET email_lookup = 'hmac:v1:lk1:aa'");
-    await s.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('u2', 'synthetic2@example.test', 'Second', 'x')");
+    await s.db.run("UPDATE users SET email_lookup = 'hmac:v1:lk1:aa' WHERE id = ?", [s.userId]);
     await expect(s.db.run("UPDATE users SET email_lookup = 'hmac:v1:lk1:aa' WHERE id = 'u2'")).rejects.toThrow(/UNIQUE/);
   });
 
@@ -138,6 +142,7 @@ describe('F10.5 migration 0020: additive schema', () => {
     const s = await setup(0);
     await s.db.run("INSERT INTO life_entities (id, user_id, type, title, search_text, status, version, created_at, updated_at) VALUES ('e1', ?, 'goal', 'Synthetic goal', 'synthetic goal', 'active', 1, ?, ?)", [s.userId, NOW.toISOString(), NOW.toISOString()]);
     await s.db.run("INSERT INTO life_entity_versions (id, entity_id, user_id, version, title, evidence_kind, confidence, recorded_at, change, created_at) VALUES ('v1', 'e1', ?, 1, 'Synthetic goal', 'owner_stated', 'high', ?, 'created', ?)", [s.userId, NOW.toISOString(), NOW.toISOString()]);
+    await s.db.run("UPDATE encryption_state SET state = 'backfilling'"); // (F10.6: copies are written only while encryption is on)
     await expect(s.db.run("UPDATE life_entity_versions SET title = 'Changed' WHERE id = 'v1'")).rejects.toThrow();
     await expect(s.db.run("UPDATE life_entity_versions SET title = 'Changed', title_ct = 'enc:v1:dk1:a:b' WHERE id = 'v1'")).rejects.toThrow();
     await s.db.run("UPDATE life_entity_versions SET title_ct = 'enc:v1:dk1:a:b' WHERE id = 'v1'");
@@ -340,17 +345,17 @@ describe('F10.5 backfill: checkpoints, resumption, interruption', () => {
     const rows = await s.db.all<{ id: string; content_ct: string | null; attribute_ct: string | null }>('SELECT id, content_ct, attribute_ct FROM memories ORDER BY rowid');
     expect(rows.map((r) => [r.id, r.content_ct !== null, r.attribute_ct])).toEqual([['mem1', false, null], ['mem2', true, null]]);
     expect((await verifyBackfill(s.ctx(), s.keys)).ok).toBe(true);
-    await s.db.run("UPDATE memories SET content_ct = (SELECT content_ct FROM memories WHERE id = 'mem2') WHERE id = 'mem1'");
-    const v = await verifyBackfill(s.ctx(), s.keys);
-    expect(v.ok).toBe(false);
-    expect(v.fields.find((f) => f.table === 'memories' && f.column === 'content')!.unexpected).toEqual(['mem1']);
+    // F10.6: the database refuses a copy on an erased value (migration 0021), so none can appear there.
+    await expect(s.db.run("UPDATE memories SET content_ct = (SELECT content_ct FROM memories WHERE id = 'mem2') WHERE id = 'mem1'")).rejects.toThrow(/dual_write_required/);
+    expect((await verifyBackfill(s.ctx(), s.keys)).fields.find((f) => f.table === 'memories' && f.column === 'content')!.unexpected).toEqual([]);
   });
 
   it('a write only lands if the plaintext is unchanged and the column still empty (concurrent change)', async () => {
     const s = await setup(1);
     await startBackfill(s.ctx(), s.keys);
-    // Change the plaintext between the batch's read and its write.
+    // Change the plaintext between the batch's read and its write, as the application does (F10.6: with its copy).
     let n = 0;
+    let lastCt = '';
     const racing: Database = {
       ...s.db,
       driver: s.db.driver,
@@ -359,19 +364,21 @@ describe('F10.5 backfill: checkpoints, resumption, interruption', () => {
       run: s.db.run.bind(s.db),
       ping: s.db.ping.bind(s.db),
       batch: async (statements) => {
-        await s.db.run('UPDATE users SET display_name = ? WHERE id = ?', [`Changed synthetic name ${++n}`, s.userId]);
+        const name = `Changed synthetic name ${++n}`;
+        lastCt = await encryptForField(s.keys, specOf('users', 'display_name'), { rowId: s.userId, ownerId: s.userId, recordVersion: null }, name);
+        await s.db.run('UPDATE users SET display_name = ?, display_name_ct = ? WHERE id = ?', [name, lastCt, s.userId]);
         return s.db.batch(statements);
       },
     };
     let r = await runBackfillBatch(s.ctx(racing), s.keys);
     expect((await s.db.first<{ email_ct: string | null }>('SELECT email_ct FROM users'))!.email_ct).toMatch(/^enc:v1:/);
     while (r && !(r.column === 'display_name' && !r.done)) r = await runBackfillBatch(s.ctx(racing), s.keys);
-    // The display name changed under the batch: its write did not land, so it is missing (not stale) and verification says so.
-    expect((await s.db.first<{ display_name_ct: string | null }>('SELECT display_name_ct FROM users'))!.display_name_ct).toBeNull();
+    // The display name changed under the batch: the backfill's copy (of the stale name) did not land; the newer
+    // application copy stands, and the field verifies.
+    expect((await s.db.first<{ display_name_ct: string | null }>('SELECT display_name_ct FROM users'))!.display_name_ct).toBe(lastCt);
     await runBackfill(s.ctx(), s.keys);
     const v = await verifyBackfill(s.ctx(), s.keys);
-    expect(v.fields.find((f) => f.table === 'users' && f.column === 'display_name')!.missing).toEqual([s.userId]);
-    expect(v.ok).toBe(false);
+    expect(v.fields.find((f) => f.table === 'users' && f.column === 'display_name')).toMatchObject({ verified: 1, missing: [], mismatched: [], corrupt: [] });
   });
 });
 
@@ -422,7 +429,11 @@ describe('F10.5 detection of damaged, moved, stale or foreign values', () => {
 
   it('detects a stale ciphertext after the plaintext changed (the risk dual-write must close)', async () => {
     const s = await backfilled();
-    await s.db.run("UPDATE messages SET content = 'synthetic edited content' WHERE id = 'm2'");
+    // F10.6: a plaintext change without a new copy is refused by the database (migration 0021) ...
+    await expect(s.db.run("UPDATE messages SET content = 'synthetic edited content' WHERE id = 'm2'")).rejects.toThrow(/dual_write_required/);
+    // ... so a stale copy needs a copy of some other value written in its place, which verification still catches.
+    const other = await encryptForField(s.keys, specOf('messages', 'content'), { rowId: 'm2', ownerId: s.userId, recordVersion: null }, 'synthetic other content');
+    await s.db.run("UPDATE messages SET content_ct = ? WHERE id = 'm2'", [other]);
     const v = await verifyBackfill(s.ctx(), s.keys);
     expect(field(v, 'messages', 'content').mismatched).toEqual(['m2']);
     expect(v.ok).toBe(false);
@@ -551,9 +562,11 @@ describe('F10.5 plaintext safety, rollback and leakage', () => {
     expect(src).not.toMatch(/crypto\.subtle|createCipheriv|getRandomValues/);
   });
 
-  it('the application does not use the encrypted storage module or the new columns', () => {
+  it('outside src/crypto, the application only writes copies (F10.6 dual-write): it never reads or decrypts them', () => {
     const { execSync } = require('node:child_process') as typeof import('node:child_process');
-    const hits = execSync("grep -rlE \"encrypted-storage|_ct\\b|email_lookup|encryption_state|encryption_backfill\" src --include=*.ts || true", { cwd: join(MIGRATIONS_DIR, '..') }).toString().trim().split('\n').filter(Boolean);
-    expect(hits).toEqual(['src/crypto/encrypted-storage.ts']);
+    const grep = (pattern: string) => execSync(`grep -rlE "${pattern}" src --include=*.ts || true`, { cwd: join(MIGRATIONS_DIR, '..') }).toString().trim().split('\n').filter(Boolean);
+    expect(grep('encrypted-storage|encryption_backfill|email_lookup|(subject|attribute|content|payload|request|external_id)_mac').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
+    expect(grep('decryptField|readEncryptedField').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
+    expect(grep('encryption_state\\b').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
   });
 });

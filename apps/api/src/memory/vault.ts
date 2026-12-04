@@ -15,6 +15,7 @@
 //   audit         every change is written in one batch with its F2.5 audit-chain entry; no content in the audit log.
 import type { MemoryCategory, MemoryDetail, MemoryExport, MemoryInfo, MemoryStatus, MemoryVersionInfo } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
+import { sealerFor, type Sealer } from '../crypto/dual-write';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -169,16 +170,27 @@ async function audited(ctx: VaultContext, memoryId: string, event: string, metad
   return (await ctx.db.first('SELECT id FROM audit_logs WHERE id = ?', [auditId])) !== null;
 }
 
-function versionInsert(ctx: VaultContext, memoryId: string, version: number, content: string, evidence: EvidenceInput, eventTime: CreateInput['eventTime'], change: string, reason: string | null, claim?: string): SqlStatement {
+/** F10.6: a new version row's id and the encrypted copies of its content, source and reason (bound to that version). */
+interface SealedVersion {
+  id: string;
+  ct: Record<string, string | null>;
+}
+async function sealVersion(sealer: Sealer, version: number, content: string, evidence: EvidenceInput, reason: string | null): Promise<SealedVersion> {
+  const id = crypto.randomUUID();
+  return { id, ct: await sealer.sealRow('memory_versions', { rowId: id, recordVersion: version }, { content, source_ref: evidence.source?.ref ?? null, reason }) };
+}
+
+function versionInsert(ctx: VaultContext, sealed: SealedVersion, memoryId: string, version: number, content: string, evidence: EvidenceInput, eventTime: CreateInput['eventTime'], change: string, reason: string | null, claim?: string): SqlStatement {
   const ts = ctx.now.toISOString();
   return {
-    sql: `INSERT INTO memory_versions (id, memory_id, user_id, version, content, evidence_kind, confidence, source_type, source_ref, source_conversation_id, source_message_id, basis, event_time, event_precision, recorded_at, change, reason, created_at)
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    sql: `INSERT INTO memory_versions (id, memory_id, user_id, version, content, evidence_kind, confidence, source_type, source_ref, source_conversation_id, source_message_id, basis, event_time, event_precision, recorded_at, change, reason, created_at, content_ct, source_ref_ct, reason_ct)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE ${claim ? 'EXISTS (SELECT 1 FROM memories WHERE id = ? AND last_claim = ?)' : '1'}`,
     params: [
-      crypto.randomUUID(), memoryId, ctx.userId, version, content, evidence.kind, evidence.confidence,
+      sealed.id, memoryId, ctx.userId, version, content, evidence.kind, evidence.confidence,
       evidence.source?.type ?? null, evidence.source?.ref ?? null, evidence.conversationId ?? null, evidence.messageId ?? null,
       JSON.stringify(evidence.basis ?? []), eventTime?.value ?? null, eventTime?.precision ?? null, ts, change, reason, ts,
+      sealed.ct['content_ct'] ?? null, sealed.ct['source_ref_ct'] ?? null, sealed.ct['reason_ct'] ?? null,
       ...(claim ? [memoryId, claim] : []),
     ] as SqlValue[],
   };
@@ -203,13 +215,17 @@ export async function createMemory(ctx: VaultContext, input: CreateInput): Promi
   const attribute = normaliseKey(input.attribute);
   const conflicts = await conflictsOf(ctx.db, ctx.userId, subject, attribute, content);
   const id = crypto.randomUUID();
+  // F10.6 dual-write: every encrypted field of the new memory (metadata is its '{}' default) and of version 1.
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: 1 }, { content, subject, attribute, metadata: '{}' });
+  const v1 = await sealVersion(sealer, 1, content, input.evidence, null);
   const ok = await audited(ctx, id, input.change === 'captured' ? 'memory.captured' : 'memory.created', { category: input.category, evidenceKind: input.evidence.kind, status: input.status, conflicts: conflicts.length }, (claim) => [
     {
-      sql: `INSERT INTO memories (id, user_id, kind, content, source_message_id, status, version, excluded, subject, attribute, search_text, last_claim, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?)`,
-      params: [id, ctx.userId, input.category, content, input.evidence.messageId ?? null, input.status, subject, attribute, normalise(content), claim, ts, ts],
+      sql: `INSERT INTO memories (id, user_id, kind, content, source_message_id, status, version, excluded, subject, attribute, search_text, last_claim, created_at, updated_at, metadata, content_ct, subject_ct, attribute_ct, metadata_ct)
+            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)`,
+      params: [id, ctx.userId, input.category, content, input.evidence.messageId ?? null, input.status, subject, attribute, normalise(content), claim, ts, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null],
     },
-    versionInsert(ctx, id, 1, content, input.evidence, input.eventTime ?? null, input.change, null),
+    versionInsert(ctx, v1, id, 1, content, input.evidence, input.eventTime ?? null, input.change, null),
   ]);
   if (!ok) throw conflictError();
   return { memory: await getMemory(ctx, id), conflicts };
@@ -230,14 +246,22 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   if ((await duplicatesOf(ctx.db, ctx.userId, content, id)).length > 0) throw new AppError(409, 'duplicate_memory', 'Another memory already says this.');
   const conflicts = await conflictsOf(ctx.db, ctx.userId, row.subject, row.attribute, content, id);
   const next = row.version + 1;
+  // F10.6 dual-write: the new version re-binds EVERY encrypted field of the memory, so the unchanged subject,
+  // attribute and metadata are sealed again under `next`, and the UPDATE applies only if they are still the values
+  // that were sealed (no copy can stay bound to the old version, or describe a value that changed meanwhile).
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const metadata = (await ctx.db.first<{ metadata: string }>('SELECT metadata FROM memories WHERE id = ? AND user_id = ?', [id, ctx.userId]))?.metadata ?? '{}';
+  const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: next }, { content, subject: row.subject, attribute: row.attribute, metadata });
+  const vNext = await sealVersion(sealer, next, content, input.evidence, input.reason);
   // The memory row moves first; the version is written only if this batch moved it (claim check). A concurrent status
   // change makes the whole batch a no-op instead of leaving a version the memory does not point to.
   const ok = await audited(ctx, id, 'memory.corrected', { version: next, evidenceKind: input.evidence.kind, reasonGiven: Boolean(input.reason), conflicts: conflicts.length }, (claim) => [
     {
-      sql: 'UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
-      params: [content, normalise(content), next, claim, ts, id, ctx.userId, row.version, row.status],
+      sql: `UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ?, content_ct = ?, subject_ct = ?, attribute_ct = ?, metadata_ct = ?
+            WHERE id = ? AND user_id = ? AND version = ? AND status = ? AND subject IS ? AND attribute IS ? AND metadata IS ?`,
+      params: [content, normalise(content), next, claim, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, id, ctx.userId, row.version, row.status, row.subject, row.attribute, metadata],
     },
-    versionInsert(ctx, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason, claim),
+    versionInsert(ctx, vNext, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason, claim),
   ]);
   if (!ok) throw conflictError();
   return { memory: await getMemory(ctx, id), conflicts };
@@ -278,23 +302,27 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
   const row = await load(ctx.db, ctx.userId, id);
   if (!from.includes(row.status)) throw new AppError(409, 'invalid_memory_status', `A ${row.status} memory cannot be ${to}.`);
   const ts = ctx.now.toISOString();
+  // F10.6 dual-write: erased values clear their encrypted copies; the tombstone's metadata '{}' keeps a copy bound to
+  // the memory's (unchanged) version.
+  const metadataCt = await (await sealerFor(ctx.db, ctx.userId)).seal('memories', 'metadata', { rowId: id, recordVersion: row.version }, '{}');
   const ok = await audited(ctx, id, event, { from: row.status, versionsErased: row.version }, (claim) => [
     // F6: relationships that touch this memory are erased with it (their notes and sources; tombstones remain).
     {
-      sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, updated_at = ?
+      sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, updated_at = ?
             WHERE user_id = ? AND status <> 'deleted' AND ((from_kind = 'memory' AND from_id = ?) OR (to_kind = 'memory' AND to_id = ?))
               AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND user_id = ? AND status = ? AND version = ?)`,
       params: [ts, ctx.userId, id, id, id, ctx.userId, row.status, row.version],
     },
     {
-      sql: `UPDATE memory_versions SET content = '', source_ref = NULL, reason = NULL, source_conversation_id = NULL, source_message_id = NULL, erased_at = ?
+      sql: `UPDATE memory_versions SET content = '', source_ref = NULL, reason = NULL, content_ct = NULL, source_ref_ct = NULL, reason_ct = NULL, source_conversation_id = NULL, source_message_id = NULL, erased_at = ?
             WHERE memory_id = ? AND user_id = ? AND erased_at IS NULL AND EXISTS (SELECT 1 FROM memories WHERE id = ? AND user_id = ? AND status = ? AND version = ?)`,
       params: [ts, id, ctx.userId, id, ctx.userId, row.status, row.version],
     },
     {
-      sql: `UPDATE memories SET status = ?, content = '', search_text = '', subject = NULL, attribute = NULL, source_message_id = NULL, metadata = '{}', erased_at = ?, last_claim = ?, updated_at = ?
+      sql: `UPDATE memories SET status = ?, content = '', search_text = '', subject = NULL, attribute = NULL, source_message_id = NULL, metadata = '{}', erased_at = ?, last_claim = ?, updated_at = ?,
+                content_ct = NULL, subject_ct = NULL, attribute_ct = NULL, metadata_ct = ?
             WHERE id = ? AND user_id = ? AND status = ? AND version = ?`,
-      params: [to, ts, claim, ts, id, ctx.userId, row.status, row.version],
+      params: [to, ts, claim, ts, metadataCt, id, ctx.userId, row.status, row.version],
     },
   ]);
   if (!ok) throw conflictError();

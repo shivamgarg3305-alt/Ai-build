@@ -1,0 +1,105 @@
+// F10.6: application dual-write (docs/ENCRYPTION.md, F10.6). While the plaintext columns remain the source of truth,
+// every application write to an encrypted (E) field also writes that field's encrypted copy, in the SAME statement,
+// so the two can never disagree:
+//
+//   encryption_state 'plaintext'      (the default) nothing is encrypted: every *_ct written is NULL and the
+//                                     application behaves exactly as before. No key is needed or loaded.
+//   'backfilling' or 'verified'       every non-empty value is sealed under the owner's current data key, bound to
+//                                     its table, column, row, owner and record version, and decrypted and compared
+//                                     with the original before it is used. NULL or '' (erasure) gives a NULL copy.
+//
+// A failure (keys not configured, a damaged key, a copy that does not round-trip) throws BEFORE anything is written,
+// so the whole operation is refused: never a plaintext-only write. Migration 0021 enforces the same rule in the
+// database (dual_write_required), so a path that forgets to seal fails instead of leaving a stale copy, and a state
+// change racing a write (backfill started or rolled back meanwhile) makes that write fail, not drift.
+//
+// Reads are NOT switched: the application still reads only the plaintext columns.
+import type { Database } from '../db/types';
+import type { SessionKey } from '../env';
+import { AppError } from '../errors';
+import { encryptForField, FIELD_REGISTRY, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
+import { loadKeyHierarchy, type KeyHierarchy } from './key-store';
+import { loadServerWrappingKeys, type Wrapper } from './key-wrapping';
+
+/**
+ * The configured server wrapping keys travel with the database handle (an enumerable symbol property, so wrappers
+ * built with `{ ...db }` keep them). Set once where the services are built (createApp); never logged or serialised
+ * (JSON.stringify skips symbol keys).
+ */
+const CONTENT_KEYS = Symbol.for('evie.contentWrapKeys');
+type KeyedDatabase = Database & { [CONTENT_KEYS]?: { configured: readonly SessionKey[]; imported?: Promise<Wrapper[]> } };
+
+export function attachContentKeys(db: Database, configured: readonly SessionKey[]): void {
+  Object.defineProperty(db, CONTENT_KEYS, { value: { configured }, enumerable: true, configurable: true, writable: true });
+}
+
+const unavailable = () => new AppError(503, 'encryption_unavailable', 'Encrypted storage is active but its keys could not be loaded. Nothing was saved.');
+
+export interface RowRef {
+  rowId: string;
+  /** The record version bound into the associated data (required exactly for the versioned tables). */
+  recordVersion?: number | null;
+}
+
+export interface Sealer {
+  /** True while encryption_state is 'backfilling' or 'verified'. */
+  readonly active: boolean;
+  /** The encrypted copy of one field value: null when inactive, or for NULL and '' (nothing to protect). */
+  seal(table: string, column: string, row: RowRef, value: string | null | undefined): Promise<string | null>;
+  /** `{ <column>_ct: copy }` for several fields of one row, ready to merge into an INSERT or UPDATE. */
+  sealRow(table: string, row: RowRef, values: Record<string, string | null | undefined>): Promise<Record<string, string | null>>;
+}
+
+const specs = new Map(FIELD_REGISTRY.map((s) => [`${s.table}.${s.column}`, s]));
+export const specOf = (table: string, column: string): EncryptedFieldSpec => {
+  const s = specs.get(`${table}.${column}`);
+  if (!s) throw new Error(`not an encrypted field: ${table}.${column}`);
+  return s;
+};
+export const isEncryptedField = (table: string, column: string) => specs.has(`${table}.${column}`);
+
+/** The sealer for one operation by `userId` (the owner whose rows are written). Reads the state once. */
+export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
+  const row = await db.first<{ state: string }>('SELECT state FROM encryption_state WHERE id = 1');
+  if (!row) throw unavailable();
+  const active = row.state !== 'plaintext';
+  let keys: Promise<KeyHierarchy> | null = null;
+  const hierarchy = () => {
+    keys ??= (async () => {
+      const holder = (db as KeyedDatabase)[CONTENT_KEYS];
+      if (!holder || holder.configured.length === 0) throw unavailable();
+      holder.imported ??= loadServerWrappingKeys(holder.configured);
+      try {
+        const loaded = await loadKeyHierarchy({ db, userId, wrapKeys: await holder.imported });
+        if (loaded.ownerId !== userId) throw unavailable();
+        return loaded;
+      } catch (error) {
+        if (error instanceof AppError) throw error;
+        throw unavailable();
+      }
+    })();
+    return keys;
+  };
+  const seal: Sealer['seal'] = async (table, column, ref, value) => {
+    const spec = specOf(table, column);
+    if (!active || value === null || value === undefined || value === '') return null;
+    if (spec.versionColumn ? typeof ref.recordVersion !== 'number' : ref.recordVersion !== undefined && ref.recordVersion !== null) {
+      throw new Error(`record version binding mismatch for ${table}.${column}`);
+    }
+    const k = await hierarchy();
+    const bound = { rowId: ref.rowId, ownerId: userId, recordVersion: spec.versionColumn ? ref.recordVersion! : null };
+    const ct = await encryptForField(k, spec, bound, value);
+    // Verified before it is used: the copy must decrypt, under the same binding, to exactly the value written.
+    if ((await readEncryptedField(k, spec, bound, ct).catch(() => null)) !== value) throw unavailable();
+    return ct;
+  };
+  return {
+    active,
+    seal,
+    async sealRow(table, ref, values) {
+      const out: Record<string, string | null> = {};
+      for (const [column, value] of Object.entries(values)) out[specOf(table, column).ctColumn] = await seal(table, column, ref, value);
+      return out;
+    },
+  };
+}

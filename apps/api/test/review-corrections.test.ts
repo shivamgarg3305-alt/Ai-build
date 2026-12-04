@@ -1,4 +1,4 @@
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { errorResponseSchema, SESSION_COOKIE } from '@assistant/shared';
@@ -186,7 +186,9 @@ describe('R3: detailed health is for the owner only', () => {
     for (const f of ['0001_initial.sql', '0002_assistant_instructions.sql', '0003_ai_usage.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     migrateSqlite(db, dir);
     await db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('a', 'a@example.test', 'A', 'x'), ('b', 'b@example.test', 'B', 'x')");
-    for (const f of ['0004_auth_core.sql', '0005_sessions.sql', '0006_session_absolute_cap.sql', '0007_session_lineage.sql', '0008_devices_recovery.sql']) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    // F10.6: the application code needs every later migration too (dual-write writes the encrypted-copy columns of 0020
+    // under the rules of 0021); the legacy situation under test (two users, no binding) is unchanged by them.
+    for (const f of LATER_MIGRATIONS(4)) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
     migrateSqlite(db, dir);
     expect(await db.all('SELECT * FROM owner_binding')).toEqual([]);
     const { app, services, clock } = setup({ db });
@@ -201,6 +203,9 @@ describe('R3: detailed health is for the owner only', () => {
     expect(await pub.json()).toEqual({ status: 'ok' });
   });
 });
+
+/** Every migration numbered `from` or later, in order (the full set the application code expects). */
+const LATER_MIGRATIONS = (from: number) => readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) >= from).sort();
 
 describe('R4: no session outlives the 30-day absolute limit, including legacy sessions', () => {
   /** A database migrated up to 0005 (before the R4 cap), plus `extra` later migrations (0007 lineage for app runs). */
@@ -237,7 +242,8 @@ describe('R4: no session outlives the 30-day absolute limit, including legacy se
   });
 
   it('at runtime, an 80-day legacy session is valid until created + 30 days and refused after, even without 0006', async () => {
-    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql']); // 0006 NOT applied: the runtime cap alone must hold
+    // 0006 NOT applied: the runtime cap alone must hold. (F10.6: every other later migration is a prerequisite of the code.)
+    const { db } = await legacyDatabase(LATER_MIGRATIONS(7));
     const { app, clock, services } = setup({ db });
     await register(app);
     const owner = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding'))!.user_id;
@@ -259,8 +265,9 @@ describe('R4: no session outlives the 30-day absolute limit, including legacy se
   });
 
   it('rotating a legacy session cannot carry its old expiry forward', async () => {
-    // 0006 deliberately missing (the runtime cap is under test); F2.5's audit chain (0010) is a prerequisite of the code.
-    const { db } = await legacyDatabase(['0007_session_lineage.sql', '0008_devices_recovery.sql', '0010_audit_chain.sql']);
+    // 0006 deliberately missing (the runtime cap is under test); every other later migration (F2.5's audit chain 0010,
+    // F10.6's 0020 and 0021, ...) is a prerequisite of the code.
+    const { db } = await legacyDatabase(LATER_MIGRATIONS(7));
     const { app, clock } = setup({ db });
     await register(app);
     const owner = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding'))!.user_id;

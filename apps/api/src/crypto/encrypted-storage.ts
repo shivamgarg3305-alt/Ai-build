@@ -227,9 +227,12 @@ export async function runBackfillBatch(ctx: BackfillContext, keys: KeyHierarchy,
     const ct = await encryptForField(keys, s, row, row.plain!);
     // Verified against the original before anything is written.
     if ((await readEncryptedField(keys, s, row, ct)) !== row.plain) throw new CryptoError('authentication_failed');
+    // Lands only if the plaintext (compared byte for byte), the bound record version and the empty copy are all still
+    // as read: a newer application write (F10.6 dual-write) always wins, and stale plaintext is never sealed over it.
+    const versionGuard = s.versionColumn ? ` AND ${ident(s.versionColumn)} IS ?` : '';
     writes.push({
-      sql: `UPDATE ${ident(s.table)} SET ${ident(s.ctColumn)} = ? WHERE rowid = ? AND ${ident(s.column)} IS ? AND ${ident(s.ctColumn)} IS NULL`,
-      params: [ct, row.rid, row.plain] as SqlValue[],
+      sql: `UPDATE ${ident(s.table)} SET ${ident(s.ctColumn)} = ? WHERE rowid = ? AND ${ident(s.column)} IS ? COLLATE BINARY AND ${ident(s.ctColumn)} IS NULL${versionGuard}`,
+      params: [ct, row.rid, row.plain, ...(s.versionColumn ? [row.recordVersion] : [])] as SqlValue[],
     });
   }
   if (foreign.length > 0) throw new BackfillStopped('foreign_owner', s.table, s.column, foreign);

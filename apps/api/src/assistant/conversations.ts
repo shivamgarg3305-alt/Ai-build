@@ -10,6 +10,7 @@
 // authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
 // numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
 import type { StoredMessage } from '@assistant/shared';
+import { sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement } from '../db/types';
 
 export interface ConversationRow {
@@ -164,23 +165,26 @@ export async function appendExchange(db: Database, userId: string, exchange: Exc
   }
   const owned = { sql: conditions.join(' AND '), params };
   const nextSeq = '(SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE conversation_id = ?)';
+  // F10.6 dual-write: each message (and a new conversation's title) is written with its encrypted copy.
+  const sealer = await sealerFor(db, userId);
   const statements: SqlStatement[] = [];
   if (exchange.create) {
+    const title = titleFrom(exchange.userMessage);
     statements.push({
-      sql: 'INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
-      params: [exchange.conversationId, userId, titleFrom(exchange.userMessage), ts, ts],
+      sql: 'INSERT INTO conversations (id, user_id, title, created_at, updated_at, title_ct) VALUES (?, ?, ?, ?, ?, ?)',
+      params: [exchange.conversationId, userId, title, ts, ts, await sealer.seal('conversations', 'title', { rowId: exchange.conversationId }, title)],
     });
   }
   statements.push(
     {
-      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq)
-            SELECT ?, ?, ?, 'user', ?, '{}', ?, ${nextSeq} WHERE ${owned.sql}`,
-      params: [userMessageId, exchange.conversationId, userId, exchange.userMessage, ts, exchange.conversationId, ...owned.params],
+      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq, content_ct)
+            SELECT ?, ?, ?, 'user', ?, '{}', ?, ${nextSeq}, ? WHERE ${owned.sql}`,
+      params: [userMessageId, exchange.conversationId, userId, exchange.userMessage, ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: userMessageId }, exchange.userMessage), ...owned.params],
     },
     {
-      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq)
-            SELECT ?, ?, ?, 'assistant', ?, ?, ?, ${nextSeq} WHERE ${owned.sql}`,
-      params: [replyId, exchange.conversationId, userId, exchange.reply.content, JSON.stringify(exchange.reply.metadata), ts, exchange.conversationId, ...owned.params],
+      sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq, content_ct)
+            SELECT ?, ?, ?, 'assistant', ?, ?, ?, ${nextSeq}, ? WHERE ${owned.sql}`,
+      params: [replyId, exchange.conversationId, userId, exchange.reply.content, JSON.stringify(exchange.reply.metadata), ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: replyId }, exchange.reply.content), ...owned.params],
     },
     { sql: 'UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?', params: [ts, exchange.conversationId, userId] },
   );
@@ -206,7 +210,8 @@ export async function appendExchange(db: Database, userId: string, exchange: Exc
  */
 export async function renameConversation(db: Database, userId: string, id: string, title: string, expectedTitle?: string | null): Promise<'renamed' | 'stale' | 'not_found'> {
   const guard = expectedTitle === undefined ? '' : ' AND title IS ?';
-  const { changes } = await db.run(`UPDATE conversations SET title = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard}`, [title, id, userId, ...(expectedTitle === undefined ? [] : [expectedTitle])]);
+  const titleCt = await (await sealerFor(db, userId)).seal('conversations', 'title', { rowId: id }, title);
+  const { changes } = await db.run(`UPDATE conversations SET title = ?, title_ct = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard}`, [title, titleCt, id, userId, ...(expectedTitle === undefined ? [] : [expectedTitle])]);
   if (changes > 0) return 'renamed';
   if (expectedTitle === undefined) return 'not_found';
   const exists = await db.first('SELECT id FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL', [id, userId]);

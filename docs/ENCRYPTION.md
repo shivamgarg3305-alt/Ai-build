@@ -123,25 +123,89 @@ What stays the same, and what doesn't:
 
 *Limitations of this stage:*
 
-- **No dual-write.** If a plaintext value changes after its row is backfilled, the ciphertext goes stale.
-  - Verification reports it as `mismatched`, and the state cannot become `verified`.
-  - Stage 3 (dual-write) must close this gap before a real backfill.
+- **No dual-write** in F10.5 itself: a plaintext change after a backfill would have left a stale copy (verification reports it as `mismatched`). **F10.6 closes this gap** (below).
 - Keyed-hash columns are not computed (stage 2).
 - Search, exports, the deletion journal and the commit and purge steps are untouched.
 - The backfill is single-owner, matching the single-owner architecture.
 
+**F10.6 (implemented): application dual-write.** While the plaintext columns remain the source of truth, every application write keeps each encrypted copy current, **in the same statement** as its plaintext. Reads are not switched.
+
+*How it behaves:*
+
+- **Encryption off (`plaintext`, the default):** nothing is encrypted, no key is loaded, and every copy written is `NULL`. The application behaves exactly as before.
+- **Encryption on (`backfilling` or `verified`):**
+  - every non-empty value is sealed with the owner's current data key, bound to its table, column, row, owner and record version;
+  - each copy is decrypted and compared with the value **before** it is used;
+  - `NULL` and `''` (erasure) give a `NULL` copy.
+- **Fail closed.** If keys are not configured or cannot be loaded, or a copy does not round-trip, the request is refused before anything is written (`503 encryption_unavailable`). There is never a plaintext-only write.
+
+*Database enforcement (migration `0021_dual_write_enforcement`, additive only):* one insert rule and one update rule per table, covering all 32 fields.
+
+- **While encryption is on:** a write that inserts a value, changes it, or changes the record version it is bound to must bring a new copy in the same statement. A value that becomes empty must clear its copy.
+  - Plaintext comparisons are binary, so a case-only change to the `NOCASE` email still needs a new copy.
+- **While encryption is off:** no copy can be written at all.
+- **What happens to a write that breaks the rules:** it fails (`dual_write_required`) and nothing is written, instead of leaving a stale copy.
+  - This also covers encryption being switched on or rolled back between a request reading the state and writing. Such a request gets `409 encryption_state_changed` ("nothing was saved; try again").
+- **What the database cannot check:** the cryptography itself. The application's round-trip check and `verifyBackfill` cover that.
+
+*Write paths covered (`src/crypto/dual-write.ts`, the `sealerFor` sealer):*
+
+| Domain | Paths |
+|---|---|
+| Account | owner registration (email, display name) |
+| Sessions | new session; rotation (re-authentication, password change): the copied device label is sealed for the **new** row, and copied only if unchanged |
+| Trusted devices | new device label |
+| Conversations | new conversation title; rename |
+| Messages | both messages of an exchange |
+| Preferences | added preference text; personality settings (insert and upsert update); notification preferences (insert and update) |
+| Memory | create (content, subject, attribute, the `'{}'` metadata default, and version 1's content, source and reason) |
+| Memory corrections | a new version re-seals **every** field of the record under the new version. The UPDATE applies only if the unchanged fields are still the values that were sealed |
+| Memory erasure | rejection and deletion clear every erased copy; the tombstone's `'{}'` metadata keeps a copy at its version |
+| Life graph | entity create and versions; links (create, correct, delete); entity deletion, where each version row is erased by its own statement because its `'{}'` details copy is bound to that version; link erasure through a memory or entity deletion |
+| Integrations | connect and reconnect (credential reference); disconnect (cleared); every imported record (title, body, external id); record deletion (cleared) |
+| Controlled actions | proposal (payload, summary, purpose); every transition that changes payload, summary or result; the sandbox executor's item title |
+
+No path was left partially protected. Rows that only change unencrypted columns need nothing, for example status, exclusion, timestamps, `last_seen_at` and lease fields. The rules confirm this: an update that changes neither a value nor its version is not constrained.
+
+*Interaction with the backfill:*
+
+- The backfill's conditional write now also requires the record version to be unchanged, and compares the plaintext byte for byte.
+- A newer application write therefore always wins: the backfill never seals stale plaintext over a newer copy.
+- Values written while encryption is on already have copies; the backfill re-verifies them and skips them.
+
+*Concurrency and restart (tested):*
+
+- a backfill racing a correction, or a deletion;
+- two concurrent corrections;
+- a correction whose re-sealed sibling value changed meanwhile;
+- a rotation whose label changed meanwhile;
+- a state switch during a write;
+- an interrupted batch (restart): nothing is written, and the retry succeeds;
+- imports and controlled actions.
+
+*The registration case:* only owner registration writes `users.email` and `users.display_name`, and registration necessarily happens before keys can exist. With encryption on and no owner, registration is refused whole. The owner row's copies are filled by the backfill.
+
+*Verification:*
+
+- `test/f10-dual-write.test.ts`: every path above under encryption, with the invariant checked after each step. Every stored copy must decrypt to its plaintext under its binding, no copy may sit on an empty value, and every value written while encryption was on must have a copy.
+- 24 mutants of the dual-write and concurrency safeguards (sealer, version binding, sibling and label guards, erasure clearing, the 0021 rules, the backfill version guard, the 409 mapping) are each caught.
+- **Opt-in sweep:** `EVIE_DUAL_WRITE_SWEEP=1 npx vitest run --exclude 'test/f10-*'` (in `apps/api`) runs the whole existing suite with encryption on and checks the invariant after every test.
+  - At F10.6: the invariant held after every test, and 30 of the 32 fields received application-written copies (the remaining two are the registration case above).
+  - The sweep's failing tests all insert or tamper rows with raw SQL, which rule 0021 refuses first. No application path was refused.
+
 **Still not done:**
 
-- nothing in the application uses the keys or the new columns;
-- **no record is encrypted** and no data is migrated;
-- the application behaves exactly as before.
+- **no existing record is encrypted** and no data is migrated: the backfill exists but has not been run;
+- the application reads only plaintext; nothing reads or decrypts a copy;
+- keyed hashes, encrypted search, encrypted exports, the deletion journal, and the commit and purge steps are not built;
+- with encryption off (the only state used), the application behaves exactly as before.
 
 Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
-- Only the foundations above (F10.1 to F10.5) are built. Stages 2 to 9 below are not.
+- Only the foundations above (F10.1 to F10.6) are built. F10.6 implements the dual-write part of stage 3; stages 2 and 4 to 9 below are not built.
 - Keys exist only where an owner has run the setup ceremony. The tests use synthetic keys only.
-- The schema has gained the key tables (0018, 0019) and the empty encrypted columns and migration state (0020). No existing column has changed.
+- The schema has gained the key tables (0018, 0019), the encrypted columns and migration state (0020) and the dual-write rules (0021). No existing column or rule has changed.
 
 This document replaces the earlier F4 to F6 drafts. It records:
 

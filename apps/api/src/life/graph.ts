@@ -37,6 +37,7 @@ import type {
 } from '@assistant/shared';
 import { attribution, claimSchema, type Confidence, type KnowledgeKind } from '../assistant/evidence';
 import { withAuditChain } from '../auth/audit';
+import { sealerFor, type Sealer } from '../crypto/dual-write';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import { AppError } from '../errors';
 import { normalise, type VaultContext } from '../memory/vault';
@@ -343,16 +344,27 @@ function checkTransition(type: LifeEntityType, change: LifeChange, before: LifeD
   }
 }
 
-function versionInsert(ctx: LifeContext, entityId: string, version: number, title: string, details: LifeDetails, note: string | null, evidence: LifeEvidence, time: LifeTime | null, change: LifeChange, claim?: string): SqlStatement {
+/** F10.6: a new version row's id and the encrypted copies of its title, details, note and source (bound to it). */
+interface SealedVersion {
+  id: string;
+  ct: Record<string, string | null>;
+}
+async function sealVersion(sealer: Sealer, version: number, title: string, details: LifeDetails, note: string | null, evidence: LifeEvidence): Promise<SealedVersion> {
+  const id = crypto.randomUUID();
+  return { id, ct: await sealer.sealRow('life_entity_versions', { rowId: id, recordVersion: version }, { title, details: JSON.stringify(details), note, source_ref: evidence.source?.ref ?? null }) };
+}
+
+function versionInsert(ctx: LifeContext, sealed: SealedVersion, entityId: string, version: number, title: string, details: LifeDetails, note: string | null, evidence: LifeEvidence, time: LifeTime | null, change: LifeChange, claim?: string): SqlStatement {
   const ts = ctx.now.toISOString();
   return {
-    sql: `INSERT INTO life_entity_versions (id, entity_id, user_id, version, title, details, note, evidence_kind, confidence, source_type, source_ref, basis, effective_time, effective_precision, end_time, recorded_at, change, created_at)
-          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+    sql: `INSERT INTO life_entity_versions (id, entity_id, user_id, version, title, details, note, evidence_kind, confidence, source_type, source_ref, basis, effective_time, effective_precision, end_time, recorded_at, change, created_at, title_ct, details_ct, note_ct, source_ref_ct)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE ${claim ? 'EXISTS (SELECT 1 FROM life_entities WHERE id = ? AND last_claim = ?)' : '1'}`,
     params: [
-      crypto.randomUUID(), entityId, ctx.userId, version, title, JSON.stringify(details), note, evidence.kind, evidence.confidence,
+      sealed.id, entityId, ctx.userId, version, title, JSON.stringify(details), note, evidence.kind, evidence.confidence,
       evidence.source?.type ?? null, evidence.source?.ref ?? null, JSON.stringify(evidence.basis ?? []),
       time?.value ?? null, time?.precision ?? null, time?.end ?? null, ts, change, ts,
+      sealed.ct['title_ct'] ?? null, sealed.ct['details_ct'] ?? null, sealed.ct['note_ct'] ?? null, sealed.ct['source_ref_ct'] ?? null,
       ...(claim ? [entityId, claim] : []),
     ] as SqlValue[],
   };
@@ -382,12 +394,16 @@ export async function createEntity(ctx: LifeContext, input: CreateEntityInput): 
     [ctx.userId, input.type, title.toLowerCase()],
   );
   const id = crypto.randomUUID();
+  // F10.6 dual-write: the entity's title (version 1) and version 1's fields.
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const titleCt = await sealer.seal('life_entities', 'title', { rowId: id, recordVersion: 1 }, title);
+  const v1 = await sealVersion(sealer, 1, title, details, note, input.evidence);
   await audited(ctx, 'life_entities', id, 'life.entity_created', { type: input.type, evidenceKind: input.evidence.kind, dated: Boolean(input.effectiveTime) }, (claim) => [
     {
-      sql: `INSERT INTO life_entities (id, user_id, type, title, search_text, status, version, excluded, last_claim, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', 1, 0, ?, ?, ?)`,
-      params: [id, ctx.userId, input.type, title, searchTextOf(title, details), claim, ts, ts],
+      sql: `INSERT INTO life_entities (id, user_id, type, title, search_text, status, version, excluded, last_claim, created_at, updated_at, title_ct) VALUES (?, ?, ?, ?, ?, 'active', 1, 0, ?, ?, ?, ?)`,
+      params: [id, ctx.userId, input.type, title, searchTextOf(title, details), claim, ts, ts, titleCt],
     },
-    versionInsert(ctx, id, 1, title, details, note, input.evidence, input.effectiveTime ?? null, 'created'),
+    versionInsert(ctx, v1, id, 1, title, details, note, input.evidence, input.effectiveTime ?? null, 'created'),
   ]);
   return { entity: await getEntity(ctx, id), possibleDuplicates: duplicates.map((d) => d.id) };
 }
@@ -432,14 +448,18 @@ export async function addVersion(ctx: LifeContext, id: string, input: VersionInp
     throw invalid('change', 'A correction must change something.');
   }
   const next = row.version + 1;
+  // F10.6 dual-write: the entity's title is sealed again under the new version (always written with it).
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const titleCt = await sealer.seal('life_entities', 'title', { rowId: id, recordVersion: next }, title);
+  const vNext = await sealVersion(sealer, next, title, details, note, input.evidence);
   // The entity row moves first; the version is written only if this batch moved it (a concurrent change makes the whole
   // batch a no-op instead of leaving a version the entity does not point to).
   await audited(ctx, 'life_entities', id, 'life.entity_versioned', { type: row.type, change: input.change, version: next, evidenceKind: input.evidence.kind, noteGiven: Boolean(note) }, (claim) => [
     {
-      sql: 'UPDATE life_entities SET title = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
-      params: [title, searchTextOf(title, details), next, claim, ts, id, ctx.userId, row.version, row.status],
+      sql: 'UPDATE life_entities SET title = ?, title_ct = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
+      params: [title, titleCt, searchTextOf(title, details), next, claim, ts, id, ctx.userId, row.version, row.status],
     },
-    versionInsert(ctx, id, next, title, details, note, input.evidence, time, input.change, claim),
+    versionInsert(ctx, vNext, id, next, title, details, note, input.evidence, time, input.change, claim),
   ]);
   return getEntity(ctx, id);
 }
@@ -481,18 +501,28 @@ export async function deleteEntity(ctx: LifeContext, id: string): Promise<void> 
   );
   const guard = 'EXISTS (SELECT 1 FROM life_entities WHERE id = ? AND user_id = ? AND status = ? AND version = ?)';
   const guardParams = [id, ctx.userId, row.status, row.version];
+  // F10.6 dual-write: each erased version keeps details '{}', whose copy is bound to THAT version, so every unerased
+  // version row is erased by its own statement (the set is fixed: a new version would move the entity and fail the
+  // guard). Erased titles, notes and sources clear their copies.
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const unerased = (await versionsOf(ctx.db, ctx.userId, id)).filter((v) => v.erased_at === null);
+  const versionErasures: SqlStatement[] = [];
+  for (const v of unerased) {
+    versionErasures.push({
+      sql: `UPDATE life_entity_versions SET title = '', details = '{}', note = NULL, source_ref = NULL, title_ct = NULL, details_ct = ?, note_ct = NULL, source_ref_ct = NULL, erased_at = ?
+            WHERE id = ? AND entity_id = ? AND user_id = ? AND version = ? AND erased_at IS NULL AND ${guard}`,
+      params: [await sealer.seal('life_entity_versions', 'details', { rowId: v.id, recordVersion: v.version }, '{}'), ts, v.id, id, ctx.userId, v.version, ...guardParams],
+    });
+  }
   await audited(ctx, 'life_entities', id, 'life.entity_deleted', { type: row.type, from: row.status, versionsErased: row.version, linksErased: links?.n ?? 0 }, (claim) => [
     {
-      sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, updated_at = ?
+      sql: `UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, updated_at = ?
             WHERE user_id = ? AND status <> 'deleted' AND ((from_kind = 'entity' AND from_id = ?) OR (to_kind = 'entity' AND to_id = ?)) AND ${guard}`,
       params: [ts, ctx.userId, id, id, ...guardParams],
     },
+    ...versionErasures,
     {
-      sql: `UPDATE life_entity_versions SET title = '', details = '{}', note = NULL, source_ref = NULL, erased_at = ? WHERE entity_id = ? AND user_id = ? AND erased_at IS NULL AND ${guard}`,
-      params: [ts, id, ctx.userId, ...guardParams],
-    },
-    {
-      sql: "UPDATE life_entities SET status = 'deleted', title = '', search_text = '', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
+      sql: "UPDATE life_entities SET status = 'deleted', title = '', title_ct = NULL, search_text = '', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
       params: [ts, claim, ts, id, ctx.userId, row.status, row.version],
     },
   ]);
@@ -764,14 +794,19 @@ async function prepareLink(ctx: LifeContext, input: LinkInput, except: string | 
   return { note };
 }
 
-function linkInsert(ctx: LifeContext, id: string, input: LinkInput, note: string | null, supersedes: string | null, claim: string, condition?: { sql: string; params: SqlValue[] }): SqlStatement {
+/** F10.6: the encrypted copies of a new link's note and source. */
+const sealLink = async (ctx: LifeContext, id: string, input: LinkInput, note: string | null) =>
+  (await sealerFor(ctx.db, ctx.userId)).sealRow('life_links', { rowId: id }, { note, source_ref: input.evidence.source?.ref ?? null });
+
+function linkInsert(ctx: LifeContext, ct: Record<string, string | null>, id: string, input: LinkInput, note: string | null, supersedes: string | null, claim: string, condition?: { sql: string; params: SqlValue[] }): SqlStatement {
   const ts = ctx.now.toISOString();
   return {
-    sql: `INSERT INTO life_links (id, user_id, from_kind, from_id, to_kind, to_id, relation, status, evidence_kind, confidence, source_type, source_ref, note, basis, supersedes, last_claim, created_at, updated_at)
-          SELECT ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${condition?.sql ?? '1'}`,
+    sql: `INSERT INTO life_links (id, user_id, from_kind, from_id, to_kind, to_id, relation, status, evidence_kind, confidence, source_type, source_ref, note, basis, supersedes, last_claim, created_at, updated_at, note_ct, source_ref_ct)
+          SELECT ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${condition?.sql ?? '1'}`,
     params: [
       id, ctx.userId, input.from.kind, input.from.id, input.to.kind, input.to.id, input.relation, input.evidence.kind, input.evidence.confidence,
-      input.evidence.source?.type ?? null, input.evidence.source?.ref ?? null, note, JSON.stringify(input.evidence.basis ?? []), supersedes, claim, ts, ts, ...(condition?.params ?? []),
+      input.evidence.source?.type ?? null, input.evidence.source?.ref ?? null, note, JSON.stringify(input.evidence.basis ?? []), supersedes, claim, ts, ts,
+      ct['note_ct'] ?? null, ct['source_ref_ct'] ?? null, ...(condition?.params ?? []),
     ],
   };
 }
@@ -780,7 +815,8 @@ function linkInsert(ctx: LifeContext, id: string, input: LinkInput, note: string
 export async function createLink(ctx: LifeContext, input: LinkInput): Promise<LifeLinkInfo> {
   const { note } = await prepareLink(ctx, input, null);
   const id = crypto.randomUUID();
-  await audited(ctx, 'life_links', id, 'life.link_created', { relation: input.relation, fromKind: input.from.kind, toKind: input.to.kind, evidenceKind: input.evidence.kind }, (claim) => [linkInsert(ctx, id, input, note, null, claim)]);
+  const ct = await sealLink(ctx, id, input, note);
+  await audited(ctx, 'life_links', id, 'life.link_created', { relation: input.relation, fromKind: input.from.kind, toKind: input.to.kind, evidenceKind: input.evidence.kind }, (claim) => [linkInsert(ctx, ct, id, input, note, null, claim)]);
   return getLink(ctx, id);
 }
 
@@ -798,11 +834,12 @@ export async function correctLink(ctx: LifeContext, id: string, input: Partial<O
   const { note } = await prepareLink(ctx, next, old.id);
   const newId = crypto.randomUUID();
   const ts = ctx.now.toISOString();
+  const ct = await sealLink(ctx, newId, next, note);
   await audited(ctx, 'life_links', newId, 'life.link_corrected', { relation: next.relation, supersedes: old.id, evidenceKind: next.evidence.kind }, (claim) => [
     // The old link becomes history; the new one is written only if this batch superseded it (a concurrent correction
     // or status change makes the whole batch a no-op, and the audit entry, conditional on the new link, is not written).
     { sql: "UPDATE life_links SET status = 'superseded', last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ?", params: [claim, ts, old.id, ctx.userId, old.status] },
-    linkInsert(ctx, newId, next, note, old.id, claim, { sql: 'EXISTS (SELECT 1 FROM life_links WHERE id = ? AND last_claim = ?)', params: [old.id, claim] }),
+    linkInsert(ctx, ct, newId, next, note, old.id, claim, { sql: 'EXISTS (SELECT 1 FROM life_links WHERE id = ? AND last_claim = ?)', params: [old.id, claim] }),
   ]);
   return getLink(ctx, newId);
 }
@@ -823,7 +860,7 @@ export async function deleteLink(ctx: LifeContext, id: string): Promise<void> {
   const l = await loadLink(ctx.db, ctx.userId, id);
   if (l.status === 'deleted') throw new AppError(409, 'life_final', 'This relationship was already deleted.');
   await audited(ctx, 'life_links', id, 'life.link_deleted', { relation: l.relation, from: l.status }, (claim) => [
-    { sql: "UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ?", params: [claim, ctx.now.toISOString(), id, ctx.userId, l.status] },
+    { sql: "UPDATE life_links SET status = 'deleted', note = NULL, source_ref = NULL, note_ct = NULL, source_ref_ct = NULL, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ?", params: [claim, ctx.now.toISOString(), id, ctx.userId, l.status] },
   ]);
 }
 
