@@ -11,7 +11,8 @@ import {
   encryptForField,
   encryptionState,
   FIELD_REGISTRY,
-  KEYED_HASH_COLUMNS,
+  DEFERRED_KEYED_HASH_COLUMNS,
+  KEYED_HASH_REGISTRY,
   rollbackBackfill,
   runBackfill,
   runBackfillBatch,
@@ -92,7 +93,7 @@ describe('F10.5 migration 0020: additive schema', () => {
       expect(cols).toContain(f.ownerColumn);
       if (f.versionColumn) expect(cols).toContain(f.versionColumn);
     }
-    for (const k of KEYED_HASH_COLUMNS) expect((await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${k.table}')`)).map((c) => c.name)).toContain(k.column);
+    for (const k of [...KEYED_HASH_REGISTRY, ...DEFERRED_KEYED_HASH_COLUMNS]) expect((await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${k.table}')`)).map((c) => c.name)).toContain(k.column);
     // Every *_ct column in the schema is registered (no unexplained encrypted column).
     const allCt: string[] = [];
     for (const t of await s.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")) {
@@ -100,7 +101,7 @@ describe('F10.5 migration 0020: additive schema', () => {
     }
     expect(allCt.sort()).toEqual(FIELD_REGISTRY.map((f) => `${f.table}.${f.ctColumn}`).sort());
     expect(FIELD_REGISTRY).toHaveLength(32);
-    expect(KEYED_HASH_COLUMNS).toHaveLength(9);
+    expect(KEYED_HASH_REGISTRY.length + DEFERRED_KEYED_HASH_COLUMNS.length).toBe(9); // F10.7: 6 maintained, 3 deferred
   });
 
   it('constraints refuse a malformed ciphertext or keyed hash, and a duplicate email lookup', async () => {
@@ -110,7 +111,7 @@ describe('F10.5 migration 0020: additive schema', () => {
     await s.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('u2', 'synthetic2@example.test', 'Second', 'x')");
     await s.db.run("UPDATE encryption_state SET state = 'backfilling'");
     await expect(s.db.run("UPDATE messages SET content_ct = 'plain text' WHERE id = 'm1'")).rejects.toThrow(/CHECK/);
-    await expect(s.db.run("UPDATE memories SET content_mac = 'abc' WHERE id = 'mem1'")).rejects.toThrow(/CHECK/);
+    await expect(s.db.run("UPDATE memories SET subject_mac = 'abc' WHERE id = 'mem1'")).rejects.toThrow(/CHECK/);
     await s.db.run("UPDATE messages SET content_ct = 'enc:v1:dk1:x:y' WHERE id = 'm1'");
     await s.db.run("UPDATE users SET email_lookup = 'hmac:v1:lk1:aa' WHERE id = ?", [s.userId]);
     await expect(s.db.run("UPDATE users SET email_lookup = 'hmac:v1:lk1:aa' WHERE id = 'u2'")).rejects.toThrow(/UNIQUE/);
@@ -125,7 +126,9 @@ describe('F10.5 migration 0020: additive schema', () => {
 
   it('each recreated trigger exempts exactly an update of only the new columns, listing every original column', async () => {
     const s = await setup(0);
-    const triggers = ['action_requests_transition', 'action_approvals_consume_once', 'operator_sandbox_items_change', 'integration_connections_change', 'exchange_requests_completed_final', 'life_versions_append_only'];
+    const triggers = ['action_requests_transition', 'action_approvals_consume_once', 'operator_sandbox_items_change', 'integration_connections_change', 'exchange_requests_completed_final', 'life_versions_append_only',
+      // F10.7 (migration 0022): three final-state rules that refused even a copy-only update of a tombstone.
+      'memories_valid_update', 'life_links_change', 'integration_records_change'];
     for (const name of triggers) {
       const row = (await s.db.first<{ tbl_name: string; sql: string }>("SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", [name]))!;
       const original = (await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${row.tbl_name}')`)).map((c) => c.name).filter((c) => !/(_ct|_mac|_lookup)$/.test(c));
@@ -187,7 +190,7 @@ describe('F10.5 backfill: checkpoints, resumption, interruption', () => {
     const before = await auditCount(s);
     await startBackfill(s.ctx(), s.keys);
     expect(await encryptionState(s.db)).toEqual({ state: 'backfilling', dkVersion: 'dk1' });
-    expect((await s.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM encryption_backfill_progress WHERE status = 'pending' AND last_rowid = 0"))!.n).toBe(FIELD_REGISTRY.length);
+    expect((await s.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM encryption_backfill_progress WHERE status = 'pending' AND last_rowid = 0"))!.n).toBe(FIELD_REGISTRY.length + KEYED_HASH_REGISTRY.length);
     await startBackfill(s.ctx(), s.keys);
     expect(await auditCount(s)).toBe(before + 1);
     expect((await s.db.first<{ event: string }>('SELECT event FROM audit_logs ORDER BY rowid DESC LIMIT 1'))!.event).toBe('encryption.backfill_started');
@@ -238,8 +241,9 @@ describe('F10.5 backfill: checkpoints, resumption, interruption', () => {
     const beyondCheckpoint = async () => {
       let n = 0;
       for (const p of await s.db.all<{ table_name: string; column_name: string; last_rowid: number }>('SELECT * FROM encryption_backfill_progress')) {
-        const f = specOf(p.table_name, p.column_name);
-        n += (await s.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${f.table} WHERE rowid > ? AND ${f.ctColumn} IS NOT NULL`, [p.last_rowid]))!.n;
+        // An encrypted field's copy column, or (F10.7) a keyed hash's own column.
+        const written = FIELD_REGISTRY.find((f) => f.table === p.table_name && f.column === p.column_name)?.ctColumn ?? p.column_name;
+        n += (await s.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${p.table_name} WHERE rowid > ? AND ${written} IS NOT NULL`, [p.last_rowid]))!.n;
       }
       return n;
     };
@@ -565,7 +569,11 @@ describe('F10.5 plaintext safety, rollback and leakage', () => {
   it('outside src/crypto, the application only writes copies (F10.6 dual-write): it never reads or decrypts them', () => {
     const { execSync } = require('node:child_process') as typeof import('node:child_process');
     const grep = (pattern: string) => execSync(`grep -rlE "${pattern}" src --include=*.ts || true`, { cwd: join(MIGRATIONS_DIR, '..') }).toString().trim().split('\n').filter(Boolean);
-    expect(grep('encrypted-storage|encryption_backfill|email_lookup|(subject|attribute|content|payload|request|external_id)_mac').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
+    expect(grep('encrypted-storage|encryption_backfill').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
+    // F10.7: the keyed lookup hashes are written by exactly the three paths that maintain them (never selected or returned:
+    // see the F10.7 leakage tests); the deferred ones by none.
+    expect(grep('email_lookup|(subject|attribute|content|external_id)_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/auth/users.ts', 'src/integrations/service.ts', 'src/memory/vault.ts']);
+    expect(grep('payload_mac|request_mac').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
     expect(grep('decryptField|readEncryptedField').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
     expect(grep('encryption_state\\b').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
   });

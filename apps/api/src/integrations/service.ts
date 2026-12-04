@@ -450,13 +450,16 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
         newlyQuarantined++;
       }
       const ct = await sealer.sealRow('integration_records', { rowId: id }, { title, body, external_id: externalId });
+      // F10.7: the import-identity and change-detection lookup hashes.
+      const externalIdMac = await sealer.hash('integration_records', 'external_id_mac', { provider: provider.definition.id, scope: scope.id, external_id: externalId });
+      const contentMac = await sealer.hash('integration_records', 'content_mac', { kind: item.kind, title, body, occurred_at: occurredAt, content_hash: hash });
       statements.push({
-        sql: `INSERT INTO integration_records (id, user_id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, import_claim, last_claim, created_at, updated_at, title_ct, body_ct, external_id_ct)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ? WHERE ${applied.sql}`,
+        sql: `INSERT INTO integration_records (id, user_id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, import_claim, last_claim, created_at, updated_at, title_ct, body_ct, external_id_ct, external_id_mac, content_mac)
+              SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${applied.sql}`,
         params: [
           id, ctx.userId, row.id, provider.definition.id, scope.id, item.kind, externalId, title, body, occurredAt, ts, hash,
           screen.screening, screen.screening === 'quarantined' ? screen.rule : null, current?.id ?? null, current?.excluded ?? 0, claim, claim, ts, ts,
-          ct['title_ct'] ?? null, ct['body_ct'] ?? null, ct['external_id_ct'] ?? null, ...applied.params,
+          ct['title_ct'] ?? null, ct['body_ct'] ?? null, ct['external_id_ct'] ?? null, externalIdMac, contentMac, ...applied.params,
         ],
       });
     }
@@ -563,7 +566,7 @@ export async function setRecordExcluded(ctx: IntegrationContext, id: string, exc
   return recordInfo(await loadRecord(ctx, id), labelOf(row.provider));
 }
 
-const eraseSql = `UPDATE integration_records SET status = 'deleted', title = '', body = '', title_ct = NULL, body_ct = NULL, occurred_at = NULL, content_hash = NULL, erased_at = ?, last_claim = ?, updated_at = ?
+const eraseSql = `UPDATE integration_records SET status = 'deleted', title = '', body = '', title_ct = NULL, body_ct = NULL, content_mac = NULL, occurred_at = NULL, content_hash = NULL, erased_at = ?, last_claim = ?, updated_at = ?
                   WHERE user_id = ? AND status <> 'deleted'`;
 
 /**

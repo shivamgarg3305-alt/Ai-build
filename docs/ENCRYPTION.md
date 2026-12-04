@@ -193,19 +193,81 @@ No path was left partially protected. Rows that only change unencrypted columns 
   - At F10.6: the invariant held after every test, and 30 of the 32 fields received application-written copies (the remaining two are the registration case above).
   - The sweep's failing tests all insert or tamper rows with raw SQL, which rule 0021 refuses first. No application path was refused.
 
+**F10.7 (implemented): keyed lookup hashes.** Equality lookups (sign-in, duplicate and conflict detection, imported-item identity and change detection) now have owner-scoped keyed hashes, maintained with the same guarantees as the encrypted copies. **Free-text search is not solved** (below).
+
+*The hashes (`KEYED_HASH_REGISTRY` in `src/crypto/encrypted-storage.ts`):* each is `hmac:v1:<key version>:<hex>`, an HMAC-SHA-256 under the owner's own key, over `evie.<purpose>|<owner id>|<input>`. Each input is computed from readable "driver" columns of the same row.
+
+| Hash | Key | Input (drivers) | Replaces the plaintext lookup |
+|---|---|---|---|
+| `users.email_lookup` (unique) | LK | the stored canonical email (section 8a: the `emailSchema` form, no broader normalisation) | sign-in and uniqueness (`email = ? COLLATE NOCASE`) |
+| `memories.content_mac` | IK | `search_text` (= `normalise(content)`) | duplicates (`search_text = ?`) and the "different content" half of conflicts |
+| `memories.subject_mac`, `attribute_mac` | IK | `subject`, `attribute` | conflicts (`subject = ? AND attribute = ?`) |
+| `integration_records.external_id_mac` | IK | provider, scope, external id (kept on a deleted item, so it is never re-imported) | the import's identity lookup |
+| `integration_records.content_mac` | IK | kind, title, body, date (the inputs of the unkeyed `content_hash`); none once erased | the import's "unchanged" check |
+
+*Kept current, atomically:*
+- **Writes:** while encryption is on, the hash is written in the same statement as its row: registration, memory create, correct and erase, and integration import and erase.
+- **Database rules:** migration `0022_keyed_hash_enforcement` adds one insert rule and one update rule per table.
+  - While encryption is on, a write that inserts a row or changes any driver must bring the row's new hash, and a row with nothing to hash must have none (`keyed_hash_required`, a 409 like 0021).
+  - While encryption is off, no hash can be written.
+  - Driver comparisons are binary, so a case-only change to the `NOCASE` email needs a new hash.
+- **Version binding:** a hash is **not** bound to the record version. A correction changes `content_mac` only; subject and attribute keep theirs.
+
+*Backfill, verification and rollback:*
+- The backfill now fills hashes after the encrypted fields, with one checkpoint per hash and the same atomic batch and checkpoint.
+- **Conditional writes:** a hash write lands only if every driver is still the value hashed (byte for byte) and the hash column is still what was read.
+- **Stops for review:** an existing hash that is not the hash of its row's input stops the backfill with row ids only, as does a stored email that is not canonical. Neither is ever overwritten or silently re-normalised.
+- `verifyBackfill` recomputes every hash: missing, mismatched, corrupt and unexpected hashes block `verified`. Hashes under an older key version are counted but do not block it.
+- Rollback clears every hash with the copies.
+
+*Key rotation:*
+- After `addKeyVersion` (F10.2) for IK or LK, new hashes use the new version.
+- Lookups match a value's hash under **every** key version held, so rows hashed under the old version are still found.
+- Re-running the backfill from `verified` resets every checkpoint, re-verifies everything and **re-keys** older hashes. The re-key write is conditional on the drivers being unchanged.
+- Sign-in lookup works before, during and after an LK rotation.
+
+*Lookups (`src/crypto/keyed-lookup.ts`): written and tested, not yet used by the application.*
+- `lookupUserByEmail`, `lookupMemoryDuplicates`, `lookupMemoryConflicts`, `lookupIntegrationRecords` and `integrationContentUnchanged` return exactly what their plaintext counterparts return.
+  - This is tested over a synthetic corpus of live, corrected, deleted, empty-normalising and pre-encryption rows, all email cases of section 8a, and across a key rotation.
+- **They refuse to answer unless encryption is `verified`.** Before that, some rows may still have no hash, and a lookup would silently miss them.
+- **They refuse keys or a user that are not the owner's.**
+- **The application still answers every lookup from plaintext.** While encryption is off (the default), the hashes are NULL, so switching lookups over is part of switching reads (a later stage).
+
+*Found and fixed in F10.7 (an F10.5 and F10.6 gap):*
+- Three final-state rules refused *any* update to a tombstoned or superseded row, even one that only writes or clears an encrypted copy or hash: `memories_valid_update`, `life_links_change` and `integration_records_change`.
+- **Effect:** the backfill could not complete on a database whose deleted memories, superseded links or deleted imports predate encryption. **Rollback failed** where a deleted import kept its copied external id.
+- **Fix (0022):** each rule is recreated with its original condition verbatim, applied whenever any original column changes, exactly as 0020 did for six other rules. A test checks every exemption lists exactly the table's original columns, and that the rules still refuse real changes.
+
+*Not done in F10.7, and why:*
+- **Free-text search.** Today's memory, life and timeline searches are substring (`LIKE`) matches over every word, with history. A deterministic keyed hash can only answer exact equality, so **it cannot provide this search**.
+  - The approved design (section 7) is decrypt-and-match in memory over candidates narrowed by readable fields. That means reading the encrypted copies: the read switch, a later stage.
+  - Its cost on Workers is unverified (section 7).
+  - Search therefore stays on the plaintext `search_text`, unchanged.
+- **Life duplicate flagging** (`lower(title) = ?` within a type). The approved inventory gives `life_entities.title` no keyed hash: this falls under decrypt-and-match (section 7).
+- **Three deferred keyed-hash columns** stay NULL; nothing writes or reads them (`DEFERRED_KEYED_HASH_COLUMNS`):
+  - `action_requests.payload_mac` and `action_approvals.payload_mac`: the unkeyed payload hash is the approval binding the browser sends back, and a keyed hash must never reach the browser, so replacing it needs an API change. An approval also does not store the payload it bound, so existing rows could not be filled.
+  - `exchange_requests.request_mac`: its inputs (the original conversation id and message) are not stored, so existing rows could not be filled.
+  - The unkeyed hashes of section 9 therefore remain, on synthetic data only.
+- **Sign-in rate limiting** keeps its own keyed hash under `THROTTLE_KEYS` (unchanged).
+
+*Verification:*
+- `test/f10-keyed-hashes.test.ts` has 21 tests.
+- 25 mutants of the F10.7 safeguards are each caught. They cover the sealer, the backfill guards and re-keying, the canonical check, rotation candidates, readiness and owner checks, the empty-content case, every write path, the 0022 rules and the three exemptions, rollback, restart and verification.
+- The whole-suite sweep (F10.6) under 0021 and 0022 found no application write refused. Every refusal came from raw test SQL.
+
 **Still not done:**
 
-- **no existing record is encrypted** and no data is migrated: the backfill exists but has not been run;
-- the application reads only plaintext; nothing reads or decrypts a copy;
-- keyed hashes, encrypted search, encrypted exports, the deletion journal, and the commit and purge steps are not built;
+- **no existing record is encrypted or hashed**, and no data is migrated: the backfill exists but has not been run;
+- the application reads only plaintext, and answers every lookup and search from it; nothing reads a copy or a keyed hash;
+- encrypted free-text search, the deferred keyed hashes, encrypted exports, the deletion journal, and the commit and purge steps are not built;
 - with encryption off (the only state used), the application behaves exactly as before.
 
 Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
-- Only the foundations above (F10.1 to F10.6) are built. F10.6 implements the dual-write part of stage 3; stages 2 and 4 to 9 below are not built.
+- Only the foundations above (F10.1 to F10.7) are built. F10.7 implements the lookup part of stage 2 (not the replacement of the unkeyed hashes); F10.6 the dual-write part of stage 3; stages 4 to 9 below are not built.
 - Keys exist only where an owner has run the setup ceremony. The tests use synthetic keys only.
-- The schema has gained the key tables (0018, 0019), the encrypted columns and migration state (0020) and the dual-write rules (0021). No existing column or rule has changed.
+- The schema has gained the key tables (0018, 0019), the encrypted columns and migration state (0020), the dual-write rules (0021) and the keyed-hash rules (0022). No existing column has changed. Nine existing rules were re-created (0020, 0022), each with its original condition verbatim; only updates that touch nothing but the new encrypted-copy and keyed-hash columns are let through.
 
 This document replaces the earlier F4 to F6 drafts. It records:
 

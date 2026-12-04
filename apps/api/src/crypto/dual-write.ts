@@ -17,7 +17,7 @@
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
-import { encryptForField, FIELD_REGISTRY, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
+import { encryptForField, FIELD_REGISTRY, keyedHashFor, keyedHashMatchesFor, keyedHashSpecOf, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
 import { loadKeyHierarchy, type KeyHierarchy } from './key-store';
 import { loadServerWrappingKeys, type Wrapper } from './key-wrapping';
 
@@ -48,6 +48,12 @@ export interface Sealer {
   seal(table: string, column: string, row: RowRef, value: string | null | undefined): Promise<string | null>;
   /** `{ <column>_ct: copy }` for several fields of one row, ready to merge into an INSERT or UPDATE. */
   sealRow(table: string, row: RowRef, values: Record<string, string | null | undefined>): Promise<Record<string, string | null>>;
+  /**
+   * F10.7: the keyed lookup hash `column` of a row of `table`, from that row's driver values (KEYED_HASH_REGISTRY), under
+   * the owner's current index or lookup key: null when inactive or when there is nothing to hash. Every driver of the
+   * hash must be given (the values the statement leaves in the row).
+   */
+  hash(table: string, column: string, drivers: Record<string, string | null | undefined>): Promise<string | null>;
 }
 
 const specs = new Map(FIELD_REGISTRY.map((s) => [`${s.table}.${s.column}`, s]));
@@ -93,9 +99,23 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
     if ((await readEncryptedField(k, spec, bound, ct).catch(() => null)) !== value) throw unavailable();
     return ct;
   };
+  const hash: Sealer['hash'] = async (table, column, drivers) => {
+    const k = keyedHashSpecOf(table, column);
+    const missing = k.drivers.filter((d) => !(d in drivers));
+    if (missing.length > 0) throw new Error(`keyed hash ${table}.${column} needs ${missing.join(', ')}`);
+    if (!active) return null;
+    const input = k.input(Object.fromEntries(k.drivers.map((d) => [d, drivers[d] ?? null])));
+    if (input === null) return null;
+    if (k.canonical && !k.canonical(input)) throw new Error(`non-canonical input for ${table}.${column}`);
+    const keys = await hierarchy();
+    const value = await keyedHashFor(keys, k, userId, input);
+    if (!(await keyedHashMatchesFor(keys, k, userId, input, value).catch(() => false))) throw unavailable();
+    return value;
+  };
   return {
     active,
     seal,
+    hash,
     async sealRow(table, ref, values) {
       const out: Record<string, string | null> = {};
       for (const [column, value] of Object.entries(values)) out[specOf(table, column).ctColumn] = await seal(table, column, ref, value);

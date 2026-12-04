@@ -34,12 +34,14 @@ export async function registerOwner(
   const id = crypto.randomUUID();
   const ts = now.toISOString();
   // F10.6 dual-write (the new owner's own copies; NULL while encryption is off).
-  const ct = await (await sealerFor(db, id)).sealRow('users', { rowId: id }, { email: input.email, display_name: input.displayName });
+  const sealer = await sealerFor(db, id);
+  const ct = await sealer.sealRow('users', { rowId: id }, { email: input.email, display_name: input.displayName });
+  const emailLookup = await sealer.hash('users', 'email_lookup', { email: input.email }); // F10.7 (NULL while encryption is off)
   await db.batch([
     {
-      sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at, email_ct, display_name_ct)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
-      params: [id, input.email, input.displayName, input.passwordHash, ts, ts, ct['email_ct'] ?? null, ct['display_name_ct'] ?? null],
+      sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at, email_ct, display_name_ct, email_lookup)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
+      params: [id, input.email, input.displayName, input.passwordHash, ts, ts, ct['email_ct'] ?? null, ct['display_name_ct'] ?? null, emailLookup],
     },
     { sql: 'INSERT INTO owner_binding (id, user_id, bound_at) SELECT 1, id, ? FROM users WHERE id = ?', params: [ts, id] },
   ]);

@@ -127,7 +127,7 @@ async function currentVersion(db: Database, userId: string, row: MemoryRow): Pro
 }
 
 /** Live memories with the same normalised content (duplicates). */
-async function duplicatesOf(db: Database, userId: string, content: string, except?: string): Promise<string[]> {
+export async function duplicatesOf(db: Database, userId: string, content: string, except?: string): Promise<string[]> {
   const rows = await db.all<{ id: string }>(
     `SELECT id FROM memories WHERE user_id = ? AND search_text = ? AND status IN ('candidate', 'active', 'outdated', 'disputed') AND id <> ?`,
     [userId, normalise(content), except ?? ''],
@@ -136,7 +136,7 @@ async function duplicatesOf(db: Database, userId: string, content: string, excep
 }
 
 /** Live memories about the same subject and attribute whose content differs (contradictions). */
-async function conflictsOf(db: Database, userId: string, subject: string | null, attribute: string | null, content: string, except?: string): Promise<string[]> {
+export async function conflictsOf(db: Database, userId: string, subject: string | null, attribute: string | null, content: string, except?: string): Promise<string[]> {
   if (!subject || !attribute) return [];
   const rows = await db.all<{ id: string }>(
     `SELECT id FROM memories WHERE user_id = ? AND subject = ? AND attribute = ? AND search_text <> ? AND status IN ('candidate', 'active', 'disputed') AND id <> ?`,
@@ -218,12 +218,18 @@ export async function createMemory(ctx: VaultContext, input: CreateInput): Promi
   // F10.6 dual-write: every encrypted field of the new memory (metadata is its '{}' default) and of version 1.
   const sealer = await sealerFor(ctx.db, ctx.userId);
   const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: 1 }, { content, subject, attribute, metadata: '{}' });
+  // F10.7: the keyed hashes for duplicate (content) and conflict (subject, attribute) lookups.
+  const mac = {
+    content: await sealer.hash('memories', 'content_mac', { search_text: normalise(content) }),
+    subject: await sealer.hash('memories', 'subject_mac', { subject }),
+    attribute: await sealer.hash('memories', 'attribute_mac', { attribute }),
+  };
   const v1 = await sealVersion(sealer, 1, content, input.evidence, null);
   const ok = await audited(ctx, id, input.change === 'captured' ? 'memory.captured' : 'memory.created', { category: input.category, evidenceKind: input.evidence.kind, status: input.status, conflicts: conflicts.length }, (claim) => [
     {
-      sql: `INSERT INTO memories (id, user_id, kind, content, source_message_id, status, version, excluded, subject, attribute, search_text, last_claim, created_at, updated_at, metadata, content_ct, subject_ct, attribute_ct, metadata_ct)
-            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)`,
-      params: [id, ctx.userId, input.category, content, input.evidence.messageId ?? null, input.status, subject, attribute, normalise(content), claim, ts, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null],
+      sql: `INSERT INTO memories (id, user_id, kind, content, source_message_id, status, version, excluded, subject, attribute, search_text, last_claim, created_at, updated_at, metadata, content_ct, subject_ct, attribute_ct, metadata_ct, content_mac, subject_mac, attribute_mac)
+            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)`,
+      params: [id, ctx.userId, input.category, content, input.evidence.messageId ?? null, input.status, subject, attribute, normalise(content), claim, ts, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, mac.content, mac.subject, mac.attribute],
     },
     versionInsert(ctx, v1, id, 1, content, input.evidence, input.eventTime ?? null, input.change, null),
   ]);
@@ -253,13 +259,16 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   const metadata = (await ctx.db.first<{ metadata: string }>('SELECT metadata FROM memories WHERE id = ? AND user_id = ?', [id, ctx.userId]))?.metadata ?? '{}';
   const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: next }, { content, subject: row.subject, attribute: row.attribute, metadata });
   const vNext = await sealVersion(sealer, next, content, input.evidence, input.reason);
+  // F10.7: the content hash follows the new normalised content (subject and attribute are unchanged, as are their hashes:
+  // keyed hashes are not bound to the record version).
+  const contentMac = await sealer.hash('memories', 'content_mac', { search_text: normalise(content) });
   // The memory row moves first; the version is written only if this batch moved it (claim check). A concurrent status
   // change makes the whole batch a no-op instead of leaving a version the memory does not point to.
   const ok = await audited(ctx, id, 'memory.corrected', { version: next, evidenceKind: input.evidence.kind, reasonGiven: Boolean(input.reason), conflicts: conflicts.length }, (claim) => [
     {
-      sql: `UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ?, content_ct = ?, subject_ct = ?, attribute_ct = ?, metadata_ct = ?
+      sql: `UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ?, content_ct = ?, subject_ct = ?, attribute_ct = ?, metadata_ct = ?, content_mac = ?
             WHERE id = ? AND user_id = ? AND version = ? AND status = ? AND subject IS ? AND attribute IS ? AND metadata IS ?`,
-      params: [content, normalise(content), next, claim, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, id, ctx.userId, row.version, row.status, row.subject, row.attribute, metadata],
+      params: [content, normalise(content), next, claim, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, contentMac, id, ctx.userId, row.version, row.status, row.subject, row.attribute, metadata],
     },
     versionInsert(ctx, vNext, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason, claim),
   ]);
@@ -320,7 +329,7 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
     },
     {
       sql: `UPDATE memories SET status = ?, content = '', search_text = '', subject = NULL, attribute = NULL, source_message_id = NULL, metadata = '{}', erased_at = ?, last_claim = ?, updated_at = ?,
-                content_ct = NULL, subject_ct = NULL, attribute_ct = NULL, metadata_ct = ?
+                content_ct = NULL, subject_ct = NULL, attribute_ct = NULL, metadata_ct = ?, content_mac = NULL, subject_mac = NULL, attribute_mac = NULL
             WHERE id = ? AND user_id = ? AND status = ? AND version = ?`,
       params: [to, ts, claim, ts, metadataCt, id, ctx.userId, row.status, row.version],
     },

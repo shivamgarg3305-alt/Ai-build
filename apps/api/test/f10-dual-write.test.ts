@@ -240,7 +240,8 @@ describe('F10.6 version binding', () => {
     await expect(s.db.run("INSERT INTO user_preferences (id, user_id, text, created_at) VALUES ('p', ?, 'no copy', 'n')", [s.userId])).rejects.toThrow(/dual_write_required/);
     // users.email is NOCASE: a case-only change still needs a new copy.
     await s.db.run("UPDATE users SET email_ct = 'enc:v1:dk1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAAAA'");
-    await expect(s.db.run('UPDATE users SET email = upper(email)')).rejects.toThrow(/dual_write_required/);
+    // (The keyed lookup hash is changed too, so that only the copy rule of 0021 is under test here; 0022 is tested in F10.7.)
+    await expect(s.db.run("UPDATE users SET email = upper(email), email_lookup = 'hmac:v1:lk1:" + 'a'.repeat(64) + "'")).rejects.toThrow(/dual_write_required/);
     // A copy-only change with the plaintext unchanged stays possible (backfill, rollback).
     await s.db.run('UPDATE memories SET content_ct = NULL WHERE id = ?', [m.id]);
   });
@@ -427,7 +428,8 @@ describe('F10.6 concurrency and the backfill', () => {
       },
     };
     const before = await snapshot(s, ['memories', 'memory_versions']);
-    await expect(createMemory(s.vctx(flipOn), { category: 'fact', content: 'synthetic flip on', evidence, status: 'active', change: 'created' })).rejects.toThrow(/dual_write_required/);
+    // (Refused by 0021 or, since F10.7, first by 0022: neither the copies nor the keyed hashes were written.)
+    await expect(createMemory(s.vctx(flipOn), { category: 'fact', content: 'synthetic flip on', evidence, status: 'active', change: 'created' })).rejects.toThrow(/dual_write_required|keyed_hash_required/);
     expect(await snapshot(s, ['memories', 'memory_versions'])).toEqual(before);
     await createMemory(s.vctx(), { category: 'fact', content: 'synthetic flip on', evidence, status: 'active', change: 'created' });
     await expectConsistent(s);
