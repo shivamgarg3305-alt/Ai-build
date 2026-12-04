@@ -138,12 +138,15 @@ describe('F10.5 migration 0020: additive schema', () => {
     for (const name of triggers) {
       const row = (await s.db.first<{ tbl_name: string; sql: string }>("SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", [name]))!;
       // (F10.12 approval_token is governed by its own rule, migration 0023 action_requests_token_update.)
-      const original = (await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${row.tbl_name}')`)).map((c) => c.name).filter((c) => !/(_ct|_mac|_lookup)$/.test(c) && c !== 'approval_token');
-      const exemption = /WHEN NOT \(([^()]*)\)/.exec(row.sql)![1]!;
-      const listed = [...exemption.matchAll(/NEW\.(\w+) IS OLD\.(\w+)/g)].map((m) => {
+      // (F10.12 Stage B, migration 0024: request_hash_cleared_at likewise, exchange_requests_hash_retention.)
+      const original = (await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${row.tbl_name}')`)).map((c) => c.name).filter((c) => !/(_ct|_mac|_lookup)$/.test(c) && c !== 'approval_token' && c !== 'request_hash_cleared_at');
+      // F10.12 Stage B (0024) wraps the comparison of an encrypted or derived column in its purge-tolerant form (inert
+      // until encryption_commitment holds a row); every original column is still listed exactly once.
+      const exemption = /WHEN NOT \(([\s\S]*?)\)\n  AND \(/.exec(row.sql)![1]!;
+      const listed = [...new Set([...exemption.matchAll(/NEW\.(\w+) IS OLD\.(\w+)/g)].map((m) => {
         expect(m[1]).toBe(m[2]);
-        return m[1];
-      });
+        return m[1]!;
+      }))].filter((c) => !/(_ct|_mac)$/.test(c));
       expect(listed.sort(), name).toEqual(original.sort());
     }
   });

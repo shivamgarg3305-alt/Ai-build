@@ -674,10 +674,10 @@ describe('F10.12 exchange request MAC', () => {
     expect('claimed' in (await claimRequest(s.db, s.userId, 'req-00000002', await requestHash(undefined, 'q'), s.clock.now(), STALE, requestInput(undefined, 'q')))).toBe(true);
   });
 
-  it('expired unkeyed request hashes are NOT cleared in Stage A (protected by migration 0013; retired in a later stage)', async () => {
+  it('the unkeyed request hash is never rewritten (Stage B adds only its 7-day clearing: f10-12-stage-b.test.ts)', async () => {
     const s = await setup();
     await claimRequest(s.db, s.userId, 'req-00000003', await requestHash(undefined, 'q'), s.clock.now(), STALE, requestInput(undefined, 'q'));
-    await expect(s.db.run("UPDATE exchange_requests SET request_hash = ?", ['0'.repeat(64)])).rejects.toThrow(/owner_immutable/);
+    await expect(s.db.run("UPDATE exchange_requests SET request_hash = ?", ['0'.repeat(64)])).rejects.toThrow(/owner_immutable|request_hash_retention/);
   });
 });
 
@@ -839,7 +839,7 @@ describe('F10.12 historical audit entries are never rewritten', () => {
     const s = await setup();
     const a = await awaiting(s);
     const legacy = await s.db.all('SELECT * FROM audit_logs ORDER BY chain_seq');
-    expect(legacy.some((r) => String((r as { metadata: string }).metadata).includes(a.payloadHash))).toBe(true);
+    expect(legacy.some((r) => String((r as { metadata: string }).metadata).includes(a.payloadHash!))).toBe(true);
     await s.encrypt();
     await actionOf(await s.api('POST', `/actions/${a.id}/approve`, { approvalToken: a.approvalToken }));
     const now = await s.db.all('SELECT * FROM audit_logs ORDER BY chain_seq');

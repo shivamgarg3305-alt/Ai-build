@@ -482,8 +482,11 @@ export const actionSchema = z.object({
   origin: z.enum(['owner', 'assistant']),
   status: z.enum(ACTION_STATUSES),
   summary: z.string(),
-  /** Unkeyed payload hash: approval binding of the F10.12 transition release only (approve with approvalToken). */
-  payloadHash: z.string(),
+  /**
+   * Unkeyed payload hash: approval binding of the F10.12 transition release only (approve with approvalToken). Null once
+   * purged (F10.12 Stage B, after encryption commitment).
+   */
+  payloadHash: z.string().nullable(),
   /**
    * F10.12: the opaque, random, single-use token of this payload revision. Approving sends it back; it changes with
    * every payload change and is consumed by the approval. Null when no approval is possible (optional for earlier servers).

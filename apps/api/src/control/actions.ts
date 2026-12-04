@@ -81,7 +81,8 @@ interface ActionRow {
   origin: 'owner' | 'assistant';
   status: ActionInfo['status'];
   payload: string;
-  payload_hash: string;
+  /** NULL once purged (F10.12 Stage B; only after encryption commitment, with payload_mac kept). */
+  payload_hash: string | null;
   /** F10.12: keyed hash of type, resource and the stored payload (null in state 'plaintext'). Never sent to the browser. */
   payload_mac: string | null;
   /** F10.12: the single-use approval token of this payload revision (null once consumed). */
@@ -115,7 +116,7 @@ interface ApprovalRow {
   id: string;
   action_id: string;
   session_lineage: string;
-  payload_hash: string;
+  payload_hash: string | null;
   payload_mac: string | null;
   permissions: string;
   expires_at: string;
@@ -274,7 +275,7 @@ function sameSecret(a: string | null, b: string | null): boolean {
 const payloadMacInput = (row: Pick<ActionRow, 'type' | 'resource' | 'payload'>) => ({ type: row.type, resource: row.resource, payload: row.payload });
 
 /** Audit metadata naming a payload: its keyed hash when one exists, else (state 'plaintext') its unkeyed hash. */
-const payloadRef = (mac: string | null, hash: string, prefix = '') =>
+const payloadRef = (mac: string | null, hash: string | null, prefix = '') =>
   mac !== null ? { [`${prefix}${prefix ? 'P' : 'p'}ayloadMac`]: mac } : { [`${prefix}${prefix ? 'P' : 'p'}ayloadHash`]: hash };
 
 /**
@@ -289,7 +290,8 @@ async function payloadBindingHolds(ctx: ActionContext, row: ActionRow): Promise<
   } catch {
     return false;
   }
-  if (!sameSecret(await payloadHash(row.type, row.resource, parsed), row.payload_hash)) return false;
+  // F10.12 Stage B: once the unkeyed hash is purged, the keyed hash alone binds the payload (and must then exist).
+  if (row.payload_hash === null ? row.payload_mac === null : !sameSecret(await payloadHash(row.type, row.resource, parsed), row.payload_hash)) return false;
   const reader = await readerFor(ctx.db, ctx.userId);
   if (row.payload_mac === null) return !reader.encrypted;
   try {
@@ -483,7 +485,8 @@ export async function approveAction(
   // The token (or, transition release, hash) the owner presented and the hashes just re-checked, all in the SAME atomic
   // statements: a concurrent payload change, approval or token use makes this one write nothing.
   const presented = byToken ? { sql: 'approval_token = ?', value: input.approvalToken } : { sql: 'approval_token IS ?', value: row.approval_token };
-  const bound = `revision = ? AND status = 'awaiting_approval' AND payload_hash = ? AND payload_mac IS ? AND ${presented.sql}`;
+  // (IS, not =: a purged payload_hash is NULL; payloadBindingHolds above then required the keyed hash.)
+  const bound = `revision = ? AND status = 'awaiting_approval' AND payload_hash IS ? AND payload_mac IS ? AND (payload_hash IS NOT NULL OR payload_mac IS NOT NULL) AND ${presented.sql}`;
   const boundParams: SqlValue[] = [row.revision, row.payload_hash, row.payload_mac, presented.value];
   const still = `EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND ${bound}) AND ${perms.sql}`;
   const changed = await transition(
@@ -499,7 +502,7 @@ export async function approveAction(
         params: [approvalId, id, ctx.userId, input.sessionLineage, row.payload_hash, id, JSON.stringify(refs), ts, expires, id, ...boundParams, ...perms.params],
       },
     ],
-    () => ({ sql: `payload_hash = ? AND payload_mac IS ? AND ${presented.sql} AND ${perms.sql}`, params: [row.payload_hash, row.payload_mac, presented.value, ...perms.params] }),
+    () => ({ sql: `payload_hash IS ? AND payload_mac IS ? AND (payload_hash IS NOT NULL OR payload_mac IS NOT NULL) AND ${presented.sql} AND ${perms.sql}`, params: [row.payload_hash, row.payload_mac, presented.value, ...perms.params] }),
   );
   if (!changed) throw conflict();
   return getAction(ctx, id);
@@ -598,7 +601,8 @@ export async function claimExecution(ctx: ActionContext, id: string, input: { ap
         {
           sql: `UPDATE action_approvals SET consumed_at = ?, consumed_claim = ?
                 WHERE id = ? AND action_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ? AND session_lineage = ?
-                AND payload_hash = (SELECT payload_hash FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
+                AND payload_hash IS (SELECT payload_hash FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
+                AND (payload_hash IS NOT NULL OR payload_mac IS NOT NULL)
                 AND payload_mac IS (SELECT payload_mac FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
                 AND payload_mac IS ?
                 AND ${perms.sql} AND ${session.sql}`,

@@ -86,7 +86,7 @@ The public health check is liveness only and answers `{"status":"ok"}`. The deta
 | --- | --- |
 | `npm ci` | Install dependencies exactly as locked |
 | `npm run setup` | Create `.env` from `.env.example` with a random `SESSION_SECRET` and `BOOTSTRAP_TOKEN` |
-| `npm run db:migrate` | Apply pending migrations to the local SQLite database |
+| `npm run db:migrate` | Apply pending migrations to the local SQLite database (table rebuilds: `security:schema-migrate`) |
 | `npm run dev` | API (watch mode) and web dev server together; `npm run dev:api` / `npm run dev:web` run one |
 | `npm run typecheck` | Strict TypeScript check of every workspace |
 | `npm test` | All tests: API (Vitest), web (Vitest + jsdom) and repository scripts (`node --test`) |
@@ -111,7 +111,7 @@ No linter is configured yet; TypeScript strict mode is the static check.
 
 Schema lives in `apps/api/migrations/NNNN_name.sql`; the same files run on local SQLite and on Cloudflare D1.
 
-- **Local:** `npm run db:migrate` applies pending files in order, each in a transaction, recorded in a `_migrations` table. Re-running is safe.
+- **Local:** `npm run db:migrate` applies pending files in order, each in a transaction, recorded in a `_migrations` table. Re-running is safe. A **table-rebuild** migration (F10.12 Stage B, `0024`) on a database that already holds data is refused there: stop the server and run `npm run security:schema-migrate -w @assistant/api`. It takes and verifies an encrypted backup first, then rebuilds on a guarded path that verifies every row, rowid and schema object before committing (docs/ENCRYPTION.md, "F10.12 Stage B").
 - **D1:** `npx wrangler d1 migrations apply DB --local` (or `--remote`) from `apps/api`; Wrangler keeps its own `d1_migrations` table. Never apply the same database with both runners.
 - Never edit an applied migration; add the next numbered file.
 

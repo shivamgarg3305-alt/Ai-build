@@ -641,7 +641,7 @@ describe('P5: evidence collectors (all eight kinds, confirmed vs inferred vs rep
     await db.run("INSERT INTO owner_binding (id, user_id) VALUES (1, 'u1')").catch(() => undefined);
     const conv = crypto.randomUUID();
     await db.run("INSERT INTO audit_logs (id, user_id, event, entity_type, entity_id, metadata, created_at) VALUES (?, 'u1', 'assistant.conversation_deleted', 'conversation', ?, '{}', '2026-01-01T00:00:00.000Z')", [crypto.randomUUID(), conv]);
-    migrateSqlite(db, MIGRATIONS_DIR);
+    migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }); // (0024 rebuilds a database with data)
     const app = createTestApp({ dbPath, migrate: false });
     const keys = app.services.config.auditKeys;
     const { sealLegacyAudit } = await import('../src/auth/audit');

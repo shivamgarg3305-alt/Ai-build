@@ -167,7 +167,8 @@ describe('migration 0004 owner backfill', () => {
     // F10.8: the application reads the encryption state (0020) on every read of a protected field, so the later
     // migrations are applied before it runs; the ambiguous legacy situation under test is unchanged by them.
     for (const f of readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) >= 9)) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
-    migrateSqlite(db, dir);
+    // (F10.12 Stage B: 0024 rebuilds tables of a database that holds data, which only the maintenance command may do.)
+    migrateSqlite(db, dir, { rebuild: { authorised: 'host_command' } });
     expect(await db.all('SELECT user_id FROM owner_binding')).toEqual([]);
     const { app } = createTestApp({ migrate: false, overrides: { db } });
     expect((await client(app, legacyToken)('GET', '/auth/me')).status).toBe(200);

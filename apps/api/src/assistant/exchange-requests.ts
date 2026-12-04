@@ -16,8 +16,10 @@
 // Rows hold ids, hashes, status and counts only: never message text.
 //
 // F10.12: while encrypted storage is on, the claim also stores request_mac, a keyed hash (owner's index key) of the same
-// input, and every retry must match it as well as the unkeyed request_hash. The unkeyed hash stays (NOT NULL, and
-// migration 0013 makes it immutable) until a later stage can retire it after the retry window.
+// input, and every retry must match it as well as the unkeyed request_hash.
+// F10.12 Stage B (decision D3): the unkeyed request_hash is cleared once a request has not changed for
+// REQUEST_HASH_RETENTION_DAYS (migration 0024 enforces the same period). A request whose unkeyed hash is cleared is then
+// matched by its keyed hash alone; one with neither can never match again (a reused id is refused, never replayed).
 import { respondResponseSchema, type RespondResponse } from '@assistant/shared';
 import { exchangeRequestMacMatches } from '../crypto/keyed-lookup';
 import { ownerKeys, sealerFor } from '../crypto/dual-write';
@@ -33,7 +35,7 @@ export interface ClaimedRequest {
 
 interface RequestRow {
   id: string;
-  request_hash: string;
+  request_hash: string | null;
   request_mac: string | null;
   status: 'pending' | 'completed' | 'failed';
   claim: string;
@@ -45,6 +47,23 @@ interface RequestRow {
 }
 
 /** What a request id is bound to: the conversation and the message (hashed, never stored). */
+/** Decision D3: days a request's unkeyed hash is kept after its last change (migration 0024 refuses earlier clearing). */
+export const REQUEST_HASH_RETENTION_DAYS = 7;
+
+/**
+ * Clears the owner's unkeyed request hashes that are past the retention period (the row, its keyed hash and every
+ * other column stay; a completed request remains final in every other respect). Returns how many were cleared.
+ */
+export async function clearExpiredRequestHashes(db: Database, userId: string, now: Date): Promise<number> {
+  const ts = now.toISOString();
+  const { changes } = await db.run(
+    `UPDATE exchange_requests SET request_hash = NULL, request_hash_cleared_at = ?
+     WHERE user_id = ? AND request_hash IS NOT NULL AND julianday(?) >= julianday(updated_at) + ?`,
+    [ts, userId, ts, REQUEST_HASH_RETENTION_DAYS],
+  );
+  return changes;
+}
+
 export const requestInput = (conversationId: string | undefined, message: string) => `pappu.exchange-request.v1\n${conversationId ?? 'new'}\n${message}`;
 export const requestHash = (conversationId: string | undefined, message: string) => sha256Hex(requestInput(conversationId, message));
 
@@ -57,7 +76,8 @@ const keysUnavailable = () => new AppError(503, 'encryption_unavailable', 'Encry
  * row has one (under whichever key version made it). A row with a keyed hash is never accepted on the unkeyed hash alone.
  */
 async function sameRequest(db: Database, userId: string, row: RequestRow, hash: string, input: string): Promise<boolean> {
-  if (row.request_hash !== hash) return false;
+  // Cleared after the retention period: only the keyed hash can still identify the request (never NULL = NULL).
+  if (row.request_hash === null ? row.request_mac === null : row.request_hash !== hash) return false;
   if (row.request_mac === null) return true;
   const keys = await ownerKeys(db, userId).catch(() => {
     throw keysUnavailable();
@@ -84,6 +104,7 @@ export async function claimRequest(
   const claim = crypto.randomUUID();
   // Null in state 'plaintext'; while encrypted storage is on, migration 0023 refuses a claim without it.
   const mac = await (await sealerFor(db, userId)).appHash('exchange_requests', 'request_mac', input);
+  await clearExpiredRequestHashes(db, userId, now);
   await db.run(
     `INSERT INTO exchange_requests (id, user_id, client_request_id, request_hash, request_mac, status, claim, created_at, updated_at)
      VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING`,

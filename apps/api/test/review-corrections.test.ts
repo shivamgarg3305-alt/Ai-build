@@ -189,7 +189,8 @@ describe('R3: detailed health is for the owner only', () => {
     // F10.6: the application code needs every later migration too (dual-write writes the encrypted-copy columns of 0020
     // under the rules of 0021); the legacy situation under test (two users, no binding) is unchanged by them.
     for (const f of LATER_MIGRATIONS(4)) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
-    migrateSqlite(db, dir);
+    // (F10.12 Stage B: 0024 rebuilds tables of a database that holds data, which only the maintenance command may do.)
+    migrateSqlite(db, dir, { rebuild: { authorised: 'host_command' } });
     expect(await db.all('SELECT * FROM owner_binding')).toEqual([]);
     const { app, services, clock } = setup({ db });
     for (const user of ['a', 'b']) {

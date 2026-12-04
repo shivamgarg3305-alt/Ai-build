@@ -1189,6 +1189,117 @@ The **keyed-hash catch-up** (`catchUpKeyedHashes`) fills **only missing** regist
 - `f10-backup-restore`: keyed bindings and tokens survive backup and restore and still verify.
 - Web tests: the token is sent.
 
+### F10.12 Stage B: purge-ready schema (built; table rebuilds; synthetic data only)
+
+The owner approved five Stage B decisions:
+
+- **D1:** a separate, initially empty `encryption_commitment` table; `encryption_state` is not rebuilt.
+- **D2:** a dedicated, guarded migration path for table rebuilds.
+- **D3:** a fixed 7-day retention period for `exchange_requests.request_hash`.
+- **D4:** unkeyed `payload_hash` and `content_hash` may become NULL (only by purge, with the keyed hash kept).
+- **D5:** ciphertext re-encryption and data-key retirement are deferred to a later stage.
+
+**Nothing in Stage B commits encryption or purges plaintext.** `encryption_commitment` is created empty, and while it is empty every replaced rule behaves as before. A pre-commitment purge is refused (`dual_write_required`).
+
+*The guarded rebuild path (`src/db/migrate-node.ts`).*
+- A migration whose first line is `-- evie:rebuild` declares:
+  - the tables it rebuilds;
+  - the existing objects it replaces;
+  - the objects it adds or drops;
+  - the columns it adds.
+- **Where a rebuild may run.** Only:
+  - on a database created by the same call (fresh, no data);
+  - on a restore's staging copy (`authorised: 'staging'`);
+  - through the maintenance command (`authorised: 'host_command'`).
+
+  `db:migrate` and every other caller are refused before anything is written (`rebuild_requires_maintenance_command`).
+- **Pragmas.** `foreign_keys = OFF` and `legacy_alter_table = ON` are set **outside** the transaction (inside one, the foreign-key pragma is a no-op), and checked to have taken effect.
+  - With foreign keys on, dropping a parent table runs an implicit DELETE. In the Stage B inspection that **silently** applied `ON DELETE SET NULL` to `memories.source_message_id` during a test rebuild of `messages`.
+  - With the modern rename, triggers of other tables that name the table fail to resolve.
+- **One transaction (`BEGIN IMMEDIATE`).** For each table it:
+  - renames the old table away;
+  - creates the new definition;
+  - copies every row **with its explicit rowid**, in identical column order;
+  - drops the old table;
+  - recreates every index and every trigger, in the original creation order (so the same rule refuses first).
+- **Checks before COMMIT** (any difference means ROLLBACK):
+  - every schema object compared with its snapshot taken inside the transaction: undeclared changes, missing, moved or unexpected objects are refused, and a declared replacement must actually change;
+  - column names, order and types (declared new columns only, and they must start empty);
+  - per-table row counts, and a SHA-256 per column over `[rowid, value]` in rowid order, for **every** table;
+  - `PRAGMA foreign_key_check` (also before);
+  - `PRAGMA integrity_check`.
+
+  The pragmas are restored afterwards in every case.
+
+*Migration 0024 (`0024_purge_ready_rebuild.sql`), generated from the post-0023 schema and reviewed.* It rebuilds 16 tables: `users`, `trusted_devices`, `messages`, `user_preferences`, `personality_settings`, `notification_preferences`, `memories`, `memory_versions`, `life_entities`, `life_entity_versions`, `integration_records`, `integration_connections`, `action_requests`, `action_approvals`, `exchange_requests` and `operator_sandbox_items`.
+
+- **Table definitions.** The plaintext columns that were NOT NULL (or length-checked) may be NULL. A presence CHECK requires the plaintext **or** its encrypted copy. Specific changes:
+  - `users`: the inline `UNIQUE COLLATE NOCASE` becomes the partial unique index `idx_users_email (email COLLATE NOCASE)`, and an email-less row needs its `email_lookup`.
+  - `memories` / `life_entities`: `search_text` may be NULL only with its base value purged.
+  - `integration_records`: a deleted row must have no copies of title and body. `content_hash` may be NULL on a live row only once title is purged and `content_mac` exists.
+  - `integration_connections`: a connected row needs `credential_ref` or its copy; a disconnected row has neither.
+  - `action_requests`: `payload_hash` may be NULL only with the payload purged and `payload_mac` present.
+  - `action_approvals`: `payload_hash` or `payload_mac` is required.
+  - `exchange_requests` gains `request_hash_cleared_at`.
+- **Every unchanged object** is recreated byte for byte, which the runner verifies. The 7 cross-table triggers that name rebuilt tables are not touched at all.
+- **58 rules are replaced.**
+  - **Dual-write (0021) and keyed-hash (0022/0023) rules.** Every original clause is reused **verbatim**: the generator parses each live trigger and refuses to continue unless every clause belongs to exactly one field. Each clause applies only while the value is not purged. Around them:
+    - a purge (value to NULL) needs the commitment and keeps the encrypted copy unchanged (record-version binding included);
+    - a purged value never loses its copy except when its row is erased;
+    - no new plaintext is written after commitment (erasure's fixed tombstone values excepted);
+    - a purge keeps every keyed hash.
+  - **The final-state, append-only and approval rules.** These are the 16 rule triggers: `memories_valid_update`, `memory_versions_append_only`, `life_entities_change`, `life_versions_append_only`, `life_links_change`, `integration_records_change`, `integration_connections_change`, `operator_sandbox_items_change`, `action_requests_transition`, `_purpose_fixed`, `_token_update`, `action_approvals_new`, `_consume_once`, `_mac_update`, and the two exchange rules.
+    - Each compares an encrypted or derived column in its **purge-tolerant** form: unchanged, or purged after commitment with its copy unchanged.
+    - A purged value's encrypted copy may not change where the plaintext could not.
+    - An erasure requires the copies gone: **ERASED** means empty or NULL plaintext and **no** copy; **PURGED** means NULL plaintext **with** its copy.
+    - Payload binding compares `payload_hash` or, once both are purged, a **non-NULL** `payload_mac`. NULL never matches NULL.
+- **New rules:**
+  - `encryption_commitment`: inserted only in `verified`; never updated or deleted.
+  - `encryption_state_committed`: after commitment the state stays `verified`, so a rollback that would clear copies is refused.
+  - No new derived plaintext after commitment.
+  - An approval's NULL `payload_hash` needs commitment.
+  - `exchange_requests_hash_insert` / `_hash_retention`: a request is inserted with its hash. The hash is cleared only together with `request_hash_cleared_at`, at least **7 days** after the row's last update. A completed request stays final in every other respect.
+
+*Maintenance command:* `npm run security:schema-migrate -w @assistant/api` (`src/crypto/schema-migrate.ts`). It requires Linux, an interactive terminal, the owner's password, the maintenance lock (server stopped), a verified audit chain and deletion-journal gate, `integrity_check` and `foreign_key_check`, free space of at least three times the database plus WAL, and the typed confirmation `REBUILD THE DATABASE SCHEMA`. It then:
+1. takes a **fresh F10.11 encrypted backup and verifies it**;
+2. migrates on the guarded path;
+3. checks integrity, foreign keys, the audit chain, encrypted storage (`verifyBackfill`) and the journal gate again.
+
+A failure before COMMIT leaves the database unchanged and names the backup. **Rollback:** restore that backup with the code version that matches it.
+
+*Restore:* the staging copy of a pre-0024 backup is migrated forward on the guarded path, under `authorised: 'staging'`.
+
+*Application:*
+- Approval binds on `payload_mac` alone once `payload_hash` is purged, and `payloadHash` in `ActionInfo` may be null.
+- Exchange hashes past retention are cleared at claim time (`clearExpiredRequestHashes`). A cleared request then matches by its keyed hash only; with neither hash it never matches, so the reused id is refused (409) rather than replayed or re-run.
+- Deletion evidence treats a NULL (purged) external id as unknown: it never matches anything, not even another NULL.
+
+*Not done in Stage B, and why (Stage C prerequisites):*
+- **Application writes after commitment.** Commitment refuses every new plaintext. These application writes still store plaintext and are therefore refused once committed: creating or rotating a session (device label), renames, new preferences, imports of new items, and action effects. Reads, keyed lookups (sign-in lookup, import identity and change detection), search, approval and claim of an existing action, and erasure work on purged rows (tested). Switching writes to ciphertext-only is Stage C work.
+- **Verification of purged rows.** `verifyBackfill` compares each copy with its plaintext, so it would report a purged row's copy as "unexpected". This verification is used by activation and restore, and the commitment stage must replace it with a copy-only check.
+- **Pre-commit backups after commitment (decision 5) and the purge itself** are Stage C.
+- **Ciphertext re-encryption and data-key retirement** are deferred (D5).
+- **Mixed key versions after a purge.** Without plaintext, evidence cannot group tombstones whose keyed hashes are under different key versions; such tombstones are reported rather than assumed. Stage C must re-key every hash to one version before purging.
+
+*Verification:* `test/f10-12-stage-b.test.ts` covers:
+- the runner's authorisation;
+- preservation of all 16 tables, in plaintext and encrypted states, with one test per table: rows, explicit rowids including gaps, indexes and triggers, the declared schema differences only, the 7 cross-table triggers, foreign keys and integrity;
+- verifier refusals (a lost trigger, a changed value, renumbered rowids, an undeclared object or change);
+- an interruption at every step and a real `SIGKILL` crash mid-transaction;
+- the commitment, purge and erasure rules;
+- the application on a purged database;
+- the 7-day retention in plaintext and encrypted modes;
+- NULL-identity evidence;
+- pre-0024 backup restore, an interrupted staging migration, encrypted restore with replay of an imported-record deletion;
+- the maintenance command.
+
+*Mutation testing:* 30 mutants of the Stage B safeguards (runner, migration rules, approval binding, evidence, retention, maintenance command, restore). 29 are caught. One survives because it is equivalent in practice: dropping the keyed-hash condition from the NULL-hash payload match in `action_requests_transition` / `action_approvals_new`. The same case is refused independently by `action_approvals_mac_insert`, `action_requests_mac_binding` and the CHECK constraints.
+
+*Cross-version rollback drill (synthetic):*
+1. The pre-Stage-B code (`7333e4b`) built an encrypted, verified database at schema 0023.
+2. The new `security:schema-migrate` took and verified a backup, then migrated it to 0024.
+3. The pre-Stage-B code restored that backup in normal mode, re-applying no migrations: schema back at 0023, memories identical, audit chain and encrypted storage verified, sign-in working.
+
 ### Commitment (irreversible)
 
 7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.

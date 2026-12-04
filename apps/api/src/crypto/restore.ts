@@ -125,7 +125,9 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
     if (audit0.status !== 'verified') throw new BackupError('backup_audit_unverified', { status: audit0.status });
     const head0 = await st.first<{ seq: number; mac: string }>('SELECT seq, mac FROM audit_chain_head WHERE id = 1');
     if (head0?.seq !== set.manifest['audit']?.headSeq || head0?.mac !== set.manifest['audit']?.headMac) throw new BackupError('manifest_mismatch');
-    const migrated = migrateSqlite(st, MIGRATIONS_DIR);
+    // F10.12 Stage B: a backup from before a table-rebuild migration is migrated forward on the guarded path (this is a
+    // staging copy, under the maintenance lock, from a verified backup); the rebuild verifies itself before COMMIT.
+    const migrated = migrateSqlite(st, MIGRATIONS_DIR, { rebuild: { authorised: 'staging', ...(env.hook ? { hook: (p: string) => env.hook!(`migrate_${p}`) } : {}) } });
     const owner = await st.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1');
     if (!owner) throw new BackupError('no_owner');
     const ownerId = owner.user_id;

@@ -217,7 +217,10 @@ describe('F10.7 stale-hash prevention, backfill and concurrency', () => {
     const m = (await createMemory(s.vctx(), { category: 'fact', content: 'Synthetic guarded', subject: 'g', attribute: 'h', evidence, status: 'active', change: 'created' })).memory;
     await expect(s.db.run("UPDATE memories SET search_text = 'changed' WHERE id = ?", [m.id])).rejects.toThrow(/keyed_hash_required/);
     await expect(s.db.run("UPDATE memories SET subject = 'other' WHERE id = ?", [m.id])).rejects.toThrow(/keyed_hash_required/);
-    await expect(s.db.run("UPDATE memories SET subject = NULL WHERE id = ?", [m.id])).rejects.toThrow(/keyed_hash_required/); // erased, hash kept
+    // A NULL value whose copy is kept has the shape of a PURGE (F10.12 Stage B): the keyed-hash rule lets a purge keep its
+    // hash, and the dual-write rule refuses any purge while no commitment exists.
+    await expect(s.db.run("UPDATE memories SET subject = NULL WHERE id = ?", [m.id])).rejects.toThrow(/dual_write_required/);
+    await expect(s.db.run("UPDATE memories SET subject = NULL, subject_ct = NULL WHERE id = ?", [m.id])).rejects.toThrow(/keyed_hash_required/); // erased, hash kept
     await expect(s.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('u2', 'u2@example.test', 'U', 'x')")).rejects.toThrow(/keyed_hash_required|dual_write_required/);
     // Case-only email change (the column is NOCASE): still a driver change.
     await s.verify();
