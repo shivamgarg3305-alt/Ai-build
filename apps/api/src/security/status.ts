@@ -109,7 +109,9 @@ export async function securityStatus(db: Database, config: AppConfig, ownerId: s
   if (!journal) warn('critical', 'deletion_journal_unavailable', 'The deletion journal is not configured or could not be opened, so deleting is paused (excluding, reading and exporting still work). Set DELETION_JOURNAL_KEYS and DELETION_JOURNAL_PATH; see the deletion-journal runbook.');
   else {
     const health = journal.health;
-    if (!health.ok) warn('critical', 'deletion_journal_integrity_failed', `The deletion journal failed its integrity check (${health.code}), so deleting is paused. Follow the deletion-journal runbook; do not repair or delete the journal.`);
+    if (!health.ok && health.code === 'audit_unverified') warn('critical', 'deletion_journal_audit_unverified', 'Deleting is paused because the audit log does not verify. It stays paused until the audit log verifies again; there is no way around this yet (a separate audit-recovery procedure is needed). Excluding, reading and exporting still work.');
+    else if (!health.ok && health.code.startsWith('rebuild_')) warn('critical', 'deletion_journal_recovery_incomplete', `A deletion-journal recovery is not complete (${health.code}), so deleting is paused. Run the recovery command on the server (npm run security:deletion-journal -w @assistant/api -- recover); see the deletion-journal runbook.`);
+    else if (!health.ok) warn('critical', 'deletion_journal_integrity_failed', `The deletion journal failed its integrity check (${health.code}), so deleting is paused. Follow the deletion-journal runbook; do not repair or delete the journal.`);
   }
   if (config.bootstrapToken !== undefined) warn('warning', 'bootstrap_token_set', 'BOOTSTRAP_TOKEN is still configured although the owner exists. Remove it from the server configuration.');
   if (config.ai.activation === 'active') warn('info', 'ai_active', 'Live AI is on: conversation text is sent to the AI provider.');

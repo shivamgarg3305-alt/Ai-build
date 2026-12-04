@@ -174,5 +174,22 @@ A plaintext backup from before the encryption commit is never restored for use. 
    - `unknown_key_version`: a journal key that signed entries was removed from `DELETION_JOURNAL_KEYS`. Put it back (keep the new key first); verify again.
    - `mac_invalid`, `sequence_gap`, `head_mismatch`: the journal was changed, truncated or replaced outside EVIE. **Stop.** Copy the journal file aside as evidence. Do not edit, repair or delete it, and do not restore any database backup until it is understood. Treat it like a suspected compromise (runbook 1). Restore the journal from its own backup only when that backup verifies.
    - Deleting resumes after a restart whose startup verification succeeds.
-4. **Journal lost with no usable backup:** rebuilding it is not built yet (it needs a decision; ENCRYPTION.md section 12). Do not hand-create entries.
+4. **Journal lost or corrupt with no usable backup:** run the rebuild (runbook 8b). Never hand-create entries.
+5. **A recovery was interrupted** (`deletion_journal_recovery_incomplete`, or the server refuses to start with `maintenance_in_progress`): run `recover` (runbook 8b).
+6. **The audit log does not verify** (`deletion_journal_audit_unverified`): deleting stays paused, and no journal recovery will run, until the audit log verifies again (runbook 4). There is no way around this yet: a separate audit-recovery procedure is needed.
+
+## 8b. Rebuilding, initialising or recovering the deletion journal [host, Linux only]
+
+Synthetic data only until the procedure has been exercised on your own setup. Every command needs an interactive terminal and the owner's password, and prints counts and codes only. On macOS and Windows every recovery command refuses with `unsupported_platform`.
+
+1. **Stop the server.** The command takes `<journal dir>/.maintenance.lock` and refuses while the server's `evie-server.lock` belongs to a running (or possibly running) process. A typed confirmation never overrides it. While the maintenance lock exists, the server refuses to start.
+2. **Add a NEW journal key first** in `DELETION_JOURNAL_KEYS`, keeping every older one: `DELETION_JOURNAL_KEYS="j2:<new>,j1:<old>"`. The command refuses `key_version_not_new` (the first key was already used), `key_version_missing` (an entry or the old journal names a key you removed) and `evidence_key_missing` (retained evidence names one). Keep every version while any retained journal or evidence depends on it (`... -- status` lists them).
+3. **Dry run:** `npm run security:deletion-journal -w @assistant/api -- dry-run initialise` (or `rebuild`). It shows CONFIRMED, INFERRED, REPORT-ONLY and CONFLICTS counts. Nothing is written to the journal (it checkpoints its WAL and keeps a byte copy in `evidence/`).
+4. **Run it:** `-- initialise` (deletions made before the journal existed) or `-- rebuild` (the journal is lost or corrupt). For each inferred category you are asked separately; type the exact phrase shown to include it, anything else excludes it. Inferred entries are NOT confirmed deletions: re-applying one on a restore could erase a record that disappeared some other way. Then type the confirmation phrase.
+   - **`old_journal_verifies`:** the journal you thought was lost or corrupt verifies. Nothing was replaced. Check `DELETION_JOURNAL_PATH` and the keys.
+   - **`evidence_conflict`:** an audit entry names a live record, or a tombstone is missing: the database was changed outside EVIE. Stop and investigate (runbook 1).
+5. **If it was interrupted** (a crash, a power cut): run `-- recover`. It finishes or aborts the block (aborted entries are never replayed), resumes an interrupted installation, or stops with a code if the files are not in a state it recognises (it never deletes or overwrites anything).
+6. **Check:** `-- verify` must print `Startup gate: passes`. Start the server; deletion resumes.
+
+**Evidence and retention:** `evidence/<id>/` holds the byte copies of the old journal (`original.*` or `pre-initialise.*`), the files moved aside during installation (`moved.*`), any abandoned replacement, and `report-only.json` (ids and reason codes for tombstones that could not be matched to the audit log: kept for investigation, never replayed). Keep them until every relevant backup has expired and every investigation is closed. Nothing deletes them automatically; a numeric period will be set once a backup schedule exists.
 

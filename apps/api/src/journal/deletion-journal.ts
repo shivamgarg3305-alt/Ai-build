@@ -23,18 +23,56 @@ export const JOURNAL_KINDS = ['memory', 'memory_candidate', 'life_entity', 'life
 export type JournalKind = (typeof JOURNAL_KINDS)[number];
 export type JournalPhase = 'intent' | 'committed';
 export type JournalFailureCode = 'mac_invalid' | 'sequence_gap' | 'head_mismatch' | 'unknown_key_version';
+/**
+ * Why deletion is paused although the chain itself may verify (P3 startup gating): the audit chain does not verify,
+ * or a rebuild block is not valid. Set only by a full gate check; never cleared by verify().
+ */
+export type JournalGateCode =
+  | 'audit_unverified'
+  | 'rebuild_incomplete'
+  | 'rebuild_unrecorded'
+  | 'rebuild_audit_duplicate'
+  | 'rebuild_audit_conflict'
+  | 'rebuild_manifest_mismatch'
+  | 'rebuild_block_invalid';
+/** A rebuilt (format 2) entry's evidence class. */
+export type EvidenceClass = 'confirmed' | 'inferred';
 
 export interface JournalEntry {
   seq: number;
   entry_id: string;
-  kind: JournalKind;
+  kind: JournalKind | 'journal_rebuild';
   record_id: string;
   owner_id: string;
-  phase: JournalPhase;
+  phase: JournalPhase | 'begin' | 'end';
   deleted_at: string;
   prev_mac: string;
   key_version: string;
   mac: string;
+  /** 1: live (v1 mac). 2: written by the recovery command (v2 mac over every column). Absent before migration 0002. */
+  format?: 1 | 2;
+  origin?: 'rebuilt' | null;
+  evidence_class?: EvidenceClass | null;
+  category?: string | null;
+  evidence?: string | null;
+  rebuild_id?: string | null;
+  recorded_at?: string | null;
+  marker?: string | null;
+}
+
+/** A format-2 row to append (the journal fills seq, entry_id, prev_mac, key_version and mac). */
+export interface RebuiltRow {
+  kind: JournalKind | 'journal_rebuild';
+  record_id: string;
+  owner_id: string;
+  phase: 'committed' | 'begin' | 'end';
+  deleted_at: string;
+  evidence_class: EvidenceClass | null;
+  category: string | null;
+  evidence: string | null;
+  rebuild_id: string;
+  recorded_at: string;
+  marker: string | null;
 }
 interface HeadRow {
   seq: number;
@@ -68,7 +106,11 @@ const hmacHex = async (k: SessionKey, parts: readonly (string | number)[]) =>
   Array.from(new Uint8Array(await crypto.subtle.sign('HMAC', await keyOf(k), encoder.encode(JSON.stringify(parts)))), (b) => b.toString(16).padStart(2, '0')).join('');
 
 /** The canonical entry the mac covers: every field but the mac itself, in a fixed order, domain-separated. */
-const entryParts = (e: Omit<JournalEntry, 'mac'>) => ['evie.deletion-journal.v1', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version];
+const entryParts = (e: Omit<JournalEntry, 'mac'>): (string | number)[] =>
+  (e.format ?? 1) === 2
+    ? ['evie.deletion-journal.v2', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version, 2,
+       e.origin ?? '', e.evidence_class ?? '', e.category ?? '', e.evidence ?? '', e.rebuild_id ?? '', e.recorded_at ?? '', e.marker ?? '']
+    : ['evie.deletion-journal.v1', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version];
 /** The mac an entry must carry (exported for the field-coverage test). */
 export const entryMac = (key: SessionKey, e: Omit<JournalEntry, 'mac'>) => hmacHex(key, entryParts(e));
 const headParts = (seq: number, mac: string, keyVersion: string) => ['evie.deletion-journal.head.v1', seq, mac, keyVersion];
@@ -84,6 +126,8 @@ function same(a: string, b: string): boolean {
 export class DeletionJournal {
   /** Set by a failed verification (full or tail): every deletion is refused until a full verification succeeds. */
   private failed: JournalFailureCode | null = null;
+  /** P3: set by the startup gate (audit chain, rebuild blocks). verify() never clears it; only a passing gate does. */
+  private gate: JournalGateCode | null = null;
 
   constructor(
     readonly db: Database,
@@ -92,8 +136,19 @@ export class DeletionJournal {
     if (keys.length === 0) throw new Error('the deletion journal needs at least one key');
   }
 
-  get health(): { ok: true } | { ok: false; code: JournalFailureCode } {
-    return this.failed ? { ok: false, code: this.failed } : { ok: true };
+  get health(): { ok: true } | { ok: false; code: JournalFailureCode | JournalGateCode } {
+    if (this.failed) return { ok: false, code: this.failed };
+    return this.gate ? { ok: false, code: this.gate } : { ok: true };
+  }
+
+  /** P3: the result of the full startup gate (null = every condition holds). */
+  setGate(code: JournalGateCode | null): void {
+    this.gate = code;
+  }
+
+  /** The configured key versions (ids only), newest first. */
+  get keyVersions(): string[] {
+    return this.keys.map((k) => k.id);
   }
 
   private keyFor(version: string) {
@@ -128,7 +183,7 @@ export class DeletionJournal {
    * marks the journal failed (all deletions refused until a full verification succeeds).
    */
   async checkTail(): Promise<void> {
-    if (this.failed) throw journalIntegrityFailed();
+    if (this.failed || this.gate) throw journalIntegrityFailed();
     let head: HeadRow | null;
     let newest: JournalEntry | null;
     try {
@@ -237,6 +292,78 @@ export class DeletionJournal {
       }
     }
     throw journalUnavailable();
+  }
+
+  /**
+   * Appends format-2 rows (a rebuild block's begin and entries, or one marker) in ONE transaction of the journal
+   * database, each chained to the previous and the head moved row by row. All or nothing. Throws if the position was
+   * taken (the recovery command holds the maintenance lock, so that means something else wrote: stop).
+   */
+  async appendRebuilt(rows: readonly RebuiltRow[]): Promise<JournalEntry[]> {
+    const key = this.keys[0]!;
+    const head = await this.db.first<HeadRow>('SELECT seq, mac, key_version, head_mac FROM deletion_journal_head WHERE id = 1');
+    if (!head) throw journalUnavailable();
+    const statements: SqlStatement[] = [];
+    const written: JournalEntry[] = [];
+    let seq = head.seq;
+    let prev = head.mac;
+    for (const r of rows) {
+      seq += 1;
+      const base: Omit<JournalEntry, 'mac'> = {
+        seq,
+        entry_id: crypto.randomUUID(),
+        kind: r.kind,
+        record_id: r.record_id,
+        owner_id: r.owner_id,
+        phase: r.phase,
+        deleted_at: r.deleted_at,
+        prev_mac: prev,
+        key_version: key.id,
+        format: 2,
+        origin: 'rebuilt',
+        evidence_class: r.evidence_class,
+        category: r.category,
+        evidence: r.evidence,
+        rebuild_id: r.rebuild_id,
+        recorded_at: r.recorded_at,
+        marker: r.marker,
+      };
+      const row: JournalEntry = { ...base, mac: await hmacHex(key, entryParts(base)) };
+      statements.push(
+        {
+          sql: `INSERT INTO deletion_journal (seq, entry_id, kind, record_id, owner_id, phase, deleted_at, prev_mac, key_version, mac, format, origin, evidence_class, category, evidence, rebuild_id, recorded_at, marker)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2, 'rebuilt', ?, ?, ?, ?, ?, ?)`,
+          params: [row.seq, row.entry_id, row.kind, row.record_id, row.owner_id, row.phase, row.deleted_at, row.prev_mac, row.key_version, row.mac, r.evidence_class, r.category, r.evidence, r.rebuild_id, r.recorded_at, r.marker],
+        },
+        {
+          sql: 'UPDATE deletion_journal_head SET seq = ?, mac = ?, key_version = ?, head_mac = ?, updated_at = ? WHERE id = 1 AND seq = ?',
+          params: [row.seq, row.mac, key.id, await hmacHex(key, headParts(row.seq, row.mac, key.id)), r.recorded_at, seq - 1],
+        },
+      );
+      written.push(row);
+      prev = row.mac;
+    }
+    await this.db.batch(statements);
+    return written;
+  }
+
+  /**
+   * Salvage (rebuild mode): the entries that verify, in order, up to the FIRST failure (mac, link or gap); nothing after
+   * it is trusted. `unknownKey` is set when an entry names a key version that is not configured: then nothing may be
+   * salvaged at all (the caller refuses; P8).
+   */
+  async verifiedPrefix(): Promise<{ entries: JournalEntry[]; total: number; stoppedAt: number | null; unknownKey: string | null }> {
+    const rows = await this.db.all<JournalEntry>('SELECT * FROM deletion_journal ORDER BY seq');
+    const out: JournalEntry[] = [];
+    let prevMac = '';
+    for (let i = 0; i < rows.length; i++) {
+      const e = rows[i]!;
+      if (!this.keyFor(e.key_version)) return { entries: [], total: rows.length, stoppedAt: e.seq, unknownKey: e.key_version };
+      if (e.seq !== i + 1 || (await this.entryValid(e)) || !same(e.prev_mac, prevMac)) return { entries: out, total: rows.length, stoppedAt: e.seq, unknownKey: null };
+      out.push(e);
+      prevMac = e.mac;
+    }
+    return { entries: out, total: rows.length, stoppedAt: null, unknownKey: null };
   }
 
   async entries(): Promise<JournalEntry[]> {

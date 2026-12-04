@@ -11,6 +11,8 @@ import { ConfigError } from './errors';
 import { InProcessJobRunner } from './jobs/in-process';
 import { loadDotEnv } from './load-env';
 import { openNodeJournal } from './journal/node-journal';
+import { LockError, acquireServerLock, type HeldLock } from './journal/locks';
+import { gateCheck } from './journal/rebuild-blocks';
 import { createLogger } from './logger';
 import type { Services } from './services';
 import { nodeStaticAssets } from './static/node-assets';
@@ -31,6 +33,22 @@ try {
 }
 
 const logger = createLogger({ level: config.logLevel, bindings: { service: 'api' } });
+// P1: one server per database, and never while a deletion-journal recovery holds the maintenance lock. A lock whose
+// holder might still be running is never overridden (fail closed).
+let serverLock: HeldLock | null = null;
+if (config.databasePath !== ':memory:') {
+  try {
+    serverLock = acquireServerLock(config.databasePath, config.deletionJournal.path);
+  } catch (error) {
+    if (error instanceof LockError) {
+      logger.error('refusing to start', { code: error.code });
+      console.error(`Refusing to start: ${error.code}. See docs/RUNBOOKS.md (deletion journal, server lock).`);
+      process.exit(1);
+    }
+    throw error;
+  }
+  process.on('exit', () => serverLock?.release());
+}
 const db = SqliteDatabase.open(config.databasePath);
 const jobs = new InProcessJobRunner(logger);
 const aiRegistry = new AiProviderRegistry();
@@ -70,9 +88,10 @@ try {
   deletionJournal = await openNodeJournal(config);
   if (!deletionJournal) logger.error('deletion journal NOT configured (DELETION_JOURNAL_KEYS and DELETION_JOURNAL_PATH): deletion is refused until it is');
   else {
-    const v = await deletionJournal.verify();
-    if (v.status === 'verified') logger.info('deletion journal verified', { entries: v.entries });
-    else logger.error('deletion journal NOT verified: deletion is refused', { entries: v.entries, codes: v.failures.map((f) => f.code) });
+    // P3: deletion resumes only if the journal AND the audit chain verify and every rebuild block is valid.
+    const gate = await gateCheck(deletionJournal, db, config.auditKeys);
+    if (gate.code === null) logger.info('deletion journal verified', { blocks: gate.gate?.blocks.length ?? 0 });
+    else logger.error('deletion journal gate NOT passed: deletion is refused', { journal: gate.journal, audit: gate.audit, code: gate.code });
   }
 } catch (error) {
   logger.error('deletion journal could not be opened: deletion is refused', { err: error });

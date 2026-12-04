@@ -9,10 +9,14 @@ export class SqliteDatabase implements Database {
 
   private constructor(readonly raw: DatabaseSync) {}
 
-  static open(path: string): SqliteDatabase {
+  /**
+   * Opens (creating if needed) a database. WAL by default. `rollbackJournal`: never WAL (a single file, synchronous
+   * FULL), for a deletion-journal replacement that is renamed into place (journal/install.ts).
+   */
+  static open(path: string, options: { rollbackJournal?: boolean } = {}): SqliteDatabase {
     if (path !== ':memory:') mkdirSync(dirname(resolve(path)), { recursive: true });
     const raw = new DatabaseSync(path);
-    raw.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    raw.exec(options.rollbackJournal ? 'PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON;' : 'PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     return new SqliteDatabase(raw);
   }
 

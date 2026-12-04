@@ -1006,19 +1006,57 @@ This fails closed: a deletion that is not journaled could come back after a rest
 | Status and host command | Settings → Security (`deletion_journal_unavailable`, `deletion_journal_integrity_failed`, `deletion_journal_key_missing`; `DELETION_JOURNAL_KEYS` key row with entries per version); `npm run security:deletion-journal -w @assistant/api -- verify\|status` | Built. Counts and codes only; never record ids, owner ids or key values. |
 | Tests | `apps/api/test/deletion-journal.test.ts` | Creation and verification; modified, removed, reordered, duplicated, spliced and truncated entries; forged and unknown-key entries; append-only and in-order guards; refusal with no partial mutation (no journal, integrity failure, unreadable or unwritable journal); concurrency; retry and interruption; a real older backup file restored and deletions re-applied (resurrection prevented), idempotent re-runs, resumed runs, refusal on a tampered journal; owner isolation; key rotation; audit-chain consistency; no content in the journal; configuration rules. |
 
-**Not built (needs a decision or a later stage):**
+**Not built (a later stage):**
 
-- **"Journal lost" rebuild** (below). Rebuilding "from tombstones and `memory.deleted`-style audit entries, marked `rebuilt`" is not specified precisely enough to build safely: the entry format has no `rebuilt` field, conversations and preferences leave no tombstone, and which audit events count is not listed. **Decision required:** the rebuild's entry format (a field, or a separate marker entry), its sources per kind, and who may run it.
 - **"Journal backup older than the primary backup"** check and owner confirmation: part of the restore procedure (stage 8).
 - The restore procedure itself (section 14) and the commit stage it depends on (step 4).
+- **Audit-chain recovery.** Decision 1 below: while the audit chain does not verify, deletion stays paused and no journal recovery runs. A separate audit-recovery design is required; there is no way around it today.
+- **Workers.** Recovery is Linux (self-hosted Node) only; Workers stay paused for recovery pending a separate design.
+
+### Recovery: rebuilding or initialising the journal (built; owner-approved design)
+
+**Owner decisions applied:** (1) an audit chain that does not verify pauses deletion permanently until an audit-recovery design exists; (2) evidence is retained until every relevant backup has expired and every investigation is closed, never deleted automatically (no numeric period until a backup schedule exists); (3) a dry run requires the owner's password; (4) every inferred evidence category needs its own typed approval; (5) salvaged `intent` entries are dropped; (6) one initialisation against synthetic history after implementation; (7) Workers unsupported; (8) an allegedly missing or corrupted old journal that verifies stops the recovery and is preserved; (9) initialise mode also uses a new journal key version; (10) `unaudited_tombstone` and `tombstone_audit_mismatch` are reported and preserved, never replayed.
+
+| Part | Where | What it does |
+|---|---|---|
+| Format 2 | `migrations-journal/0002_rebuild_format.sql` | Adds `format`, `origin`, `evidence_class`, `category`, `evidence`, `rebuild_id`, `recorded_at`, `marker` and the `journal_rebuild` marker kind. Live entries stay format 1 (v1 mac, all new columns NULL); format-2 rows have a v2 mac over every column. The CHECK is wrapped in `COALESCE(..., 0)` because a NULL CHECK result passes in SQLite. Existing chains keep verifying. |
+| Blocks | `src/journal/rebuild-blocks.ts` | `begin` marker (mode, key version, manifest digest and counts, approved inferred categories), the rebuilt entries (one journal transaction), later an `end` marker (`completed` or `aborted`, `audit_ref`). |
+| Audit events | same | `deletion_journal.rebuild_prepared` (names the block's last seq and mac), `deletion_journal.rebuild_completed` (names the end marker), `deletion_journal.rebuild_aborted` (written BEFORE its end marker). Counts and codes only; never record ids. Existing entries are reused, never duplicated. |
+| Startup gate (P3) | `gateCheck`, called by `node.ts` | Deletion resumes only if the whole journal verifies, the whole audit chain verifies, and every block is valid: `completed` with exactly one matching prepared and completed entry; `aborted` with exactly one matching aborted entry. Codes: `audit_unverified`, `rebuild_incomplete`, `rebuild_unrecorded`, `rebuild_audit_duplicate`, `rebuild_audit_conflict`, `rebuild_manifest_mismatch`, `rebuild_block_invalid`. A later `verify()` never clears the gate. |
+| Evidence (P5) | `src/journal/evidence.ts` | Read-only, inside one write-locked transaction of the primary database. Ids only from rows or audit entity ids, never from counts. No content is read (the `preference.add` payload never; its RESULT holds only the new id). See the table below. |
+| Locks (P1) | `src/journal/locks.ts` | The server holds `<database dir>/evie-server.lock`; a recovery holds `<journal dir>/.maintenance.lock`; each refuses while the other is held. A lock is stale only on positive Linux process evidence (other boot id; no such process; same pid with another start time); another host, unreadable `/proc` or another platform is uncertain and refused. No confirmation can override. |
+| Installation (P7) | `src/journal/install.ts` | The old journal set (J, J-wal, J-shm) is copied byte for byte into `evidence/<id>/` with SHA-256s before anything opens it; only a further copy is examined. The replacement is built next to J in rollback-journal mode (no WAL), sealed (no side files, synced), then J-wal, J-shm and J are renamed into the evidence directory (side files first) and the replacement renamed to J, syncing the directory after each rename. After a crash, `resolveInstall` decides from the files alone. |
+| Recovery (P6) | `src/journal/recovery.ts`, `recovery-command.ts` | Initialise: I1 checks and evidence; I2 begin + entries (one transaction); I3 verify and re-collect; I4 prepared; I5 end; I6 completed. Rebuild: the same into the replacement, then install, then I6. `recover`: R-a (no prepared: aborted entry then end `aborted`), R-b (prepared matches: end `completed` then completed entry), R-c (completed entry missing); an unrecorded replacement is abandoned into the evidence directory; anything else stops. |
+| Keys (P8) | `requireNewKey` | The first journal key must be a version no entry, head, earlier rebuild or retained evidence used; every version the journal or retained evidence depends on must stay configured (`key_version_missing`, `evidence_key_missing`, `key_version_not_new`). |
+| Replay (P9) | `src/journal/replay.ts` | Rebuilt entries of `completed` blocks are always re-applied, whatever the backup time. Any invalid block, or an audit chain that does not verify, refuses the whole replay. The block's audit entries are read from `auditSource`: a backup older than the rebuild must be replayed with the chain of the database it replaces (or a newer verified backup). |
+| Command (P10) | `npm run security:deletion-journal -w @assistant/api -- dry-run <initialise\|rebuild> \| initialise \| rebuild \| recover` | Linux only (`unsupported_platform` elsewhere), an interactive terminal, the owner's password every time, the maintenance lock. Counts and codes only. A failed run keeps the maintenance lock, so the server cannot start until `recover` runs. |
+
+**Evidence per kind (confirmed = tombstone or absence PLUS matching verified audit evidence):**
+
+| Kind | Confirmed | Inferred (own approval each) | Report-only (never written) |
+|---|---|---|---|
+| `memory`, `memory_candidate` | tombstone (`deleted` / `rejected`) + `memory.deleted` / `memory.rejected`, same id, `created_at` = `erased_at` | pre-chain audit row | no audit entry; audit at another time |
+| `life_entity` | tombstone + `life.entity_deleted`, exact time | pre-chain audit row | as above |
+| `life_link` | tombstone + `life.link_deleted` at `updated_at`, or (cascade) the parent entity's or memory's audit entry at the same time | pre-chain audit row | as above |
+| `integration_record` | every deleted row is its own tombstone: grouped to `integration.record_deleted` (same provider, scope, external id, time and claim) or to `integration.records_deleted` (same provider and time, one claim, count equal to the audit's count) | pre-chain audit row | no audit entry; time or count differs (the import race) |
+| `conversation` | `assistant.conversation_deleted` + absent | dangling `exchange_requests.conversation_id` / `memory_versions.source_conversation_id`; pre-chain audit | — |
+| `preference` | `assistant.preference_removed` + absent; or a `preference.remove` action with `action.execution_succeeded` + absent | `action.reconciled` (by executor lookup, or by owner); added (audit or action result) and now absent; pre-chain audit | — |
+| salvaged (rebuild) | committed entries of the old journal before its first failure, kept only if the database still shows the record erased or absent | — | intents dropped (decision 5) |
+
+An audit entry naming a record that is still live, or a missing tombstone, is a **conflict**: the run stops and writes nothing.
+
+**What cannot be recovered:** a deletion that left no evidence at all (for example a conversation deleted with its audit write lost and no surviving reference); deletions lost together with both the journal and the live database; a rebuild run after a restore cannot see later deletions. Old backup files still contain the content of records deleted after they were taken: the journal prevents restoring it, it does not erase backup media.
 
 **Recovery procedures:**
 
 | Situation | What to do |
 |---|---|
-| **Journal verification fails** | Stop. Do not restore or delete until investigated. Preserve the file as evidence. |
-| **Journal lost** | Rebuild a new chain from the primary database's tombstones and `memory.deleted`-style audit entries, marked `rebuilt` with the rebuild time. Deletions made *after* the last primary backup **and** lost with the journal cannot be reconstructed. Restore the journal from its own backup when possible. |
-| **Journal backup older than the primary backup** | Restore is allowed only after the owner confirms the gap. This is reported, never assumed safe. |
+| **Journal verification fails** | Stop. Preserve the file. If it cannot be restored from a verified journal backup, run `rebuild` (it preserves the old set and salvages only its verified prefix). |
+| **Journal lost** | Restore the journal from its own backup when possible; otherwise `rebuild`. |
+| **Deletions made before the journal existed** | `initialise` (appends a rebuild block to the existing, verified journal). |
+| **A recovery was interrupted** | `recover`; deletion stays paused until it succeeds. |
+| **Audit chain does not verify** | Nothing: deletion stays paused (decision 1). A separate audit-recovery design is required. |
+| **Journal backup older than the primary backup** | Restore is allowed only after the owner confirms the gap (stage 8). |
 
 ## 13. Migration and rollback
 

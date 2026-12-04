@@ -18,7 +18,9 @@ import { removePreference } from '../assistant/store';
 import { deleteProviderRecords, deleteRecord } from '../integrations/service';
 import { deleteEntity, deleteLink } from '../life/graph';
 import { deleteMemory, rejectCandidate } from '../memory/vault';
+import { verifyAuditChain } from '../auth/audit';
 import { journalIntegrityFailed, replayHandle, type DeletionJournal, type JournalEntry, type JournalFailureCode } from './deletion-journal';
+import { parseBlocks, rebuildAudits, validateJournalBlocks } from './rebuild-blocks';
 
 export interface ReplayTarget {
   /** The restored primary database (with its content keys attached, as the app builds it). */
@@ -27,6 +29,12 @@ export interface ReplayTarget {
   /** The owner this database is bound to: only their entries are applied. */
   ownerId: string;
   forcedOff?: readonly EmergencySwitchName[];
+  /**
+   * The audit chain that records the journal's rebuild blocks (P9). Defaults to the target database. A restore of a
+   * backup OLDER than a rebuild must pass the chain of the database it replaces (or a newer verified backup): without
+   * the rebuild's audit entries the block is not proven complete and replay refuses entirely.
+   */
+  auditSource?: Database;
 }
 
 export interface ReplayReport {
@@ -39,22 +47,33 @@ export interface ReplayReport {
   alreadyApplied: number;
   notPresent: number;
   otherOwner: number;
+  /** Of `selected`: rebuilt entries (always re-applied), by evidence class. */
+  rebuiltConfirmed: number;
+  rebuiltInferred: number;
   /** When status is 'failed': where it stopped (codes and positions only, never content). */
   failure?: { seq: number; code: string };
 }
 
 export class JournalReplayRefused extends Error {
-  constructor(readonly failures: { code: JournalFailureCode; seq?: number }[]) {
+  constructor(readonly failures: { code: JournalFailureCode | string; seq?: number }[]) {
     super('deletion journal failed verification: nothing was re-applied');
   }
 }
 
-/** The entries to re-apply: committed at or after `after`, and every intent; one per deletion, in journal order. */
-export function selectForReplay(entries: readonly JournalEntry[], after: Date): JournalEntry[] {
+/**
+ * The entries to re-apply, one per deletion, in journal order:
+ *   live (format 1)   committed at or after `after`, and every intent
+ *   rebuilt           ALWAYS (whatever the backup time), but only entries of blocks in `completedBlocks` (valid,
+ *                     completed, audited); never markers, never aborted or incomplete blocks
+ */
+export function selectForReplay(entries: readonly JournalEntry[], after: Date, completedBlocks: ReadonlySet<string> = new Set()): JournalEntry[] {
   const since = after.toISOString();
   const chosen = new Map<string, JournalEntry>();
   for (const e of entries) {
-    if (e.phase === 'committed' && e.deleted_at < since) continue;
+    if (e.kind === 'journal_rebuild') continue;
+    if ((e.format ?? 1) === 2) {
+      if (!e.rebuild_id || !completedBlocks.has(e.rebuild_id)) continue;
+    } else if (e.phase === 'committed' && e.deleted_at < since) continue;
     const key = JSON.stringify([e.kind, e.record_id, e.owner_id]);
     if (!chosen.has(key)) chosen.set(key, e);
   }
@@ -110,6 +129,8 @@ async function applyOne(target: ReplayTarget, db: Database, e: JournalEntry): Pr
       return (await deleteConversation(db, e.owner_id, e.record_id, now)) ? 'applied' : 'not_present';
     case 'preference':
       return (await removePreference(db, e.owner_id, e.record_id, now)) ? 'applied' : 'not_present';
+    default:
+      throw Object.assign(new Error('not a deletion'), { code: 'not_a_deletion' });
   }
 }
 
@@ -124,8 +145,23 @@ export async function replayDeletions(target: ReplayTarget, journal: DeletionJou
   const entries = await journal.entries();
   // The entries read must be exactly the verified chain (no append slipped in between, unverified).
   if (entries.length !== verification.entries) throw journalIntegrityFailed();
-  const selected = selectForReplay(entries, after);
-  const report: ReplayReport = { status: 'completed', entries: entries.length, selected: selected.length, applied: 0, alreadyApplied: 0, notPresent: 0, otherOwner: 0 };
+  // P9: rebuild blocks are trusted only when complete and recorded in a VERIFIED audit chain; any invalid block (or a
+  // chain that does not verify, when the journal has blocks) refuses the whole replay.
+  const completed = new Set<string>();
+  if (parseBlocks(entries).blocks.length > 0 || entries.some((e) => (e.format ?? 1) === 2)) {
+    const source = target.auditSource ?? target.db;
+    const audit = await verifyAuditChain(source, target.auditKeys).catch(() => null);
+    if (!audit || audit.status !== 'verified') throw new JournalReplayRefused([{ code: 'audit_unverified' }]);
+    const gate = await validateJournalBlocks(entries, await rebuildAudits(source));
+    if (!gate.ok) throw new JournalReplayRefused([{ code: gate.code! }]);
+    for (const b of gate.blocks) if (b.state === 'completed') completed.add(b.rebuildId);
+  }
+  const selected = selectForReplay(entries, after, completed);
+  const report: ReplayReport = {
+    status: 'completed', entries: entries.length, selected: selected.length, applied: 0, alreadyApplied: 0, notPresent: 0, otherOwner: 0,
+    rebuiltConfirmed: selected.filter((e) => e.evidence_class === 'confirmed').length,
+    rebuiltInferred: selected.filter((e) => e.evidence_class === 'inferred').length,
+  };
   const db = replayHandle(target.db);
   for (const e of selected) {
     if (e.owner_id !== target.ownerId) {
