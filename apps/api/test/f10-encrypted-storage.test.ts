@@ -11,6 +11,7 @@ import {
   encryptForField,
   encryptionState,
   FIELD_REGISTRY,
+  APP_KEYED_HASHES,
   DEFERRED_KEYED_HASH_COLUMNS,
   KEYED_HASH_REGISTRY,
   rollbackBackfill,
@@ -96,7 +97,7 @@ describe('F10.5 migration 0020: additive schema', () => {
       expect(cols).toContain(f.ownerColumn);
       if (f.versionColumn) expect(cols).toContain(f.versionColumn);
     }
-    for (const k of [...KEYED_HASH_REGISTRY, ...DEFERRED_KEYED_HASH_COLUMNS]) expect((await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${k.table}')`)).map((c) => c.name)).toContain(k.column);
+    for (const k of [...KEYED_HASH_REGISTRY, ...APP_KEYED_HASHES, ...DEFERRED_KEYED_HASH_COLUMNS]) expect((await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${k.table}')`)).map((c) => c.name)).toContain(k.column);
     // Every *_ct column in the schema is registered (no unexplained encrypted column).
     const allCt: string[] = [];
     for (const t of await s.db.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")) {
@@ -104,7 +105,9 @@ describe('F10.5 migration 0020: additive schema', () => {
     }
     expect(allCt.sort()).toEqual(FIELD_REGISTRY.map((f) => `${f.table}.${f.ctColumn}`).sort());
     expect(FIELD_REGISTRY).toHaveLength(32);
-    expect(KEYED_HASH_REGISTRY.length + DEFERRED_KEYED_HASH_COLUMNS.length).toBe(9); // F10.7: 6 maintained, 3 deferred
+    // F10.7: 6 maintained, 3 deferred; F10.12: 7 row-derived (+ action_requests.payload_mac), 2 application-maintained, none deferred.
+    expect(KEYED_HASH_REGISTRY.length + APP_KEYED_HASHES.length + DEFERRED_KEYED_HASH_COLUMNS.length).toBe(9);
+    expect(DEFERRED_KEYED_HASH_COLUMNS).toEqual([]);
   });
 
   it('constraints refuse a malformed ciphertext or keyed hash, and a duplicate email lookup', async () => {
@@ -134,7 +137,8 @@ describe('F10.5 migration 0020: additive schema', () => {
       'memories_valid_update', 'life_links_change', 'integration_records_change'];
     for (const name of triggers) {
       const row = (await s.db.first<{ tbl_name: string; sql: string }>("SELECT tbl_name, sql FROM sqlite_master WHERE type = 'trigger' AND name = ?", [name]))!;
-      const original = (await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${row.tbl_name}')`)).map((c) => c.name).filter((c) => !/(_ct|_mac|_lookup)$/.test(c));
+      // (F10.12 approval_token is governed by its own rule, migration 0023 action_requests_token_update.)
+      const original = (await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${row.tbl_name}')`)).map((c) => c.name).filter((c) => !/(_ct|_mac|_lookup)$/.test(c) && c !== 'approval_token');
       const exemption = /WHEN NOT \(([^()]*)\)/.exec(row.sql)![1]!;
       const listed = [...exemption.matchAll(/NEW\.(\w+) IS OLD\.(\w+)/g)].map((m) => {
         expect(m[1]).toBe(m[2]);
@@ -575,8 +579,10 @@ describe('F10.5 plaintext safety, rollback and leakage', () => {
     expect(grep('encrypted-storage|encryption_backfill').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
     // F10.7: the keyed lookup hashes are written by exactly the three paths that maintain them (never selected or returned:
     // see the F10.7 leakage tests); the deferred ones by none.
-    expect(grep('email_lookup|(subject|attribute|content|external_id)_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/auth/users.ts', 'src/integrations/service.ts', 'src/memory/vault.ts']);
-    expect(grep('payload_mac|request_mac').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
+    // F10.12: plus the deletion-journal evidence, which groups tombstones by the keyed external id (never returned).
+    expect(grep('email_lookup|(subject|attribute|content|external_id)_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/auth/users.ts', 'src/integrations/service.ts', 'src/journal/evidence.ts', 'src/memory/vault.ts']);
+    // F10.12: the approval binding and the idempotency hash, each by its one maintaining path (never returned).
+    expect(grep('payload_mac|request_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/assistant/exchange-requests.ts', 'src/control/actions.ts']);
     expect(grep('decryptField|readEncryptedField').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
     expect(grep('encryption_state\\b').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
   });

@@ -5,7 +5,9 @@
 //
 // Rules, each enforced in code AND by migration 0011's triggers:
 //   * preparing validates and describes an action; it NEVER executes it;
-//   * approval is explicit, from the owner's re-authenticated session, for the exact payload the owner saw (its hash);
+//   * approval is explicit, from the owner's re-authenticated session, for the exact payload revision the owner saw:
+//     F10.12, by that revision's opaque single-use approval token (or, in the transition release only, the payload's
+//     unkeyed hash). The server re-checks the stored payload against its hashes before approving and before executing;
 //   * the approval records the approving session lineage, the versions of the permissions execution needs, and expiry;
 //   * any payload change invalidates the approval; approvals are single-use (consumed atomically, never cleared);
 //   * execution re-checks, in the SAME atomic statement that consumes the approval, that the approval is unexpired,
@@ -21,7 +23,8 @@
 import type { ActionInfo, Capability } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import { readerFor } from '../crypto/encrypted-read';
-import { isEncryptedField, sealerFor } from '../crypto/dual-write';
+import { isEncryptedField, ownerKeys, sealerFor } from '../crypto/dual-write';
+import { actionPayloadMacMatches } from '../crypto/keyed-lookup';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { isActive, requireActive, sqlActive } from '../security/switches';
@@ -52,7 +55,10 @@ function canonicalJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-/** SHA-256 of the domain-separated, canonical (sorted-key) form of type, resource and payload. */
+/**
+ * SHA-256 of the domain-separated, canonical (sorted-key) form of type, resource and payload. F10.12: kept as the
+ * transition-release binding beside payload_mac; new audit entries record it only while no keyed hash exists.
+ */
 export async function payloadHash(type: string, resource: string, payload: Record<string, unknown>): Promise<string> {
   const text = `pappu.action-payload.v1\n${canonicalJson([type, resource, payload])}`;
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -76,6 +82,10 @@ interface ActionRow {
   status: ActionInfo['status'];
   payload: string;
   payload_hash: string;
+  /** F10.12: keyed hash of type, resource and the stored payload (null in state 'plaintext'). Never sent to the browser. */
+  payload_mac: string | null;
+  /** F10.12: the single-use approval token of this payload revision (null once consumed). */
+  approval_token: string | null;
   summary: string;
   approval_id: string | null;
   error_code: string | null;
@@ -106,12 +116,13 @@ interface ApprovalRow {
   action_id: string;
   session_lineage: string;
   payload_hash: string;
+  payload_mac: string | null;
   permissions: string;
   expires_at: string;
   consumed_at: string | null;
 }
 
-const ACTION_COLUMNS = 'id, user_id, type, resource, origin, status, payload, payload_hash, summary, approval_id, error_code, revision, created_at, updated_at, expires_at, purpose, result';
+const ACTION_COLUMNS = 'id, user_id, type, resource, origin, status, payload, payload_hash, payload_mac, approval_token, summary, approval_id, error_code, revision, created_at, updated_at, expires_at, purpose, result';
 
 async function infoOf(db: Database, row: ActionRow): Promise<ActionInfo> {
   const approval = row.approval_id ? await db.first<{ id: string; expires_at: string; created_at: string }>('SELECT id, expires_at, created_at FROM action_approvals WHERE id = ?', [row.approval_id]) : null;
@@ -139,6 +150,7 @@ async function infoOf(db: Database, row: ActionRow): Promise<ActionInfo> {
     status: row.status,
     summary: row.summary,
     payloadHash: row.payload_hash,
+    approvalToken: row.status === 'awaiting_approval' ? row.approval_token : null,
     requires: def ? executionCapabilities(def) : ['execute'],
     approval: approval ? { id: approval.id, expiresAt: approval.expires_at } : null,
     errorCode: row.error_code,
@@ -242,7 +254,50 @@ export async function listActions(ctx: ActionContext, limit = 50): Promise<Actio
 
 // ---- transitions ---------------------------------------------------------------------------------------------------
 
-type Changes = { status: ActionInfo['status'] } & Partial<Record<'payload' | 'payload_hash' | 'summary' | 'approval_id' | 'result' | 'error_code', string | null>>;
+type Changes = { status: ActionInfo['status'] } & Partial<Record<'payload' | 'payload_hash' | 'payload_mac' | 'approval_token' | 'summary' | 'approval_id' | 'result' | 'error_code', string | null>>;
+
+// ---- F10.12 payload binding ----------------------------------------------------------------------------------------
+
+/** A fresh opaque approval token: 256 random bits, lower-case hex (APPROVAL_TOKEN_PATTERN). */
+export function newApprovalToken(): string {
+  return Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Constant-time comparison of two equal-format strings (tokens, hashes). */
+function sameSecret(a: string | null, b: string | null): boolean {
+  if (a === null || b === null || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+const payloadMacInput = (row: Pick<ActionRow, 'type' | 'resource' | 'payload'>) => ({ type: row.type, resource: row.resource, payload: row.payload });
+
+/** Audit metadata naming a payload: its keyed hash when one exists, else (state 'plaintext') its unkeyed hash. */
+const payloadRef = (mac: string | null, hash: string, prefix = '') =>
+  mac !== null ? { [`${prefix}${prefix ? 'P' : 'p'}ayloadMac`]: mac } : { [`${prefix}${prefix ? 'P' : 'p'}ayloadHash`]: hash };
+
+/**
+ * Re-checks, server side, that the STORED payload (read through the encrypted reader) is the one its hashes describe:
+ * the unkeyed payload_hash always, and payload_mac whenever it exists (required while encrypted reads are on).
+ * Never trusts anything the client sent. False means the action must not be approved or executed.
+ */
+async function payloadBindingHolds(ctx: ActionContext, row: ActionRow): Promise<boolean> {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(row.payload) as Record<string, unknown>;
+  } catch {
+    return false;
+  }
+  if (!sameSecret(await payloadHash(row.type, row.resource, parsed), row.payload_hash)) return false;
+  const reader = await readerFor(ctx.db, ctx.userId);
+  if (row.payload_mac === null) return !reader.encrypted;
+  try {
+    return await actionPayloadMacMatches(await ownerKeys(ctx.db, ctx.userId), ctx.userId, payloadMacInput(row), row.payload_mac);
+  } catch {
+    return false;
+  }
+}
 
 /**
  * One compare-and-swap transition (revision + current status) with its audit entry, atomically. `extra` statements run
@@ -327,16 +382,19 @@ export async function proposeAction(
   const payloadJson = JSON.stringify(payload);
   const summary = def.summarize(payload);
   const purpose = options.purpose ?? null;
-  const ct = await (await sealerFor(ctx.db, ctx.userId)).sealRow('action_requests', { rowId: id }, { payload: payloadJson, summary, purpose });
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  const ct = await sealer.sealRow('action_requests', { rowId: id }, { payload: payloadJson, summary, purpose });
+  const mac = await sealer.hash('action_requests', 'payload_mac', { type: def.type, resource: def.resource, payload: payloadJson });
+  const token = newApprovalToken();
   try {
     await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
-      const audit = await link.insert({ userId: ctx.userId, event: 'action.proposed', entityType: 'action', entityId: id, metadata: { type: def.type, origin, payloadHash: hash } }, ctx.now);
+      const audit = await link.insert({ userId: ctx.userId, event: 'action.proposed', entityType: 'action', entityId: id, metadata: { type: def.type, origin, ...payloadRef(mac, hash) } }, ctx.now);
       return {
         statements: [
           {
-            sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id, payload_ct, summary_ct, purpose_ct)
-                  VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            params: [id, ctx.userId, def.type, def.resource, origin, payloadJson, hash, summary, ts, ts, expires, purpose, options.clientRequestId ?? null, ct['payload_ct'] ?? null, ct['summary_ct'] ?? null, ct['purpose_ct'] ?? null],
+            sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, payload_mac, approval_token, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id, payload_ct, summary_ct, purpose_ct)
+                  VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            params: [id, ctx.userId, def.type, def.resource, origin, payloadJson, hash, mac, token, summary, ts, ts, expires, purpose, options.clientRequestId ?? null, ct['payload_ct'] ?? null, ct['summary_ct'] ?? null, ct['purpose_ct'] ?? null],
           },
           audit.statement,
         ],
@@ -364,12 +422,15 @@ export async function updateActionPayload(ctx: ActionContext, id: string, payloa
   if (!isPreExecution(row.status)) throw new AppError(409, 'action_not_editable', 'This action can no longer be changed.');
   const parsed = parsePayload(def, payload);
   const hash = await payloadHash(def.type, def.resource, parsed);
+  const payloadJson = JSON.stringify(parsed);
+  // F10.12: a new payload is a new revision: new keyed hash, new approval token (the old one can never approve it).
+  const mac = await (await sealerFor(ctx.db, ctx.userId)).hash('action_requests', 'payload_mac', { type: row.type, resource: row.resource, payload: payloadJson });
   const changed = await transition(
     ctx,
     row,
-    { status: 'prepared', payload: JSON.stringify(parsed), payload_hash: hash, summary: def.summarize(parsed), approval_id: null },
+    { status: 'prepared', payload: payloadJson, payload_hash: hash, payload_mac: mac, approval_token: newApprovalToken(), summary: def.summarize(parsed), approval_id: null },
     'action.payload_changed',
-    { previousPayloadHash: row.payload_hash, payloadHash: hash, approvalInvalidated: row.approval_id !== null },
+    { ...payloadRef(row.payload_mac, row.payload_hash, 'previous'), ...payloadRef(mac, hash), approvalInvalidated: row.approval_id !== null },
   );
   if (!changed) throw conflict();
   return getAction(ctx, id);
@@ -391,15 +452,24 @@ const permissionCondition = (refs: PermissionRef[], userId: string): { sql: stri
 });
 
 /**
- * The owner's explicit approval (the route requires a re-authenticated owner session). Bound to the exact payload hash
- * the owner was shown, to this session lineage, to the current permission versions, and to an expiry.
+ * The owner's explicit approval (the route requires a re-authenticated owner session). Bound to the exact payload
+ * revision the owner was shown (F10.12: its single-use approval token, consumed by this approval; or, in the transition
+ * release, the payload hash), to this session lineage, to the current permission versions, and to an expiry. The stored
+ * payload is re-checked against payload_hash and payload_mac first, and the approval copies the action's payload_mac.
  */
-export async function approveAction(ctx: ActionContext, id: string, input: { payloadHash: string; sessionLineage: string }): Promise<ActionInfo> {
+export async function approveAction(
+  ctx: ActionContext,
+  id: string,
+  input: ({ approvalToken: string; payloadHash?: undefined } | { payloadHash: string; approvalToken?: undefined }) & { sessionLineage: string },
+): Promise<ActionInfo> {
   await requireActive(ctx.db, ctx.forcedOff ?? [], 'action_execution'); // frozen: nothing is approved
   const row = await load(ctx, id);
   const def = definitionOf(row.type);
   if (row.status !== 'awaiting_approval') throw new AppError(409, 'action_not_awaiting_approval', 'This action is not waiting for approval.');
-  if (input.payloadHash !== row.payload_hash) throw new AppError(409, 'payload_changed', 'The action changed after you reviewed it. Review it again before approving.');
+  const stale = () => new AppError(409, 'payload_changed', 'The action changed after you reviewed it. Review it again before approving.');
+  const byToken = input.approvalToken !== undefined;
+  if (byToken ? !sameSecret(input.approvalToken, row.approval_token) : !sameSecret(input.payloadHash ?? null, row.payload_hash)) throw stale();
+  if (!(await payloadBindingHolds(ctx, row))) throw new AppError(409, 'action_not_approvable', 'This action cannot be approved: its stored payload does not match its record.');
   const refs: PermissionRef[] = [];
   for (const capability of executionCapabilities(def)) {
     const found = await findEnabledPermission(ctx.db, ctx.userId, capability, def.resource);
@@ -410,21 +480,26 @@ export async function approveAction(ctx: ActionContext, id: string, input: { pay
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + ctx.policy.approvalTtlMs).toISOString();
   const perms = gatedPermissionCondition(refs, ctx.userId);
-  const still = `EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND revision = ? AND status = 'awaiting_approval' AND payload_hash = ?) AND ${perms.sql}`;
+  // The token (or, transition release, hash) the owner presented and the hashes just re-checked, all in the SAME atomic
+  // statements: a concurrent payload change, approval or token use makes this one write nothing.
+  const presented = byToken ? { sql: 'approval_token = ?', value: input.approvalToken } : { sql: 'approval_token IS ?', value: row.approval_token };
+  const bound = `revision = ? AND status = 'awaiting_approval' AND payload_hash = ? AND payload_mac IS ? AND ${presented.sql}`;
+  const boundParams: SqlValue[] = [row.revision, row.payload_hash, row.payload_mac, presented.value];
+  const still = `EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND ${bound}) AND ${perms.sql}`;
   const changed = await transition(
     ctx,
     row,
-    { status: 'approved', approval_id: approvalId },
+    { status: 'approved', approval_id: approvalId, approval_token: null },
     'action.approved',
-    { approvalId, payloadHash: row.payload_hash, expiresAt: expires },
+    { approvalId, binding: byToken ? 'approval_token' : 'payload_hash', ...payloadRef(row.payload_mac, row.payload_hash), expiresAt: expires },
     () => [
       {
-        sql: `INSERT INTO action_approvals (id, action_id, user_id, session_lineage, payload_hash, permissions, created_at, expires_at)
-              SELECT ?, ?, ?, ?, ?, ?, ?, ? WHERE ${still}`,
-        params: [approvalId, id, ctx.userId, input.sessionLineage, row.payload_hash, JSON.stringify(refs), ts, expires, id, row.revision, row.payload_hash, ...perms.params],
+        sql: `INSERT INTO action_approvals (id, action_id, user_id, session_lineage, payload_hash, payload_mac, permissions, created_at, expires_at)
+              SELECT ?, ?, ?, ?, ?, (SELECT payload_mac FROM action_requests WHERE id = ?), ?, ?, ? WHERE ${still}`,
+        params: [approvalId, id, ctx.userId, input.sessionLineage, row.payload_hash, id, JSON.stringify(refs), ts, expires, id, ...boundParams, ...perms.params],
       },
     ],
-    () => ({ sql: `payload_hash = ? AND ${perms.sql}`, params: [input.payloadHash, ...perms.params] }),
+    () => ({ sql: `payload_hash = ? AND payload_mac IS ? AND ${presented.sql} AND ${perms.sql}`, params: [row.payload_hash, row.payload_mac, presented.value, ...perms.params] }),
   );
   if (!changed) throw conflict();
   return getAction(ctx, id);
@@ -481,10 +556,14 @@ export async function claimExecution(ctx: ActionContext, id: string, input: { ap
     throw new AppError(409, 'action_not_executable', 'This approval cannot be used: the action is not approved with it (already used, changed, or never approved).');
   }
   const approval = await ctx.db.first<ApprovalRow>(
-    'SELECT id, action_id, session_lineage, payload_hash, permissions, expires_at, consumed_at FROM action_approvals WHERE id = ? AND action_id = ? AND user_id = ?',
+    'SELECT id, action_id, session_lineage, payload_hash, payload_mac, permissions, expires_at, consumed_at FROM action_approvals WHERE id = ? AND action_id = ? AND user_id = ?',
     [input.approvalId, id, ctx.userId],
   );
-  if (!approval || approval.consumed_at !== null || approval.payload_hash !== row.payload_hash) throw new AppError(409, 'action_not_executable', 'This approval cannot be used.');
+  if (!approval || approval.consumed_at !== null || approval.payload_hash !== row.payload_hash || approval.payload_mac !== row.payload_mac) {
+    throw new AppError(409, 'action_not_executable', 'This approval cannot be used.');
+  }
+  // F10.12: the stored payload must still be exactly the approved one (recomputed, never taken from the request).
+  if (!(await payloadBindingHolds(ctx, row))) throw new AppError(409, 'action_not_executable', 'This approval cannot be used: the stored payload does not match what was approved.');
   if (approval.session_lineage !== input.sessionLineage) {
     throw new AppError(403, 'approval_session_mismatch', 'This action was approved on another device. Approve it again here to run it.');
   }
@@ -520,8 +599,10 @@ export async function claimExecution(ctx: ActionContext, id: string, input: { ap
           sql: `UPDATE action_approvals SET consumed_at = ?, consumed_claim = ?
                 WHERE id = ? AND action_id = ? AND user_id = ? AND consumed_at IS NULL AND expires_at > ? AND session_lineage = ?
                 AND payload_hash = (SELECT payload_hash FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
+                AND payload_mac IS (SELECT payload_mac FROM action_requests WHERE id = ? AND status = 'approved' AND approval_id = ? AND revision = ?)
+                AND payload_mac IS ?
                 AND ${perms.sql} AND ${session.sql}`,
-          params: [ts, claim, approval.id, id, ctx.userId, ts, input.sessionLineage, id, approval.id, row.revision, ...perms.params, ...session.params],
+          params: [ts, claim, approval.id, id, ctx.userId, ts, input.sessionLineage, id, approval.id, row.revision, id, approval.id, row.revision, row.payload_mac, ...perms.params, ...session.params],
         },
         {
           sql: `INSERT INTO action_executions (id, action_id, approval_id, user_id, idempotency_key, executor, state, started_at, lease_until, updated_at)
@@ -553,6 +634,11 @@ export async function runClaimed(ctx: ActionContext, id: string): Promise<Action
     return getAction(ctx, id);
   }
 
+  // F10.12: once more, immediately before the effect, the stored payload against its hashes (certain: nothing ran).
+  if (!(await payloadBindingHolds(ctx, executing))) {
+    await finish(ctx, executing, execution, 'failed', { status: 'failed', error_code: 'payload_binding_failed' }, 'action.execution_failed', { errorCode: 'payload_binding_failed' });
+    return getAction(ctx, id);
+  }
   const payload = JSON.parse(executing.payload) as Record<string, unknown>;
   let result: Record<string, unknown> | undefined;
   let failure: string | undefined;

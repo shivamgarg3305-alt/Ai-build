@@ -211,9 +211,13 @@ describe('F10.10a: transitions, authentication and gates', () => {
     expect(await s.state()).toBe('backfilling');
     await s.run('run');
     await s.run('verify');
-    // verified: only rollback
+    // verified: rollback, and (F10.12) run as the keyed-hash catch-up: nothing missing, so nothing changes
     await expectRefused('start', 'invalid_transition_from_verified');
-    await expectRefused('run', 'invalid_transition_from_verified');
+    const before = [await s.state(), await s.copies()];
+    const catchUp = await s.run('run');
+    expect(catchUp.outcome, catchUp.screen).toBe('completed');
+    expect(catchUp.screen).toContain('Keyed hashes caught up: 0. State: verified (unchanged).');
+    expect([await s.state(), await s.copies()]).toEqual(before);
     await expectRefused('verify', 'invalid_transition_from_verified');
   });
 

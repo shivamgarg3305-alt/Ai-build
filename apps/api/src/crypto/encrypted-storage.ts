@@ -109,6 +109,11 @@ export interface KeyedHashSpec {
   absentSql: string;
   /** Inputs that must already be in canonical form (the email): a stored value that is not stops the backfill. */
   canonical?(value: string): boolean;
+  /**
+   * F10.12: statements that carry a newly written hash to rows bound to this one, in the same batch as the write (the
+   * approvals of an action carry its payload hash). Each must be conditional on the hash having landed.
+   */
+  companions?(row: { rowId: string; hash: string; previous: string | null }): SqlStatement[];
 }
 
 const text = (v: string | null | undefined) => (v === null || v === undefined || v === '' ? null : v);
@@ -118,7 +123,10 @@ export const KEYED_HASH_REGISTRY: readonly KeyedHashSpec[] = [
     // ASCII lower case), and must stay so; the hash is of exactly that form.
     table: 'users', column: 'email_lookup', ring: 'lookup', purpose: 'email.v1', idColumn: 'id', ownerColumn: 'id', drivers: ['email'],
     input: (v) => text(v['email']), absentSql: "COALESCE({r}.email, '') = ''",
-    canonical: (value) => emailSchema.safeParse(value).data === value,
+    // F10.12: canonical means ASCII only and already ASCII-lower-cased (emailSchema folds exactly as SQLite NOCASE), so
+    // equal hashes <=> byte-equal addresses <=> NOCASE-equal addresses, and idx_users_email_lookup is as strict as
+    // users.email UNIQUE COLLATE NOCASE.
+    canonical: (value) => isNocaseCanonicalEmail(value),
   },
   {
     // Duplicate detection: the normalised content (search_text = normalise(content)).
@@ -148,25 +156,76 @@ export const KEYED_HASH_REGISTRY: readonly KeyedHashSpec[] = [
     input: (v) => (v['content_hash'] === null || v['content_hash'] === undefined ? null : JSON.stringify([v['kind'], v['title'], v['body'], v['occurred_at']])),
     absentSql: '{r}.content_hash IS NULL',
   },
+  {
+    // F10.12 approval binding: the action's type, resource and payload exactly as stored. The approval carries the same
+    // hash (action_approvals.payload_mac, copied in the approving statement, never computed from client input), and
+    // execution recomputes it from the stored payload before anything runs. Never sent to the browser.
+    table: 'action_requests', column: 'payload_mac', ring: 'index', purpose: 'action_payload.v1', idColumn: 'id', ownerColumn: 'user_id',
+    drivers: ['type', 'resource', 'payload'],
+    input: (v) => (text(v['payload']) === null ? null : JSON.stringify([v['type'], v['resource'], v['payload']])),
+    absentSql: "COALESCE({r}.payload, '') = ''",
+    companions: ({ rowId, hash, previous }) => [
+      {
+        // Only approvals of the SAME payload (their unkeyed hash is the action's), and only once the action holds the hash.
+        sql: `UPDATE action_approvals SET payload_mac = ?
+              WHERE action_id = ? AND payload_mac IS ?
+                AND payload_hash = (SELECT payload_hash FROM action_requests WHERE id = ? AND payload_mac = ?)`,
+        params: [hash, rowId, previous, rowId, hash],
+      },
+    ],
+  },
 ];
 
 /**
- * Keyed-hash columns created by migration 0020 that are NOT maintained yet (ENCRYPTION.md, F10.7): they are integrity
- * and idempotency hashes rather than lookups, and replacing their unkeyed counterparts needs changes this stage does
- * not make. They stay NULL; nothing writes or reads them.
+ * F10.12: keyed hashes the APPLICATION maintains from values that are not stored in the row (so no backfill can compute
+ * them), with the same key rings, format and rollback as KEYED_HASH_REGISTRY. Migration 0023 enforces their rules:
+ *
+ *   exchange_requests.request_mac   the conversation and message of an F4 idempotent request (written at claim time,
+ *                                   compared on every retry in preference to the unkeyed request_hash).
+ *   action_approvals.payload_mac    the approved action's payload_mac, copied in the approving statement; backfilled
+ *                                   with the action's hash (KEYED_HASH_REGISTRY companions).
  */
-export const DEFERRED_KEYED_HASH_COLUMNS: readonly { table: string; column: string; reason: string }[] = [
-  { table: 'action_requests', column: 'payload_mac', reason: 'the unkeyed payload hash is the client-visible approval binding; a keyed one must never reach the browser, so replacing it needs an API change' },
-  { table: 'action_approvals', column: 'payload_mac', reason: 'as action_requests.payload_mac; an approval does not store the payload it bound, so existing rows cannot be filled' },
-  { table: 'exchange_requests', column: 'request_mac', reason: 'its inputs (the original conversation id and message) are not stored, so existing rows cannot be filled' },
+export interface AppKeyedHashSpec {
+  table: string;
+  column: string;
+  ring: 'index' | 'lookup';
+  purpose: string;
+  /** Where the value comes from (copied hashes are never computed from client input). */
+  source: 'computed' | 'copied';
+}
+export const APP_KEYED_HASHES: readonly AppKeyedHashSpec[] = [
+  { table: 'exchange_requests', column: 'request_mac', ring: 'index', purpose: 'exchange_request.v1', source: 'computed' },
+  { table: 'action_approvals', column: 'payload_mac', ring: 'index', purpose: 'action_payload.v1', source: 'copied' },
 ];
+/** Keyed-hash columns created by migration 0020 that are still not maintained: none since F10.12. */
+export const DEFERRED_KEYED_HASH_COLUMNS: readonly { table: string; column: string; reason: string }[] = [];
+
+/** F10.12: ASCII only, no ASCII upper case, and accepted as an email address (emailSchema, which folds as NOCASE). */
+export const isNocaseCanonicalEmail = (value: string) =>
+  /^[\x21-\x7e]+$/.test(value) && !/[A-Z]/.test(value) && emailSchema.safeParse(value).data === value;
+
+const appSpecOf = (table: string, column: string): AppKeyedHashSpec => {
+  const k = APP_KEYED_HASHES.find((x) => x.table === table && x.column === column && x.source === 'computed');
+  if (!k) throw new Error(`not an application-computed keyed hash: ${table}.${column}`);
+  return k;
+};
+/** An application-computed keyed hash (APP_KEYED_HASHES) of an input, under the current key version. */
+export const appKeyedHashFor = (keys: KeyHierarchy, table: string, column: string, ownerId: string, input: string) => {
+  const k = appSpecOf(table, column);
+  return keyedHash(ringOf(keys, k), k.purpose, ownerId, input);
+};
+/** Whether a stored application-computed keyed hash is the hash of the input (any key version held; constant time). */
+export const appKeyedHashMatches = (keys: KeyHierarchy, table: string, column: string, ownerId: string, input: string, stored: string) => {
+  const k = appSpecOf(table, column);
+  return keyedHashMatches(ringOf(keys, k), k.purpose, ownerId, input, stored);
+};
 
 export const keyedHashSpecOf = (table: string, column: string): KeyedHashSpec => {
   const k = KEYED_HASH_REGISTRY.find((x) => x.table === table && x.column === column);
   if (!k) throw new Error(`not a maintained keyed hash: ${table}.${column}`);
   return k;
 };
-const ringOf = (keys: KeyHierarchy, k: KeyedHashSpec) => (k.ring === 'lookup' ? keys.lookupKeys : keys.indexKeys);
+const ringOf = (keys: KeyHierarchy, k: { ring: 'index' | 'lookup' }) => (k.ring === 'lookup' ? keys.lookupKeys : keys.indexKeys);
 
 /** The keyed hash of an input under the CURRENT key version (owner-scoped by the key and by the owner in the input). */
 export const keyedHashFor = (keys: KeyHierarchy, k: KeyedHashSpec, ownerId: string, input: string) => keyedHash(ringOf(keys, k), k.purpose, ownerId, input);
@@ -366,6 +425,7 @@ async function hashBatch(ctx: BackfillContext, keys: KeyHierarchy, k: KeyedHashS
   }
   const ring = ringOf(keys, k);
   const writes: SqlStatement[] = [];
+  const companionWrites: SqlStatement[] = [];
   const stops: Record<'foreign_owner' | 'existing_hash_mismatch' | 'non_canonical_value', string[]> = { foreign_owner: [], existing_hash_mismatch: [], non_canonical_value: [] };
   let skipped = 0;
   for (const row of rows) {
@@ -400,18 +460,86 @@ async function hashBatch(ctx: BackfillContext, keys: KeyHierarchy, k: KeyedHashS
       sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS ? AND ${k.drivers.map((d) => `${ident(d)} IS ? COLLATE BINARY`).join(' AND ')}`,
       params: [hash, row.rid, row.hash, ...k.drivers.map((d) => values[d] ?? null)] as SqlValue[],
     });
+    if (k.companions) companionWrites.push(...k.companions({ rowId: String(row.rowId), hash, previous: row.hash }));
   }
   for (const code of ['foreign_owner', 'non_canonical_value', 'existing_hash_mismatch'] as const) {
     if (stops[code].length > 0) throw new BackfillStopped(code, k.table, k.column, stops[code]);
   }
   await ctx.db.batch([
     ...writes,
+    ...companionWrites,
     {
       sql: 'UPDATE encryption_backfill_progress SET last_rowid = ?, encrypted = encrypted + ?, skipped = skipped + ?, updated_at = ? WHERE table_name = ? AND column_name = ? AND last_rowid = ?',
       params: [rows.at(-1)!.rid, writes.length, skipped, ts, k.table, k.column, lastRowid],
     },
   ]);
   return { table: k.table, column: k.column, encrypted: writes.length, skipped, done: false };
+}
+
+/**
+ * F10.12: keyed-hash catch-up. A keyed hash added to KEYED_HASH_REGISTRY after a database was backfilled (F10.12:
+ * action_requests.payload_mac) is missing on the rows written before it existed. This fills ONLY those missing hashes,
+ * in 'backfilling' or 'verified', without changing the state and without touching any plaintext or encrypted copy:
+ * the same conditional writes as the backfill (drivers byte-for-byte unchanged, hash still NULL), the same stops
+ * (foreign owner, non-canonical input), and the same companions (an approval of the SAME payload receives its action's
+ * hash). Approvals of an action's current payload that still lack its hash are filled last. Audited with counts only.
+ */
+export async function catchUpKeyedHashes(ctx: BackfillContext, keys: KeyHierarchy, batchSize = 200): Promise<{ filled: number; columns: Record<string, number> }> {
+  const { state } = await encryptionState(ctx.db);
+  if (state === 'plaintext') throw new BackfillStopped('not_backfilling', '', '', []);
+  const columns: Record<string, number> = {};
+  let filled = 0;
+  const nullApprovals = async () => (await ctx.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM action_approvals WHERE payload_mac IS NULL AND user_id = ?', [keys.ownerId]))!.n;
+  const approvalsBefore = await nullApprovals();
+  for (const k of KEYED_HASH_REGISTRY) {
+    let last = 0;
+    for (;;) {
+      const rows = await ctx.db.all<HashRow>(`${hashSelect(k, `WHERE rowid > ? AND ${ident(k.column)} IS NULL`)} ORDER BY rid LIMIT ?`, [last, batchSize]);
+      if (rows.length === 0) break;
+      last = rows.at(-1)!.rid;
+      const writes: SqlStatement[] = [];
+      const stops: Record<'foreign_owner' | 'non_canonical_value', string[]> = { foreign_owner: [], non_canonical_value: [] };
+      for (const row of rows) {
+        if (row.ownerId !== keys.ownerId) {
+          stops.foreign_owner.push(String(row.rowId));
+          continue;
+        }
+        const values = driverValues(k, row);
+        const input = k.input(values);
+        if (input === null) continue;
+        if (k.canonical && !k.canonical(input)) {
+          stops.non_canonical_value.push(String(row.rowId));
+          continue;
+        }
+        const hash = await keyedHashFor(keys, k, keys.ownerId, input);
+        writes.push({
+          sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS NULL AND ${k.drivers.map((d) => `${ident(d)} IS ? COLLATE BINARY`).join(' AND ')}`,
+          params: [hash, row.rid, ...k.drivers.map((d) => values[d] ?? null)] as SqlValue[],
+        });
+        if (k.companions) writes.push(...k.companions({ rowId: String(row.rowId), hash, previous: null }));
+      }
+      for (const code of ['foreign_owner', 'non_canonical_value'] as const) {
+        if (stops[code].length > 0) throw new BackfillStopped(code, k.table, k.column, stops[code]);
+      }
+      if (writes.length > 0) await ctx.db.batch(writes);
+      const n = (await ctx.db.all<{ id: string }>(`SELECT ${ident(k.idColumn)} AS id FROM ${ident(k.table)} WHERE rowid IN (${rows.map(() => '?').join(', ')}) AND ${ident(k.column)} IS NOT NULL`, rows.map((r) => r.rid))).length;
+      if (n > 0) columns[`${k.table}.${k.column}`] = (columns[`${k.table}.${k.column}`] ?? 0) + n;
+      filled += n;
+    }
+  }
+  // Approvals of an action's current payload that still lack the action's hash (for example approved before the hash existed).
+  await ctx.db.run(
+    `UPDATE action_approvals SET payload_mac = (SELECT a.payload_mac FROM action_requests a WHERE a.id = action_approvals.action_id AND a.payload_hash = action_approvals.payload_hash)
+     WHERE payload_mac IS NULL AND user_id = ?
+       AND EXISTS (SELECT 1 FROM action_requests a WHERE a.id = action_approvals.action_id AND a.payload_hash = action_approvals.payload_hash AND a.payload_mac IS NOT NULL)`,
+    [keys.ownerId],
+  );
+  // (Counted here whether filled by a companion statement above or by this one.)
+  const approvals = approvalsBefore - (await nullApprovals());
+  if (approvals > 0) columns['action_approvals.payload_mac'] = approvals;
+  filled += approvals;
+  if (filled > 0) await audited(ctx, 'encryption.keyed_hashes_caught_up', { filled, columns, state }, []);
+  return { filled, columns };
 }
 
 /** Runs batches until every field is done (or `maxBatches` is reached: the checkpoints make stopping anywhere safe). */
@@ -493,6 +621,22 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
     }
     out.push(report);
   }
+  // F10.12: every approval of an action's CURRENT payload carries exactly the action's payload hash (so a valid approval
+  // stays valid once the action is hashed); approvals of a superseded payload are dead and keep what they had.
+  const approvals: HashVerification = { table: 'action_approvals', column: 'payload_mac', rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [], olderKeyVersion: 0 };
+  for (const row of await ctx.db.all<{ id: string; user_id: string; mac: string | null; action_mac: string | null }>(
+    `SELECT p.id, p.user_id, p.payload_mac AS mac, a.payload_mac AS action_mac FROM action_approvals p JOIN action_requests a ON a.id = p.action_id
+     WHERE p.payload_hash = a.payload_hash ORDER BY p.rowid`,
+  )) {
+    approvals.rows++;
+    if (row.user_id !== keys.ownerId) approvals.foreignOwner.push(row.id);
+    else if (row.action_mac === null) {
+      if (row.mac !== null) approvals.unexpected.push(row.id);
+    } else if (row.mac === null) approvals.missing.push(row.id);
+    else if (row.mac !== row.action_mac) approvals.mismatched.push(row.id);
+    else approvals.verified++;
+  }
+  out.push(approvals);
   return out;
 }
 
@@ -593,6 +737,7 @@ export async function rollbackBackfill(ctx: BackfillContext): Promise<void> {
   await audited(ctx, 'encryption.backfill_rolled_back', { from: state }, [
     ...FIELD_REGISTRY.map((s) => ({ sql: `UPDATE ${ident(s.table)} SET ${ident(s.ctColumn)} = NULL WHERE ${ident(s.ctColumn)} IS NOT NULL` })),
     ...KEYED_HASH_REGISTRY.map((k) => ({ sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = NULL WHERE ${ident(k.column)} IS NOT NULL` })),
+    ...APP_KEYED_HASHES.map((k) => ({ sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = NULL WHERE ${ident(k.column)} IS NOT NULL` })),
     { sql: 'DELETE FROM encryption_backfill_progress' },
     { sql: "UPDATE encryption_state SET state = 'plaintext', dk_version = NULL, updated_at = ? WHERE id = 1 AND state = ?", params: [ts, state] },
   ]);

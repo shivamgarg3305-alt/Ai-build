@@ -275,7 +275,8 @@ describe('F2.6 6-10. lifecycle and approval binding', () => {
     expect(await prefs(ctx.db)).toEqual([]);
     // Even directly in the database, an approval of the old payload cannot be attached to the new one.
     await expect(ctx.db.run("UPDATE action_requests SET status = 'awaiting_approval', revision = revision + 1 WHERE id = ?", [a.id])).resolves.toBeDefined();
-    await expect(ctx.db.run("UPDATE action_requests SET status = 'approved', approval_id = ?, revision = revision + 1 WHERE id = ?", [a.approval!.id, a.id])).rejects.toThrow(/invalid_transition/);
+    // (F10.12: consuming the token as an approval must, so the payload-hash rule is what refuses it.)
+    await expect(ctx.db.run("UPDATE action_requests SET status = 'approved', approval_id = ?, approval_token = NULL, revision = revision + 1 WHERE id = ?", [a.approval!.id, a.id])).rejects.toThrow(/invalid_transition/);
     expect(await events(ctx.db)).toContain('action.payload_changed');
   });
 
@@ -496,7 +497,7 @@ describe('F2.6 15. existing controls stay intact', () => {
     // Non-owner rows cannot exist at all.
     const ts = new Date().toISOString();
     await ctx.db.run("INSERT INTO users (id, email, display_name, password_hash) VALUES ('other', 'o@example.test', 'O', 'x')");
-    await expect(ctx.db.run("INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at) VALUES ('z', 'other', 'preference.add', 'preferences', 'owner', 'proposed', '{}', ?, 's', 1, ?, ?, ?)", ['a'.repeat(64), ts, ts, ts])).rejects.toThrow(/owner_required/);
+    await expect(ctx.db.run("INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, summary, revision, created_at, updated_at, expires_at, approval_token) VALUES ('z', 'other', 'preference.add', 'preferences', 'owner', 'proposed', '{}', ?, 's', 1, ?, ?, ?, ?)", ['a'.repeat(64), ts, ts, ts, 'b'.repeat(64)])).rejects.toThrow(/owner_required/);
     await expect(ctx.db.run('UPDATE action_requests SET user_id = ?, revision = revision + 1 WHERE id = ?', ['other', a.id])).rejects.toThrow(/invalid_transition/);
   });
 });

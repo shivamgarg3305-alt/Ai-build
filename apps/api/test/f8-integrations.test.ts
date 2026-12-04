@@ -180,7 +180,8 @@ describe('F8 synthetic imports and provenance', () => {
     expect(list).toHaveLength(5);
     const dentist = list.find((r) => r.provenance.externalId === 'cal-1001')!;
     expect(dentist.provenance).toMatchObject({ classification: 'imported', source: 'Mock calendar (synthetic)', retrievedAt: new Date(START).toISOString(), supersedes: null });
-    expect(dentist.provenance.contentSha256).toMatch(/^[0-9a-f]{64}$/);
+    // F10.12 (approved decision 8): the unkeyed content hash is never returned; the field is null until removed.
+    expect(dentist.provenance.contentSha256).toBeNull();
     expect(dentist).toMatchObject({ kind: 'event', title: 'Synthetic dentist check-up', occurredAt: '2026-12-14T09:30:00.000Z', screening: 'clean', excluded: false, memoryId: null });
 
     s.clock.advance(DAY);

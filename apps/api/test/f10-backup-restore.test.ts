@@ -375,6 +375,54 @@ describe('F10.11 restore', () => {
     expect(app).toBeTruthy();
   });
 
+  it('F10.12: keyed approval bindings, approval tokens and request hashes survive backup and restore and still verify', async () => {
+    const w = await world({ encrypt: true });
+    for (const cap of ['prepare', 'execute']) await w.json('PUT', '/permissions', { capability: cap, resource: 'preferences', state: 'enabled' });
+    const ids: string[] = [];
+    for (const text of ['awaiting', 'approved']) {
+      const a = (await w.json('POST', '/actions', { type: 'preference.add', payload: { text: `${MARK} ${text}` } })).body!['action'];
+      const submitted = (await w.json('POST', `/actions/${a.id}/submit`)).body!['action'];
+      if (text === 'approved') expect((await w.json('POST', `/actions/${a.id}/approve`, { approvalToken: submitted.approvalToken })).status).toBe(200);
+      ids.push(a.id);
+    }
+    const before = await w.app.db.all('SELECT id, payload_mac, approval_token FROM action_requests ORDER BY id');
+    const approvalsBefore = await w.app.db.all('SELECT id, payload_mac FROM action_approvals ORDER BY id');
+    expect(approvalsBefore).toEqual([{ id: expect.any(String), payload_mac: expect.stringMatching(/^hmac:v1:/) }]);
+    const b = await createBackup(w.env());
+    await w.stop();
+    const r = await restoreBackup(w.env(), { backupId: b.primary.id });
+    // The restore's own verification (every copy and keyed hash, approvals included) passed: still 'verified'.
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 0 });
+    const app = await w.start();
+    expect(await app.db.all('SELECT id, payload_mac, approval_token FROM action_requests ORDER BY id')).toEqual(before);
+    expect(await app.db.all('SELECT id, payload_mac FROM action_approvals ORDER BY id')).toEqual(approvalsBefore);
+    // Section 14 / D5: non-final actions are cancelled by the restore; their tokens can never approve.
+    expect(await app.db.all('SELECT status FROM action_requests ORDER BY id')).toEqual([{ status: 'cancelled' }, { status: 'cancelled' }]);
+    expect(await w.login()).toBe(200);
+    const awaitingToken = (before as { id: string; approval_token: string | null }[]).find((x) => x.id === ids[0])!.approval_token;
+    expect((await w.json('POST', `/actions/${ids[0]}/approve`, { approvalToken: awaitingToken })).status).toBe(409);
+    const keys = await loadKeyHierarchy({ db: app.db, userId: w.ownerId, wrapKeys: await loadServerWrappingKeys(w.config.contentWrapKeys) });
+    expect((await verifyBackfill({ db: app.db, auditKeys: app.services.config.auditKeys, userId: w.ownerId, now: w.clock.now() }, keys, { promote: false })).ok).toBe(true);
+    expect((await verifyAuditChain(app.db, app.services.config.auditKeys)).status).toBe('verified');
+  });
+
+  it('F10.12: a verified backup from before payload_mac existed is caught up during restore, then verifies', async () => {
+    const w = await world({ encrypt: true });
+    for (const cap of ['prepare', 'execute']) await w.json('PUT', '/permissions', { capability: cap, resource: 'preferences', state: 'enabled' });
+    const a = (await w.json('POST', '/actions', { type: 'preference.add', payload: { text: `${MARK} old` } })).body!['action'];
+    const mac = (await w.app.db.first<{ payload_mac: string }>('SELECT payload_mac FROM action_requests WHERE id = ?', [a.id]))!.payload_mac;
+    await w.app.db.run('UPDATE action_requests SET payload_mac = NULL'); // as written before migration 0023
+    const b = await createBackup(w.env());
+    await w.stop();
+    const r = await restoreBackup(w.env(), { backupId: b.primary.id });
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null });
+    const app = await w.start();
+    expect(await app.db.first('SELECT payload_mac FROM action_requests WHERE id = ?', [a.id])).toEqual({ payload_mac: mac });
+    const restored = await app.db.first<{ metadata: string }>("SELECT metadata FROM audit_logs WHERE event = 'database.restored'");
+    expect(JSON.parse(restored!.metadata)).toMatchObject({ keyedHashesCaughtUp: 1 });
+    expect((await verifyAuditChain(app.db, app.services.config.auditKeys)).status).toBe('verified');
+  });
+
   it('a lost backup key: refused; the recovery key opens the backup and the restore completes', async () => {
     const w = await world();
     const b = await createBackup(w.env());

@@ -211,9 +211,24 @@ export async function appendExchange(db: Database, userId: string, exchange: Exc
  * Returns 'renamed', 'stale' (exists, title changed) or 'not_found'.
  */
 export async function renameConversation(db: Database, userId: string, id: string, title: string, expectedTitle?: string | null): Promise<'renamed' | 'stale' | 'not_found'> {
-  const guard = expectedTitle === undefined ? '' : ' AND title IS ?';
+  // F10.12: while encrypted reads are on, the guard does not read the plaintext title: the DECRYPTED title is compared
+  // with the expected one here, and the UPDATE is a compare-and-swap on the encrypted copy that was decrypted (every
+  // title write stores a new copy, migration 0021), so a rename made in between still makes this one 'stale'.
+  let guard = { sql: '', params: [] as (string | null)[] };
+  if (expectedTitle !== undefined) {
+    const reader = await readerFor(db, userId);
+    if (reader.encrypted) {
+      const raw = await db.first<{ id: string; title: string | null; title_ct: string | null }>('SELECT id, title, title_ct FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL', [id, userId]);
+      if (!raw) return 'not_found';
+      const current = await reader.openOne('conversations', { ...raw });
+      if ((current?.title ?? null) !== expectedTitle) return 'stale';
+      guard = { sql: ' AND title_ct IS ?', params: [raw.title_ct] };
+    } else {
+      guard = { sql: ' AND title IS ?', params: [expectedTitle] };
+    }
+  }
   const titleCt = await (await sealerFor(db, userId)).seal('conversations', 'title', { rowId: id }, title);
-  const { changes } = await db.run(`UPDATE conversations SET title = ?, title_ct = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard}`, [title, titleCt, id, userId, ...(expectedTitle === undefined ? [] : [expectedTitle])]);
+  const { changes } = await db.run(`UPDATE conversations SET title = ?, title_ct = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard.sql}`, [title, titleCt, id, userId, ...guard.params]);
   if (changes > 0) return 'renamed';
   if (expectedTitle === undefined) return 'not_found';
   const exists = await db.first('SELECT id FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL', [id, userId]);

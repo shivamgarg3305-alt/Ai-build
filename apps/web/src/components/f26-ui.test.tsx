@@ -51,6 +51,19 @@ describe('PendingActionsCard (F2.6)', () => {
     expect(calls.find((c) => c.key === 'POST /actions/act-1/execute')!.body).toEqual({ approvalId: '11111111-1111-4111-8111-111111111111' });
   });
 
+  it('F10.12: approves by the single-use approval token when the server sends one (never the hash then)', async () => {
+    const TOKEN = 'b'.repeat(64);
+    let current = action({ approvalToken: TOKEN });
+    const { calls } = mockFetch({
+      'GET /actions': () => json({ actions: [current] }),
+      'POST /actions/act-1/approve': () => ((current = action({ status: 'approved', approvalToken: null, approval: { id: '11111111-1111-4111-8111-111111111111', expiresAt: '2026-12-01T10:10:00.000Z' } })), json({ action: current })),
+    });
+    render(<PendingActionsCard />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+    expect(await screen.findByRole('button', { name: 'Run now' })).toBeTruthy();
+    expect(calls.find((c) => c.key === 'POST /actions/act-1/approve')!.body).toEqual({ approvalToken: TOKEN });
+  });
+
   it('marks assistant suggestions, and a rejection sends no approval', async () => {
     let current = action({ origin: 'assistant' });
     const { count } = mockFetch({

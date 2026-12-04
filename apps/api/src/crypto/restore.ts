@@ -38,7 +38,7 @@ import { BackupError, sha256File } from './backup-format';
 import { MIGRATIONS_DIR, migrationHashes, openSet, readSet, requireLinux, type BackupEnv } from './backup';
 import { attachContentKeys } from './dual-write';
 import { readerFor } from './encrypted-read';
-import { encryptionState, verifyBackfill } from './encrypted-storage';
+import { catchUpKeyedHashes, encryptionState, verifyBackfill } from './encrypted-storage';
 import { keyHierarchyStatus, loadKeyHierarchy, recoverWithRecoveryKey } from './key-store';
 import { loadServerWrappingKeys } from './key-wrapping';
 
@@ -197,8 +197,11 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
     env.hook?.('after_replay');
     // 9. encryption
     const { state } = await encryptionState(st);
+    let keyedHashesCaughtUp = 0;
     if (state !== 'plaintext') {
       const keys = await loadKeyHierarchy({ db: st, userId: ownerId, wrapKeys });
+      // F10.12: a backup from before a keyed hash existed (migrated forward above) gets its missing hashes first.
+      keyedHashesCaughtUp = (await catchUpKeyedHashes({ db: st, auditKeys: env.config.auditKeys, userId: ownerId, now: env.now() }, keys)).filled;
       const v = await verifyBackfill({ db: st, auditKeys: env.config.auditKeys, userId: ownerId, now: env.now() }, keys, { promote: false });
       const bad = (xs: { mismatched: string[]; corrupt: string[]; unexpected: string[]; foreignOwner: string[]; missing: string[] }[]) =>
         xs.some((x) => x.mismatched.length + x.corrupt.length + x.unexpected.length + x.foreignOwner.length + (state === 'verified' ? x.missing.length : 0) > 0);
@@ -229,7 +232,7 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
           entityId: rid,
           metadata: {
             backupId: set.id, backupCreatedAt: set.manifest['createdAt'], mode, journalSource, migrationsApplied: migrated.applied.length,
-            replay: { selected: replay.selected, applied: replay.applied }, keysRecoveredWithRecoveryKey: recovered, invalidated: counts,
+            replay: { selected: replay.selected, applied: replay.applied }, keysRecoveredWithRecoveryKey: recovered, invalidated: counts, keyedHashesCaughtUp,
             evidence: preserved.files.map((f) => ({ name: f.name, sha256: f.sha256 })),
           },
         }, env.now())).statement,

@@ -169,10 +169,18 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
   }
 
   // ---- imported records: every deleted row is its own tombstone (all versions); grouped to their audit entry ----
-  const records = await db.all<{ id: string; provider: string; scope: string; external_id: string; erased_at: string; last_claim: string | null }>(
-    "SELECT id, provider, scope, external_id, erased_at, last_claim FROM integration_records WHERE user_id = ? AND status = 'deleted' ORDER BY id",
+  const records = await db.all<{ id: string; provider: string; scope: string; external_id: string; external_id_mac: string | null; erased_at: string; last_claim: string | null }>(
+    "SELECT id, provider, scope, external_id, external_id_mac, erased_at, last_claim FROM integration_records WHERE user_id = ? AND status = 'deleted' ORDER BY id",
     [ownerId],
   );
+  // F10.12: one provider item by its KEYED identity when both rows carry it under the same key version (the hash binds
+  // provider, scope and external id); otherwise (state 'plaintext', a row without the hash, or hashes under different
+  // key versions during a rotation) by the legacy plaintext identity, exactly as before.
+  const macVersion = (mac: string) => mac.slice(0, mac.length - 64);
+  const sameItem = (x: (typeof records)[number], r: (typeof records)[number]) =>
+    x.external_id_mac !== null && r.external_id_mac !== null && macVersion(x.external_id_mac) === macVersion(r.external_id_mac)
+      ? x.external_id_mac === r.external_id_mac
+      : x.provider === r.provider && x.scope === r.scope && x.external_id === r.external_id;
   const recordById = new Map(records.map((r) => [r.id, r]));
   const claimed = new Set<string>();
   for (const a of audits.filter((x) => x.event === 'integration.record_deleted' && x.entity_type === 'integration_record')) {
@@ -182,7 +190,7 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
       continue;
     }
     // The single deletion erased every version of the same item in one batch (same time and claim).
-    const group = records.filter((x) => !claimed.has(x.id) && x.provider === r.provider && x.scope === r.scope && x.external_id === r.external_id && x.erased_at === r.erased_at && x.last_claim === r.last_claim);
+    const group = records.filter((x) => !claimed.has(x.id) && sameItem(x, r) && x.erased_at === r.erased_at && x.last_claim === r.last_claim);
     const md = meta(a);
     group.forEach((x) => claimed.add(x.id));
     if (a.chain_seq === null) group.forEach((x) => add('integration_record', x.id, 'inferred_prechain_audit', 'tombstone;prechain_audit', x.erased_at));

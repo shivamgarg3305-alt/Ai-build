@@ -244,7 +244,7 @@ No path was left partially protected. Rows that only change unencrypted columns 
   - Its cost on Workers is unverified (section 7).
   - Search therefore stays on the plaintext `search_text`, unchanged.
 - **Life duplicate flagging** (`lower(title) = ?` within a type). The approved inventory gives `life_entities.title` no keyed hash: this falls under decrypt-and-match (section 7).
-- **Three deferred keyed-hash columns** stay NULL; nothing writes or reads them (`DEFERRED_KEYED_HASH_COLUMNS`):
+- **Three deferred keyed-hash columns** stay NULL; nothing writes or reads them (`DEFERRED_KEYED_HASH_COLUMNS`). *(F10.12 Stage A has since maintained all three: see section 13, "F10.12 Stage A".)*
   - `action_requests.payload_mac` and `action_approvals.payload_mac`: the unkeyed payload hash is the approval binding the browser sends back, and a keyed hash must never reach the browser, so replacing it needs an API change. An approval also does not store the payload it bound, so existing rows could not be filled.
   - `exchange_requests.request_mac`: its inputs (the original conversation id and message) are not stored, so existing rows could not be filled.
   - The unkeyed hashes of section 9 therefore remain, on synthetic data only.
@@ -781,6 +781,8 @@ Three places hash personal content with **unkeyed** SHA-256. Someone with a data
 
 Stage 2 replaces each with a **keyed** hash (IK) for new records. The migration recomputes or clears the stored ones (section 13).
 
+*F10.12 Stage A status:* each now has its keyed counterpart (`request_mac`, `content_mac`, `payload_mac`), maintained beside it. The unkeyed hashes are still written, because their columns and protection triggers change only in Stage B. `contentSha256` is no longer returned, and new audit entries name the keyed payload hash whenever one exists.
+
 **The audit chain also contains unkeyed payload hashes,** in the metadata of `action.proposed`, `action.payload_changed` (`previousPayloadHash`, `payloadHash`) and `action.approved`.
 
 - **These entries are append-only and will not be rewritten.** Rewriting them would break the F2.5 chain, which exists precisely to detect such changes.
@@ -1110,13 +1112,82 @@ An audit entry naming a record that is still live, or a missing tombstone, is a 
 |---|---|---|
 | `status` | none | State, read mode, checkpoint counts, key health. No password, no lock (read-only). |
 | `start` | `plaintext` -> `backfilling` | Audited `encryption.backfill_started`. Every write is dual-written from now on (migration 0021); reads stay plaintext. |
-| `run` | `backfilling` | Resumable batches; each batch and its checkpoint are one atomic write; an existing copy is never overwritten (a copy that does not decrypt to the plaintext stops the run, by row id). `--batches N` stops after N batches. |
+| `run` | `backfilling` (F10.12: also `verified`, as the keyed-hash catch-up, state unchanged) | Resumable batches; each batch and its checkpoint are one atomic write; an existing copy is never overwritten (a copy that does not decrypt to the plaintext stops the run, by row id). `--batches N` stops after N batches. |
 | `verify` | `backfilling` -> `verified` | Every copy decrypted and compared; every keyed hash recomputed; divergent `search_text` refused. Then **equivalence**: memory and life search, sign-in email lookup, import identity lookup, duplicate and conflict detection must give identical answers on the plaintext and the encrypted paths (`activation-equivalence.ts`). Only then a re-verification promotes the state (audited `encryption.backfill_verified`, state-conditional). Reads then come from the copies with no plaintext fallback. |
 | `rollback` | `backfilling` or `verified` -> `plaintext` | Clears only the copies, keyed hashes and checkpoints (audited `encryption.backfill_rolled_back`). The plaintext of every table holding an encrypted field is hashed before and after; any difference is reported (`plaintext_changed`). |
 
 Every state-changing command: Linux only (`unsupported_platform` elsewhere); an interactive terminal; the owner's password; a typed confirmation; the deletion journal's maintenance lock (so the server must be stopped and cannot start meanwhile); refused unless the audit chain verifies and the deletion-journal startup gate passes; refused unless the wrapping key is configured and every key version loads with its server copy and its recovery-key copy. Output is identifiers and counts only.
 
 **Defect fixed in F10.10a:** the backfill batch queries aliased the record id as `rowId`; SQLite identifiers are case-insensitive, so `ORDER BY rowid` resolved to that alias (the random id text). With more rows than a batch, rows came in random order and the checkpoint could pass rows never written. `verify` would have reported them as missing (it never promoted such a state), but a resume could not fill them. The queries now order by the rowid alias `rid`; a regression test runs small batches over many rows.
+
+### F10.12 Stage A: plaintext-independent identity (built; additive; synthetic data only)
+
+The F10.12 inspection listed every database rule and application query that still needs plaintext. The owner approved eight decisions:
+
+1. Purged values become NULL, with the encrypted copy's presence as the marker.
+2. Approval binding uses opaque, random, single-use revision tokens, with one transition release that accepts the old `payloadHash` too.
+3. Legacy unkeyed hashes in historical audit entries are kept; the audit chain is never rewritten.
+4. Search after purge is decrypt-and-match only.
+5. After irreversible commitment, pre-commit backups that could restore plaintext are refused.
+6. Email folding must match SQLite NOCASE exactly (ASCII only).
+7. Expired exchange request hashes are cleared only after their retry window.
+8. `contentSha256` returns null now and is removed in a later release.
+
+**Stage A** is additive only. It **changes no existing table definition, index, constraint or trigger** (the one `ALTER TABLE ... ADD COLUMN` is `action_requests.approval_token`), rewrites or removes **no plaintext**, does not change the encryption state, and rebuilds nothing. Plaintext, its indexes and every protection trigger stay authoritative. Stages B (rebuilds) and C (commit and purge) have **not** started.
+
+*Migration 0023 (`0023_keyed_identity_stage_a.sql`):*
+- **Preflight.** Refuses the whole migration (rolled back, nothing recorded, no temporary object left) with a precise report of row ids, never values, when:
+  - a stored email is not ASCII NOCASE-canonical;
+  - `email_lookup` is duplicated;
+  - an integration keyed identity (version or current) is duplicated;
+  - a keyed hash is shared by different plaintext;
+  - one plaintext has two hashes under the same key version.
+
+  It checks integration identity and content, and memory subject, attribute and content. Two hashes under different key versions (a rotation in progress) are expected and accepted.
+- **Indexes:** keyed mirrors of the integration identities. These are `idx_integration_records_version_mac` and `_current_mac` (both UNIQUE and partial), `idx_integration_records_identity_mac`, and `idx_memories_key_mac`. Rows without a hash fall outside them, and different key versions give different hashes, so they are never stricter than the plaintext indexes they mirror. `idx_users_email_lookup` was already UNIQUE (0020).
+- **Approval tokens:** `action_requests.approval_token`, a 64-hex value with a CHECK and a UNIQUE partial index. It is filled for every action that can still be approved (`proposed`, `prepared`, `awaiting_approval`); approved actions keep their approvals unchanged. The token rules:
+  - a new action has a token;
+  - a token changes only to a new one, with a new payload or on entering `prepared` or `awaiting_approval`;
+  - an action awaiting approval always has one;
+  - approving always consumes it, setting it to NULL in the approving statement.
+- **Keyed binding hashes.**
+  - `action_requests.payload_mac` follows the 0022 rule. Its drivers are type, resource and the stored payload.
+  - `action_approvals.payload_mac` must equal its action's hash. Later it may only be set to the action's hash of the same payload (backfill, re-key) or cleared, and clearing can only invalidate.
+  - `action_requests_mac_binding` requires approving and starting execution to use an approval carrying the action's current `payload_mac`. This is the keyed counterpart of the `payload_hash` rule, which stays.
+  - `exchange_requests.request_mac` is required while encrypted and absent in `plaintext`. It is never filled or changed later, only cleared.
+
+*Application:*
+- **Email.** `emailSchema` folds ASCII letters only. U+212A KELVIN SIGN, which Unicode `toLowerCase()` turns into `k`, is now refused instead of accepted. A sweep of every Unicode code point confirmed that no non-ASCII input is accepted, so equal `email.v1` hashes, byte-equal canonical addresses and NOCASE-equal addresses always agree. The `email.v1` backfill and dual-write refuse any non-canonical input (`isNocaseCanonicalEmail`).
+- **Approval (transition release).** `POST /actions/:id/approve` takes `{ approvalToken }` or, in this release only, `{ payloadHash }`, and exactly one of them. `ActionInfo.approvalToken` is shown only while the action is awaiting approval; the web app sends the token when it has one.
+  - The server compares the presented value in constant time.
+  - It then re-checks the **stored** payload, read through the encrypted reader, against `payload_hash` and against `payload_mac`. The keyed hash is required while encrypted reads are on.
+  - The token, both hashes and the revision are conditions of the same atomic statements that insert the approval (which copies `payload_mac` in SQL, never from client input) and consume the token.
+  - Execution checks the approval's hash against the action's, recomputes the binding before the claim, conditions the claim on it, and checks it again immediately before the effect (`payload_binding_failed`, certain: nothing ran).
+- **Audit.** New `action.proposed`, `action.payload_changed` and `action.approved` entries name `payloadMac` (and `previousPayloadMac`) whenever a keyed hash exists, and the unkeyed hash only in state `plaintext`. `action.approved` records `binding: approval_token | payload_hash`. Historical entries are untouched and the chain verifies across the migration and activation.
+- **Exchange idempotency.** The claim stores `request_mac`, and a retry must match the unkeyed hash **and**, when the row has one, the keyed hash (under the key version it names). Behaviour is otherwise unchanged: replay, in progress, reclaim when stale, and refusal of a reused id.
+- **Conversation rename.** While encrypted reads are on, the guard compares the **decrypted** title. The UPDATE is a compare-and-swap on the encrypted copy that was decrypted, since every title write stores a new copy. In plaintext mode it works as before.
+- **Integration erasure** of every version selects by `external_id_mac` (candidates under every key version held) while encrypted reads are on. `contentSha256` is always null.
+- **Deletion-journal evidence** groups integration tombstones by `external_id_mac` when both rows carry one under the same key version. Otherwise it uses the legacy plaintext identity: state `plaintext`, a row without a hash, or a rotation in progress. The collected evidence is identical to the legacy grouping.
+- **Backfill, verification and rollback.** `payload_mac` joined `KEYED_HASH_REGISTRY`; its companion statement copies each new or re-keyed hash to the approvals of the **same** payload in the same batch, so an approval made before activation stays valid. `verifyBackfill` also checks that every approval of an action's current payload carries the action's hash. `APP_KEYED_HASHES` (`request_mac`, approvals' `payload_mac`) are cleared by rollback. `DEFERRED_KEYED_HASH_COLUMNS` is now empty.
+
+*Upgrading a database that is already `verified`:* rows written before 0023 have no `payload_mac`. Until they are filled:
+- verification reports them missing;
+- approval and execution of those actions are **refused** (`action_not_approvable` / `action_not_executable`), never accepted on the unkeyed hash alone.
+
+The **keyed-hash catch-up** (`catchUpKeyedHashes`) fills **only missing** registry hashes, in `backfilling` or `verified`. It uses the backfill's conditional writes and stops, carries each new hash to approvals of the same payload, and does **not** change the state or touch any plaintext or encrypted copy. It is audited as `encryption.keyed_hashes_caught_up`, with counts only. To run it:
+- `security:encryption run` in state `verified` runs the catch-up, under the same safeguards as every encryption command (server stopped, password, confirmation, gates). In `plaintext` it is refused.
+- A restore runs it on the staging database before its verification (step 9), and records `keyedHashesCaughtUp` in `database.restored`. A verified backup from before 0023 therefore restores and verifies.
+
+*Not done in Stage A, and why:*
+- **Clearing expired `exchange_requests.request_hash` (decision 7).** The column is `NOT NULL CHECK (length = 64)`, and the protection trigger `exchange_requests_owner_immutable` (0013) forbids changing it. Clearing therefore needs the Stage B rebuild, and Stage A must keep both unchanged. New rows still store the unkeyed hash beside `request_mac` until then.
+- **Unkeyed `payload_hash` and `content_hash` columns** keep being written: they are NOT NULL or CHECK-bound, are compared by the existing protection triggers, and their removal belongs to Stages B and C.
+- **The legacy `payloadHash` approval path** remains for this one transition release, as approved.
+- **During a key rotation** the keyed unique indexes cannot detect a duplicate across key versions. The plaintext indexes, which stay, still do. Re-keying (`start` + `run`) brings every hash to the current version before any later stage may rely on the keyed indexes alone.
+
+*Verification:*
+- `test/f10-12-stage-a.test.ts`: migration additivity and preflight refusals, email folding and concurrent registration, tokens (reuse, stale, wrong, malformed, concurrent), the keyed binding at approval, claim and run, the database rules, activation, rotation and rollback, exchange request hashes, the rename guard, integration identity, evidence equivalence, and the untouched historical audit entries.
+- `f10-backup-restore`: keyed bindings and tokens survive backup and restore and still verify.
+- Web tests: the token is sent.
 
 ### Commitment (irreversible)
 

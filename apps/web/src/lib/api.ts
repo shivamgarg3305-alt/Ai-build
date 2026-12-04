@@ -319,9 +319,18 @@ export const setPermissionState = (capability: string, resource: string, state: 
 
 export const fetchActions = async (signal?: AbortSignal): Promise<ActionInfo[]> => (await apiRequest('/actions', { schema: actionsResponseSchema, signal })).actions;
 
-/** Sensitive: may fail with reauth_required (403). Approves exactly the payload the owner was shown (its hash). */
-export const approveAction = async (id: string, payloadHash: string): Promise<ActionInfo> =>
-  (await apiRequest(`/actions/${encodeURIComponent(id)}/approve`, { method: 'POST', body: { payloadHash }, schema: actionResponseSchema })).action;
+/**
+ * Sensitive: may fail with reauth_required (403). Approves exactly the payload revision the owner was shown: by its
+ * single-use approval token (F10.12), or by its hash when the server sent no token (transition release only).
+ */
+export const approveAction = async (action: Pick<ActionInfo, 'id' | 'payloadHash' | 'approvalToken'>): Promise<ActionInfo> =>
+  (
+    await apiRequest(`/actions/${encodeURIComponent(action.id)}/approve`, {
+      method: 'POST',
+      body: action.approvalToken ? { approvalToken: action.approvalToken } : { payloadHash: action.payloadHash },
+      schema: actionResponseSchema,
+    })
+  ).action;
 
 export const rejectAction = async (id: string): Promise<ActionInfo> =>
   (await apiRequest(`/actions/${encodeURIComponent(id)}/reject`, { method: 'POST', schema: actionResponseSchema })).action;

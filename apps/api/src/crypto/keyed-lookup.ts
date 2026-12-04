@@ -15,7 +15,7 @@ import { emailSchema } from '@assistant/shared';
 import type { Database } from '../db/types';
 import { normalise } from './search-text';
 import { CryptoError } from './content-crypto';
-import { encryptionState, keyedHashCandidatesFor, keyedHashMatchesFor, keyedHashSpecOf } from './encrypted-storage';
+import { appKeyedHashMatches, encryptionState, keyedHashCandidatesFor, keyedHashMatchesFor, keyedHashSpecOf } from './encrypted-storage';
 import type { KeyHierarchy } from './key-store';
 
 export class LookupNotReady extends Error {
@@ -92,6 +92,16 @@ export async function lookupIntegrationRecords(db: Database, keys: KeyHierarchy,
   );
 }
 
+/**
+ * F10.12: the SQL condition selecting every stored version and tombstone of one provider item by its keyed identity
+ * (any key version held), for erasure: the plaintext external_id is not read.
+ */
+export async function integrationIdentityCondition(db: Database, keys: KeyHierarchy, userId: string, provider: string, scope: string, externalId: string) {
+  await ready(db, keys, userId);
+  const candidates = await keyedHashCandidatesFor(keys, keyedHashSpecOf('integration_records', 'external_id_mac'), userId, JSON.stringify([provider, scope, externalId]));
+  return { sql: `provider = ? AND scope = ? AND external_id_mac IN (${placeholders(candidates.length)})`, params: [provider, scope, ...candidates] };
+}
+
 /** Whether a stored record's content hash says the item is unchanged (the import's change detection). */
 export async function integrationContentUnchanged(
   keys: KeyHierarchy,
@@ -115,4 +125,22 @@ export async function lookupActiveMemoriesByKey(db: Database, keys: KeyHierarchy
     [userId, ...subjects, ...attributes],
   );
   return rows.map((r) => r.id);
+}
+
+/**
+ * F10.12: whether an action's stored payload_mac is the keyed hash of its stored type, resource and payload (under the
+ * key version it names). Used to re-check an action before approval and before execution, in any encrypted state.
+ */
+export async function actionPayloadMacMatches(keys: KeyHierarchy, userId: string, row: { type: string; resource: string; payload: string }, stored: string): Promise<boolean> {
+  if (keys.ownerId !== userId) throw new CryptoError('invalid_context');
+  const k = keyedHashSpecOf('action_requests', 'payload_mac');
+  const input = k.input({ type: row.type, resource: row.resource, payload: row.payload });
+  if (input === null) return false;
+  return keyedHashMatchesFor(keys, k, userId, input, stored).catch(() => false);
+}
+
+/** F10.12: whether an exchange request's stored request_mac is the keyed hash of this request input (any key version). */
+export async function exchangeRequestMacMatches(keys: KeyHierarchy, userId: string, input: string, stored: string): Promise<boolean> {
+  if (keys.ownerId !== userId) throw new CryptoError('invalid_context');
+  return appKeyedHashMatches(keys, 'exchange_requests', 'request_mac', userId, input, stored).catch(() => false);
 }

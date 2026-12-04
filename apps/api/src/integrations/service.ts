@@ -36,7 +36,7 @@ import { findEnabledPermission, permissionDenied, revokePermission, setPermissio
 import { sealerFor } from '../crypto/dual-write';
 import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
-import { integrationContentUnchanged, lookupIntegrationRecords } from '../crypto/keyed-lookup';
+import { integrationContentUnchanged, integrationIdentityCondition, lookupIntegrationRecords } from '../crypto/keyed-lookup';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -523,7 +523,8 @@ function recordInfo(r: RecordRow, label: string): ImportedRecord {
       externalId: r.external_id,
       connectionId: r.connection_id,
       retrievedAt: r.retrieved_at,
-      contentSha256: r.content_hash,
+      // F10.12 (approved decision 8): never the unkeyed content hash; the field goes in a later release.
+      contentSha256: null,
       supersedes: r.supersedes,
     },
     memoryId: r.memory_id,
@@ -592,9 +593,15 @@ export async function deleteRecord(ctx: IntegrationContext, id: string): Promise
   const row = await loadRecord(ctx, id);
   if (row.status === 'deleted') return;
   const ts = ctx.now.toISOString();
+  // F10.12: while encrypted reads are on, every version is found by its keyed identity (any key version), not by the
+  // plaintext external_id; otherwise by the plaintext identity, as before.
+  const reader = await readerFor(ctx.db, ctx.userId);
+  const identity = reader.encrypted
+    ? await integrationIdentityCondition(ctx.db, await reader.keys(), ctx.userId, row.provider, row.scope, row.external_id)
+    : { sql: 'provider = ? AND scope = ? AND external_id = ?', params: [row.provider, row.scope, row.external_id] };
   // Section 12: journaled write-ahead (intent, this erasure, committed); refused while the journal is unavailable.
   const ok = await journaledDeletion(ctx.db, { kind: 'integration_record', recordId: id, ownerId: ctx.userId }, ctx.now, () => auditedRecord(ctx, id, 'integration.record_deleted', { provider: row.provider, scope: row.scope }, (claim) => [
-    { sql: `${eraseSql} AND provider = ? AND scope = ? AND external_id = ?`, params: [ts, claim, ts, ctx.userId, row.provider, row.scope, row.external_id] },
+    { sql: `${eraseSql} AND ${identity.sql}`, params: [ts, claim, ts, ctx.userId, ...identity.params] },
   ]), (done) => done);
   if (!ok) throw new AppError(409, 'record_conflict', 'This record was changed by another request. Reload and try again.');
 }

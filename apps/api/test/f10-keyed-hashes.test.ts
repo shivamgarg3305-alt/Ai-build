@@ -110,7 +110,10 @@ describe('F10.7 keyed-hash generation and verification', () => {
     expect(await sealer.hash('memories', 'content_mac', { search_text: '' })).toBeNull();
     await expect(sealer.hash('memories', 'content_mac', {})).rejects.toThrow(/needs search_text/);
     await expect(sealer.hash('users', 'email_lookup', { email: 'Owner@Example.test' })).rejects.toThrow(/non-canonical/);
-    await expect(sealer.hash('action_requests', 'payload_mac', {})).rejects.toThrow(/not a maintained keyed hash/);
+    // F10.12: action_requests.payload_mac is maintained (drivers type, resource, payload); the application-computed
+    // hashes are not row-derived.
+    await expect(sealer.hash('action_requests', 'payload_mac', {})).rejects.toThrow(/needs type, resource, payload/);
+    await expect(sealer.hash('exchange_requests', 'request_mac', {})).rejects.toThrow(/not a maintained keyed hash/);
   });
 
   it('while encryption is off, no keyed hash is written, and none can be', async () => {
@@ -225,9 +228,11 @@ describe('F10.7 stale-hash prevention, backfill and concurrency', () => {
 
   it('migration 0022 has an insert and an update rule for each table, naming every driver and hash', () => {
     const sql = readFileSync(join(MIGRATIONS_DIR, '0022_keyed_hash_enforcement.sql'), 'utf8');
+    // F10.12: action_requests.payload_mac's rules are in migration 0023, in the same form.
+    const both = sql + readFileSync(join(MIGRATIONS_DIR, '0023_keyed_identity_stage_a.sql'), 'utf8');
     for (const t of new Set(KEYED_HASH_REGISTRY.map((k) => k.table))) {
       for (const kind of ['insert', 'update']) {
-        const body = new RegExp(`CREATE TRIGGER ${t}_keyed_hash_${kind} BEFORE ${kind.toUpperCase()} ON ${t}\\n([\\s\\S]*?)BEGIN`).exec(sql)?.[1];
+        const body = new RegExp(`CREATE TRIGGER ${t}_keyed_hash_${kind} BEFORE ${kind.toUpperCase()} ON ${t}\\n([\\s\\S]*?)BEGIN`).exec(both)?.[1];
         expect(body, `${t} ${kind}`).toBeDefined();
         for (const k of KEYED_HASH_REGISTRY.filter((x) => x.table === t)) {
           expect(body).toContain(`NEW.${k.column}`);

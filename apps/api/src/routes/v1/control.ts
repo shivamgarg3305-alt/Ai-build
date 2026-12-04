@@ -96,8 +96,11 @@ export function actionRoutes(services: Services) {
   });
   routes.post('/:id/submit', requireOwner(services), async (c) => reply(c, await submitAction(ctx(c), c.req.param('id'))));
   routes.post('/:id/approve', requireRecentAuth(services), async (c) => {
-    const { payloadHash } = await parseJson(c, approveActionRequestSchema);
-    return reply(c, await approveAction(ctx(c), c.req.param('id'), { payloadHash, sessionLineage: authOf(c).lineageId }));
+    // F10.12 transition release: the approval token, or (earlier clients) the payload hash; exactly one.
+    const body = await parseJson(c, approveActionRequestSchema);
+    const sessionLineage = authOf(c).lineageId;
+    const input = 'approvalToken' in body ? { approvalToken: body.approvalToken, sessionLineage } : { payloadHash: body.payloadHash, sessionLineage };
+    return reply(c, await approveAction(ctx(c), c.req.param('id'), input));
   });
   routes.post('/:id/reject', requireOwner(services), async (c) => reply(c, await rejectAction(ctx(c), c.req.param('id'))));
   routes.post('/:id/cancel', requireOwner(services), async (c) => reply(c, await cancelAction(ctx(c), c.req.param('id'))));

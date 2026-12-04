@@ -109,7 +109,7 @@ export function PendingActionsCard() {
   }, [attempt]);
 
   const refresh = () => setAttempt((n) => n + 1);
-  const approve = (a: ActionInfo) => void flow.start(`approve: ${a.summary}`, async () => void (await approveAction(a.id, a.payloadHash), refresh()));
+  const approve = (a: ActionInfo) => void flow.start(`approve: ${a.summary}`, async () => void (await approveAction(a), refresh()));
   const reject = (a: ActionInfo) => void flow.start(`reject: ${a.summary}`, async () => void (await rejectAction(a.id), refresh()));
   const run = (a: ActionInfo) =>
     void flow.start(`run: ${a.summary}`, async () => {

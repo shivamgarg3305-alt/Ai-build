@@ -17,7 +17,7 @@
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
-import { encryptForField, FIELD_REGISTRY, keyedHashFor, keyedHashMatchesFor, keyedHashSpecOf, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
+import { appKeyedHashFor, appKeyedHashMatches, encryptForField, FIELD_REGISTRY, keyedHashFor, keyedHashMatchesFor, keyedHashSpecOf, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
 import { loadKeyHierarchy, type KeyHierarchy } from './key-store';
 import { loadServerWrappingKeys, type Wrapper } from './key-wrapping';
 
@@ -96,6 +96,11 @@ export interface Sealer {
    * hash must be given (the values the statement leaves in the row).
    */
   hash(table: string, column: string, drivers: Record<string, string | null | undefined>): Promise<string | null>;
+  /**
+   * F10.12: an application-computed keyed hash (APP_KEYED_HASHES, e.g. exchange_requests.request_mac) of an input that
+   * is not stored in the row: null when inactive.
+   */
+  appHash(table: string, column: string, input: string): Promise<string | null>;
 }
 
 const specs = new Map(FIELD_REGISTRY.map((s) => [`${s.table}.${s.column}`, s]));
@@ -144,10 +149,18 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
     if (!(await keyedHashMatchesFor(keys, k, userId, input, value).catch(() => false))) throw unavailable();
     return value;
   };
+  const appHash: Sealer['appHash'] = async (table, column, input) => {
+    if (!active) return null;
+    const keys = await hierarchy();
+    const value = await appKeyedHashFor(keys, table, column, userId, input);
+    if (!(await appKeyedHashMatches(keys, table, column, userId, input, value).catch(() => false))) throw unavailable();
+    return value;
+  };
   return {
     active,
     seal,
     hash,
+    appHash,
     async sealRow(table, ref, values) {
       const out: Record<string, string | null> = {};
       for (const [column, value] of Object.entries(values)) out[specOf(table, column).ctColumn] = await seal(table, column, ref, value);

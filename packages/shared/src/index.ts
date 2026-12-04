@@ -68,7 +68,14 @@ export const healthResponseSchema = z.object({
 export type HealthResponse = z.infer<typeof healthResponseSchema>;
 
 // ---- Auth -----------------------------------------------------------------
-export const emailSchema = z.string().trim().toLowerCase().email().max(254);
+/**
+ * F10.12: ASCII-only case folding, exactly SQLite's NOCASE (users.email is UNIQUE COLLATE NOCASE). Unicode
+ * toLowerCase() also folds characters outside ASCII onto ASCII letters (U+212A KELVIN SIGN to "k"), which NOCASE never
+ * does; with ASCII-only folding such an address is not an email address at all (refused), so the canonical form, the
+ * keyed email.v1 lookup hash and NOCASE uniqueness agree on every accepted address.
+ */
+export const asciiLowerCase = (value: string) => value.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+export const emailSchema = z.string().trim().overwrite(asciiLowerCase).email().max(254);
 export const passwordSchema = z
   .string()
   .min(12, 'Password must be at least 12 characters.')
@@ -475,7 +482,13 @@ export const actionSchema = z.object({
   origin: z.enum(['owner', 'assistant']),
   status: z.enum(ACTION_STATUSES),
   summary: z.string(),
+  /** Unkeyed payload hash: approval binding of the F10.12 transition release only (approve with approvalToken). */
   payloadHash: z.string(),
+  /**
+   * F10.12: the opaque, random, single-use token of this payload revision. Approving sends it back; it changes with
+   * every payload change and is consumed by the approval. Null when no approval is possible (optional for earlier servers).
+   */
+  approvalToken: z.string().nullable().optional(),
   /** Capabilities execution will need, each re-checked immediately before acting. */
   requires: z.array(z.enum(CAPABILITIES)),
   approval: z.object({ id: z.string(), expiresAt: z.string() }).nullable(),
@@ -497,8 +510,15 @@ export const actionResponseSchema = z.object({ action: actionSchema });
 export const actionsResponseSchema = z.object({ actions: z.array(actionSchema) });
 export const proposeActionRequestSchema = z.strictObject({ type: z.enum(ACTION_TYPES), payload: z.record(z.string(), z.unknown()) });
 export const updateActionPayloadRequestSchema = z.strictObject({ payload: z.record(z.string(), z.unknown()) });
-/** The owner approves the exact payload they were shown, identified by its hash. */
-export const approveActionRequestSchema = z.strictObject({ payloadHash: z.string().regex(/^[0-9a-f]{64}$/) });
+/**
+ * The owner approves the exact payload revision they were shown: by its single-use approval token (F10.12), or, for the
+ * transition release only, by the payload hash. Exactly one of the two.
+ */
+export const APPROVAL_TOKEN_PATTERN = /^[0-9a-f]{64}$/;
+export const approveActionRequestSchema = z.union([
+  z.strictObject({ approvalToken: z.string().regex(APPROVAL_TOKEN_PATTERN) }),
+  z.strictObject({ payloadHash: z.string().regex(/^[0-9a-f]{64}$/) }),
+]);
 export const executeActionRequestSchema = z.strictObject({ approvalId: z.string().uuid() });
 /** F9: the owner says what happened to an action whose outcome is uncertain. It is never executed again. */
 export const reconcileActionRequestSchema = z.strictObject({ outcome: z.enum(['completed', 'not_completed']) });
@@ -1094,6 +1114,7 @@ export const importedRecordSchema = z.object({
     externalId: z.string(),
     connectionId: z.string(),
     retrievedAt: z.string(),
+    /** F10.12: always null (it was an unkeyed hash of the imported text); the field is removed in a later release. */
     contentSha256: z.string().nullable(),
     supersedes: z.string().nullable(),
   }),

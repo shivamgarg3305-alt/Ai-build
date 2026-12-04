@@ -97,6 +97,28 @@ describe('Tasks: the digital operator (F9)', () => {
     expect(calls.filter((c) => c.key === 'POST /actions/a1/approve').at(-1)!.body).toEqual({ payloadHash: 'f'.repeat(64) });
   });
 
+  it('F10.12 (approval token): shows what, why, where, the exact change, reversibility, permissions and risks before approval; approve and reject are separate; approval asks for the password and sends the exact payload hash', async () => {
+    let fresh = false;
+    const { calls } = mockFetch({
+      'GET /actions': () => json({ actions: [action({ approvalToken: 'c'.repeat(64) })] }),
+      'GET /operator/sandbox': () => json({ items: [] }),
+      'POST /actions/a1/approve': () => (fresh ? json({ action: action({ status: 'approved' }) }) : apiError(403, 'reauth_required', 'Please enter your password again to continue.')),
+      'POST /auth/reauth': () => ((fresh = true), new Response(null, { status: 204 })),
+    });
+    render(<TasksPage />);
+    const waiting = await screen.findByRole('list', { name: 'Actions waiting for you' });
+    for (const text of ['Delete a calendar event.', 'Why: you asked, "Delete the event Synthetic team lunch"', 'Calendar: the synthetic sandbox (no real calendar, account or service)', 'Synthetic team lunch (e1)', 'No. Irreversible: a deleted event cannot be restored.', 'execute on calendar, delete on calendar', 'The event is gone for good once this runs.']) {
+      expect(within(waiting).getByText(text)).toBeTruthy();
+    }
+    expect(within(waiting).getByRole('button', { name: 'Reject' })).toBeTruthy();
+    fireEvent.click(within(waiting).getByRole('button', { name: 'Approve' }));
+    const form = await screen.findByRole('form', { name: 'Confirm with your password' });
+    fireEvent.change(within(form).getByLabelText('Password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByText('Approved. Start it when you are ready.')).toBeTruthy();
+    expect(calls.filter((c) => c.key === 'POST /actions/a1/approve').at(-1)!.body).toEqual({ approvalToken: 'c'.repeat(64) });
+  });
+
   it('shows the history with statuses, times and reasons, and asks the owner to reconcile an uncertain outcome without retrying it', async () => {
     const execution = { id: 'x', state: 'uncertain', startedAt: '2026-12-03T12:02:00.000Z', finishedAt: null, outcomeCode: 'executor_error', reconciliationRequired: true };
     const uncertain = action({ id: 'a2', status: 'executing', summary: 'Add the preference: "Use metric units."', approvedAt: '2026-12-03T12:01:00.000Z', execution });

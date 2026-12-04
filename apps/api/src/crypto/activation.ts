@@ -17,7 +17,7 @@
 // There is no committed state, no plaintext purge and no key destruction here. Output: identifiers and counts only.
 import { createHash } from 'node:crypto';
 import { verifyAuditChain } from '../auth/audit';
-import { FIELD_REGISTRY, KEYED_HASH_REGISTRY, BackfillStopped, encryptionState, rollbackBackfill, runBackfill, startBackfill, verifyBackfill, type BackfillContext } from './encrypted-storage';
+import { FIELD_REGISTRY, KEYED_HASH_REGISTRY, BackfillStopped, catchUpKeyedHashes, encryptionState, rollbackBackfill, runBackfill, startBackfill, verifyBackfill, type BackfillContext } from './encrypted-storage';
 import { keyHierarchyStatus, loadKeyHierarchy, type KeyHierarchy } from './key-store';
 import { loadServerWrappingKeys } from './key-wrapping';
 import type { SqliteDatabase } from '../db/sqlite';
@@ -113,7 +113,8 @@ export async function runEncryptionCommand(command: Command, deps: CommandDeps):
     await requireGates(env);
     const keys = await requireKeys(env, owner.user_id);
     const { state } = await encryptionState(env.primary);
-    const allowed: Record<Exclude<Command, 'status'>, string[]> = { start: ['plaintext'], run: ['backfilling'], verify: ['backfilling'], rollback: ['backfilling', 'verified'] };
+    // F10.12: `run` in 'verified' is the keyed-hash catch-up (missing hashes only; the state does not change).
+    const allowed: Record<Exclude<Command, 'status'>, string[]> = { start: ['plaintext'], run: ['backfilling', 'verified'], verify: ['backfilling'], rollback: ['backfilling', 'verified'] };
     if (!allowed[command].includes(state)) return refuse(`invalid_transition_from_${state}`);
     if ((await io.prompt(`Type "${CONFIRM[command]}" to continue: `, false)) !== CONFIRM[command]) {
       io.write('Cancelled: nothing changed.\n');
@@ -125,6 +126,18 @@ export async function runEncryptionCommand(command: Command, deps: CommandDeps):
       await startBackfill(ctx, keys);
       io.write('State: backfilling (plaintext reads continue; every write is now dual-written).\n');
       return 'completed';
+    }
+    if (command === 'run' && state === 'verified') {
+      try {
+        const c = await catchUpKeyedHashes(ctx, keys);
+        for (const [column, n] of Object.entries(c.columns)) io.write(`  ${column}: ${n} filled\n`);
+        io.write(`Keyed hashes caught up: ${c.filled}. State: verified (unchanged).\n`);
+        return 'completed';
+      } catch (error) {
+        if (!(error instanceof BackfillStopped)) throw error;
+        io.write(`Stopped: ${error.code} in ${error.table}.${error.column}; rows: ${list(error.rowIds)}. Nothing was overwritten; investigate.\n`);
+        return 'stopped';
+      }
     }
     if (command === 'run') {
       try {

@@ -14,7 +14,13 @@
 //
 // The request row is completed in the same atomic batch that stores the messages (conversations.appendExchange).
 // Rows hold ids, hashes, status and counts only: never message text.
+//
+// F10.12: while encrypted storage is on, the claim also stores request_mac, a keyed hash (owner's index key) of the same
+// input, and every retry must match it as well as the unkeyed request_hash. The unkeyed hash stays (NOT NULL, and
+// migration 0013 makes it immutable) until a later stage can retire it after the retry window.
 import { respondResponseSchema, type RespondResponse } from '@assistant/shared';
+import { exchangeRequestMacMatches } from '../crypto/keyed-lookup';
+import { ownerKeys, sealerFor } from '../crypto/dual-write';
 import { readerFor } from '../crypto/encrypted-read';
 import type { Database } from '../db/types';
 import { AppError } from '../errors';
@@ -28,6 +34,7 @@ export interface ClaimedRequest {
 interface RequestRow {
   id: string;
   request_hash: string;
+  request_mac: string | null;
   status: 'pending' | 'completed' | 'failed';
   claim: string;
   conversation_id: string | null;
@@ -37,10 +44,26 @@ interface RequestRow {
   updated_at: string;
 }
 
-export const requestHash = (conversationId: string | undefined, message: string) => sha256Hex(`pappu.exchange-request.v1\n${conversationId ?? 'new'}\n${message}`);
+/** What a request id is bound to: the conversation and the message (hashed, never stored). */
+export const requestInput = (conversationId: string | undefined, message: string) => `pappu.exchange-request.v1\n${conversationId ?? 'new'}\n${message}`;
+export const requestHash = (conversationId: string | undefined, message: string) => sha256Hex(requestInput(conversationId, message));
 
 const inProgress = () => new AppError(409, 'request_in_progress', 'This message is still being answered. Try again in a moment.', { retryable: true, retryAfterSeconds: 2 });
 const reused = () => new AppError(409, 'request_id_reused', 'This request id was already used for a different message.', { retryable: false });
+const keysUnavailable = () => new AppError(503, 'encryption_unavailable', 'Encrypted storage is active but its keys could not be loaded. Nothing was saved.');
+
+/**
+ * Whether a stored request row is the SAME request: its unkeyed hash, and (F10.12) its keyed request_mac whenever the
+ * row has one (under whichever key version made it). A row with a keyed hash is never accepted on the unkeyed hash alone.
+ */
+async function sameRequest(db: Database, userId: string, row: RequestRow, hash: string, input: string): Promise<boolean> {
+  if (row.request_hash !== hash) return false;
+  if (row.request_mac === null) return true;
+  const keys = await ownerKeys(db, userId).catch(() => {
+    throw keysUnavailable();
+  });
+  return exchangeRequestMacMatches(keys, userId, input, row.request_mac);
+}
 
 /**
  * Claims the client's request id, or explains why it cannot be claimed. Returns the claim, or the row of a completed
@@ -53,21 +76,25 @@ export async function claimRequest(
   hash: string,
   now: Date,
   staleMs: number,
+  /** F10.12: the request input (requestInput), for the keyed request_mac. */
+  input: string,
 ): Promise<{ claimed: ClaimedRequest } | { completed: RequestRow }> {
   const ts = now.toISOString();
   const id = crypto.randomUUID();
   const claim = crypto.randomUUID();
+  // Null in state 'plaintext'; while encrypted storage is on, migration 0023 refuses a claim without it.
+  const mac = await (await sealerFor(db, userId)).appHash('exchange_requests', 'request_mac', input);
   await db.run(
-    `INSERT INTO exchange_requests (id, user_id, client_request_id, request_hash, status, claim, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING`,
-    [id, userId, clientRequestId, hash, claim, ts, ts],
+    `INSERT INTO exchange_requests (id, user_id, client_request_id, request_hash, request_mac, status, claim, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING`,
+    [id, userId, clientRequestId, hash, mac, claim, ts, ts],
   );
   const row = await db.first<RequestRow>(
-    'SELECT id, request_hash, status, claim, conversation_id, user_message_id, reply_message_id, context, updated_at FROM exchange_requests WHERE user_id = ? AND client_request_id = ?',
+    'SELECT id, request_hash, request_mac, status, claim, conversation_id, user_message_id, reply_message_id, context, updated_at FROM exchange_requests WHERE user_id = ? AND client_request_id = ?',
     [userId, clientRequestId],
   );
   if (!row) throw new AppError(503, 'request_unavailable', 'The request could not be recorded. Please try again.', { retryable: true });
-  if (row.request_hash !== hash) throw reused();
+  if (!(await sameRequest(db, userId, row, hash, input))) throw reused();
   if (row.claim === claim) return { claimed: { id: row.id, claim } };
   if (row.status === 'completed') return { completed: row };
   const stale = row.status === 'failed' || Date.parse(row.updated_at) + staleMs <= now.getTime();

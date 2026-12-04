@@ -120,7 +120,7 @@ export function TasksPage() {
                   <div className="msg-actions">
                     {a.status === 'awaiting_approval' ? (
                       <>
-                        <button type="button" className="btn btn-primary" disabled={flow.busy} onClick={() => act(`approve: ${a.summary}`, () => approveAction(a.id, a.payloadHash), 'Approved. Start it when you are ready.')}>Approve</button>
+                        <button type="button" className="btn btn-primary" disabled={flow.busy} onClick={() => act(`approve: ${a.summary}`, () => approveAction(a), 'Approved. Start it when you are ready.')}>Approve</button>
                         <button type="button" className="btn" disabled={flow.busy} onClick={() => act(`reject: ${a.summary}`, () => rejectAction(a.id), 'Rejected.')}>Reject</button>
                       </>
                     ) : (

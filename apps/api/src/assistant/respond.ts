@@ -15,7 +15,7 @@ import type { Services } from '../services';
 import { fitContext } from './context';
 import { appendExchange, findConversation, loadHistory, type HistoryMessage } from './conversations';
 import { renderEvidence, type Resolution } from './evidence';
-import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, type ClaimedRequest } from './exchange-requests';
+import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, requestInput, type ClaimedRequest } from './exchange-requests';
 import { screenInstruction } from './guard';
 import { captureFromMessage, retrieveForMessage } from '../memory/capture';
 import { buildAiRequest } from './pipeline';
@@ -164,7 +164,7 @@ export async function respond(ctx: RespondContext, input: RespondInput): Promise
   const clock = ctx.now ?? (() => new Date());
   const ai = config.ai;
   const staleMs = ai.timeoutMs * (ai.maxRetries + 1) + ai.retryBackoffMs * 2 ** ai.maxRetries + 60_000;
-  const outcome = await claimRequest(db, ctx.userId, input.clientRequestId, await requestHash(input.conversationId, input.message), clock(), staleMs);
+  const outcome = await claimRequest(db, ctx.userId, input.clientRequestId, await requestHash(input.conversationId, input.message), clock(), staleMs, requestInput(input.conversationId, input.message));
   if ('completed' in outcome) return replayCompleted(db, ctx.userId, outcome.completed);
   try {
     return await generate(ctx, input, outcome.claimed);

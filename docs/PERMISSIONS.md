@@ -34,7 +34,7 @@ a payload change in any state before executing → prepared (the approval is dro
 | Propose and prepare (`POST /actions`) | owner (API); `origin: 'assistant'` exists for later stages but has no route | owner session, `prepare` on the resource. Validates the payload against the type's strict schema and computes a canonical SHA-256 **payload hash** and a plain summary. **Never executes.** |
 | Change payload (`PUT /actions/:id/payload`) | owner | `prepare`. Returns to `prepared` and drops any approval. |
 | Submit (`POST /actions/:id/submit`) | owner | `prepare` |
-| Approve (`POST /actions/:id/approve` `{payloadHash}`) | owner only | **re-authentication within 10 minutes**, the hash of the exact payload shown, and every capability execution needs (`execute`, plus `delete` for destructive types), enabled at that moment |
+| Approve (`POST /actions/:id/approve` `{approvalToken}`; F10.12 transition release also `{payloadHash}`) | owner only | **re-authentication within 10 minutes**, the single-use approval token of the exact payload revision shown (consumed by the approval; the server re-checks the stored payload against its hashes), and every capability execution needs (`execute`, plus `delete` for destructive types), enabled at that moment |
 | Reject / cancel | owner | owner session |
 | Execute (`POST /actions/:id/execute` `{approvalId}`) | owner | the approval, from **the same session lineage**, unexpired, unconsumed, for the current payload, with every permission still enabled **at the approved version** |
 
