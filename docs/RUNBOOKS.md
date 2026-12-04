@@ -89,7 +89,7 @@ All of these run **on the server**, in an interactive terminal: `npm run securit
 - **Older backups:** they still open with the lost key. If it could be found, treat them as exposed and destroy them.
 - **If both are lost:** if **both** the recovery key and the server wrapping key are lost, the encrypted archive cannot be recovered.
 
-**Encrypted storage (F10.5 to F10.7): nothing to operate yet.**
+**Encrypted storage (F10.5 to F10.8): nothing to operate yet.**
 
 - Migration 0020 adds the empty encrypted columns and the migration state. 0021 makes the database refuse any write that would let a plaintext value and its encrypted copy disagree. 0022 does the same for the keyed lookup hashes.
 - With encryption off (`plaintext`, the default and the only state in use), the application writes no copies and needs no key.
@@ -98,6 +98,13 @@ All of these run **on the server**, in an interactive terminal: `npm run securit
 - **If requests fail with `encryption_unavailable` (503):** encryption is on, but the wrapping key is missing or the keys do not load. Nothing was saved.
   - Restore `CONTENT_WRAP_KEYS` and check the keys with `security:recovery-key status`.
   - Never turn the rules off to get writes through.
+- **Read errors (F10.8).** Only once a database is `verified`, which none is: reads then come from the encrypted copies and fail closed.
+  - **`encryption_integrity_error` (500):** a stored copy failed its check. Nothing was shown.
+    - Do not retry repeatedly.
+    - Run `security:recovery-key status`, then verify the backfill (`verifyBackfill`) to find the row ids.
+    - Never switch reads back to plaintext by editing the state by hand.
+  - **`record_changed` (409):** the record changed while it was being read; retrying is safe.
+  - **Memory page note "covered only your most recent memories":** an encrypted search reached its limits. Narrow the search.
 - If `encryption_state` is ever not `plaintext` on a real database, treat it as unexpected and stop. Rolling back clears only the encrypted copies; plaintext is never touched.
 
 ## 6a. An action needs reconciliation (F9)

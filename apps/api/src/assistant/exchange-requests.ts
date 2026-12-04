@@ -15,6 +15,7 @@
 // The request row is completed in the same atomic batch that stores the messages (conversations.appendExchange).
 // Rows hold ids, hashes, status and counts only: never message text.
 import { respondResponseSchema, type RespondResponse } from '@assistant/shared';
+import { readerFor } from '../crypto/encrypted-read';
 import type { Database } from '../db/types';
 import { AppError } from '../errors';
 import { sha256Hex } from './layers';
@@ -99,10 +100,10 @@ export async function claimLost(db: Database, userId: string, request: ClaimedRe
  * deleted since, there is nothing to replay: 404, exactly as for any missing conversation.
  */
 export async function replayCompleted(db: Database, userId: string, row: RequestRow): Promise<RespondResponse> {
-  const messages = await db.all<{ id: string; seq: number; content: string; metadata: string }>(
+  const messages = await (await readerFor(db, userId)).open('messages', await db.all<{ id: string; seq: number; content: string; metadata: string }>(
     'SELECT id, seq, content, metadata FROM messages WHERE id IN (?, ?) AND user_id = ?',
     [row.user_message_id ?? '', row.reply_message_id ?? '', userId],
-  );
+  ));
   const reply = messages.find((m) => m.id === row.reply_message_id);
   const user = messages.find((m) => m.id === row.user_message_id);
   if (!reply || !user || !row.conversation_id) throw AppError.notFound('Conversation not found.');

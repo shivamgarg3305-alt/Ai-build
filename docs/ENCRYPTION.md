@@ -255,17 +255,96 @@ No path was left partially protected. Rows that only change unencrypted columns 
 - 25 mutants of the F10.7 safeguards are each caught. They cover the sealer, the backfill guards and re-keying, the canonical check, rotation candidates, readiness and owner checks, the empty-content case, every write path, the 0022 rules and the three exemptions, rollback, restart and verification.
 - The whole-suite sweep (F10.6) under 0021 and 0022 found no application write refused. Every refusal came from raw test SQL.
 
+**F10.8 (implemented): the encrypted read path.** **Encryption remains off** (no database is `verified`), so today every read is still served from plaintext, exactly as before. When a database is `verified`, every application read of an encrypted field is served from its copy, with no plaintext fallback.
+
+*When reads switch (sections 13.5 to 13.7):*
+- Reads come from the copies **exactly when `encryption_state` is `verified`.** Every value then has its copy and keyed hashes, and 0021 and 0022 keep every later write that way.
+- In `plaintext` and `backfilling` states nothing changes: no key is loaded and no query is added.
+- Rollback (13.6) returns to plaintext reads.
+- After commit (13.7) the copies are the only form. Commit is not built.
+
+*How a read is served (`src/crypto/encrypted-read.ts`, `readerFor`):*
+- After the application's own query (unchanged, ordered and filtered by readable columns), the rows' copies are read in **one batched query** by id. Each copy is decrypted with the owner's current key ring under its full binding: table, column, row, owner and record version (associated data and authentication tag).
+- **Fail closed, with no response content and no log of values:**
+
+| Condition | Response |
+|---|---|
+| Keys not configured or not loadable | `503 encryption_unavailable` |
+| Malformed copy, failed tag, a copy under a key version not held, a row of another owner, or a non-empty value without its copy | `500 encryption_integrity_error` |
+| Row changed or vanished between the read and the copy read (a versioned row's version moved) | `409 record_changed`; nothing shown, a retry is safe |
+
+- **Empty values:** a NULL copy means the value is empty; the plaintext column only says which empty form (NULL or `''`). The commit stage must define this without plaintext.
+- **Keys:** the owner's key hierarchy is loaded once and reused while the owner's key-version rows are unchanged (a fingerprint). A rotation reloads and re-checks it. Older key versions keep decrypting (tested across a DK rotation).
+
+*Read paths now served from the copies when verified (every one in the application):*
+
+| Area | Reads |
+|---|---|
+| Account | `/auth/me`; the password check's account; the owner email (throttle protection); sessions and trusted-device labels |
+| Conversations | list, current, single; message pages and delta sync; history for the model; request replay |
+| Settings | preferences, personality and notification settings |
+| Memory | detail, versions, list, export, correction inputs; the timeline's memory items and sources |
+| Life graph | entities, versions, links, endpoint titles, related decisions, timeline, export |
+| Integrations | connection (the credential reference withdrawn on disconnect), records list and detail, the memory made from a record |
+| Actions | action detail and list (payload, summary, purpose, result) and execution; the operator plan's and sandbox's titles |
+
+*Lookups (F10.7, only where it supports them):*
+- Sign-in matches the email through the owner's keyed lookup.
+- Memory duplicate and conflict detection, and recall's "same subject and attribute", use the keyed hashes.
+- The import's identity and "unchanged" checks use the keyed hashes.
+- All return exactly the plaintext answers.
+
+*Search: decrypt-and-match in memory (section 7):*
+- **Which searches:** memory list search (with or without history), life entity search, memory and life recall, and life duplicate flagging.
+- **How:**
+  - Candidates are narrowed and ordered by readable columns only, exactly as the SQL they replace.
+  - They are read in **bounded batches** (`LIMIT`/`OFFSET`, 200 per batch), decrypted for the request, then dropped.
+  - Matching follows the replaced SQL exactly: every word (or, for recall, any word), as a substring, folding case for ASCII only as SQLite's `LIKE` and `lower()` do.
+  - The search text is derived from the decrypted content (`normalise`, `lifeSearchText`); `search_text` is never read.
+- **Bounds:** at most 5,000 candidates and 1 second per search.
+  - Past either, with candidates left, the memory and life lists return `limited: true`, and the Memory page says so ("covered only your most recent memories").
+  - The flag is absent otherwise, so responses are unchanged when nothing is limited.
+- **Verification guard:** a row whose stored `search_text` is not the one derived from its content blocks `verified`, so encrypted reads can never search differently. For example, a memory from before migration 0014 has `lower(content)`.
+
+*Verified (synthetic data):*
+- **Equivalence:** 40 read endpoints and searches (including exports and ASCII and non-ASCII history probes) plus both recalls answer **identically** before and after the switch, and again after rollback.
+- **Reads really come from the copies:**
+  - With every text copy rewritten to a marked value, no original plaintext appears in any response.
+  - With the plaintext columns poisoned (copies keeping the true values), every answer is unchanged.
+- **No plaintext predicates:** while encrypted, no query filters or matches on a plaintext value.
+- **Fail-closed cases:** damaged, moved, wrong-version, wrong-owner, unknown-key and missing copies; missing and wrong wrapping keys (reads and sign-in refused).
+- **Search behaviour:** bounded batches, the limited flag and its exact boundary, interruption mid-search (nothing written or shown).
+- **Unchanged behaviour:** sign-in in any case; permissions and recent re-authentication; no plaintext, copy or key material in logs or audit entries; reads never write.
+- **Whole-suite sweep:** with every read encrypted (`EVIE_DUAL_WRITE_SWEEP=verified`), all 624 tests that do not seed rows with raw SQL pass unchanged.
+- **Mutation testing:** 30 mutants of the reader, scan bounds, lookups, every path's fallback, the key cache and the search-text guard are each caught.
+
+*Limitations (not verified, or deliberately not done):*
+- **Cloudflare Workers and D1 are not verified.**
+  - Decrypting up to 5,000 candidates per search fits easily on Node.
+  - On Workers it may exceed the CPU limit (section 7).
+  - The life search and life recall also read each candidate's current version with its own query.
+- **Paging and recall:**
+  - Candidate paging is `OFFSET`-based within one request; a concurrent write during a search can shift a page.
+  - Recall (model context) has no visible `limited` note. Past its bounds it uses the newest candidates, which is best-effort context, not a result list.
+- **Key handling:**
+  - The key cache holds non-extractable key objects in process memory.
+  - A changed `CONTENT_WRAP_KEYS` needs a restart.
+- **Life search has no web search box**, so its `limited` flag is API-only.
+
 **Still not done:**
 
-- **no existing record is encrypted or hashed**, and no data is migrated: the backfill exists but has not been run;
-- the application reads only plaintext, and answers every lookup and search from it; nothing reads a copy or a keyed hash;
-- encrypted free-text search, the deferred keyed hashes, encrypted exports, the deletion journal, and the commit and purge steps are not built;
+- **encryption is off and no existing record is encrypted or hashed**: no backfill has been run and no data is migrated, so the encrypted read path is not in use on any real database;
+- encrypted exports, the deferred keyed hashes, the deletion journal, and the commit and purge steps are not built;
 - with encryption off (the only state used), the application behaves exactly as before.
 
 Workers and D1 behaviour is **not** verified (the tests run on Node with SQLite).
 
 - Personal content is still stored in plaintext. EVIE stays on **synthetic data only** until the implementation stages below are complete and verified.
-- Only the foundations above (F10.1 to F10.7) are built. F10.7 implements the lookup part of stage 2 (not the replacement of the unkeyed hashes); F10.6 the dual-write part of stage 3; stages 4 to 9 below are not built.
+- Only the foundations above (F10.1 to F10.8) are built:
+  - F10.7: the lookup part of stage 2 (not the replacement of the unkeyed hashes);
+  - F10.6 and F10.8: stage 3 (dual-write and reading both forms);
+  - F10.8: stage 4 (decrypt-and-match search with its limits).
+  - Stages 5 to 9 below are not built.
 - Keys exist only where an owner has run the setup ceremony. The tests use synthetic keys only.
 - The schema has gained the key tables (0018, 0019), the encrypted columns and migration state (0020), the dual-write rules (0021) and the keyed-hash rules (0022). No existing column has changed. Nine existing rules were re-created (0020, 0022), each with its original condition verbatim; only updates that touch nothing but the new encrypted-copy and keyed-hash columns are let through.
 

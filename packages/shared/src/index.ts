@@ -658,7 +658,8 @@ export const memorySchema = z.object({
 export type MemoryInfo = z.infer<typeof memorySchema>;
 export const memoryDetailSchema = memorySchema.extend({ versions: z.array(memoryVersionSchema) });
 export type MemoryDetail = z.infer<typeof memoryDetailSchema>;
-export const memoriesResponseSchema = z.object({ memories: z.array(memorySchema) });
+/** `limited` (F10.8): an encrypted search stopped at its bounds (ENCRYPTION.md section 7); absent otherwise. */
+export const memoriesResponseSchema = z.object({ memories: z.array(memorySchema), limited: z.boolean().optional() });
 export const memoryResponseSchema = z.object({ memory: memoryDetailSchema, conflicts: z.array(z.string()).optional() });
 
 /** Strict: the owner states a memory. Evidence defaults to owner_stated / high with the owner as the source. */
@@ -882,7 +883,7 @@ export const timelineResponseSchema = z.object({
 });
 export type TimelineResponse = z.infer<typeof timelineResponseSchema>;
 
-export const lifeEntitiesResponseSchema = z.object({ entities: z.array(lifeEntitySchema) });
+export const lifeEntitiesResponseSchema = z.object({ entities: z.array(lifeEntitySchema), limited: z.boolean().optional() });
 export const lifeEntityResponseSchema = z.object({ entity: lifeEntityDetailSchema, possibleDuplicates: z.array(z.string()).optional() });
 export const lifeLinkResponseSchema = z.object({ link: lifeLinkSchema });
 

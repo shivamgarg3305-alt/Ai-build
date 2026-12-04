@@ -1,6 +1,7 @@
 import type { SessionInfo } from '@assistant/shared';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { AuthContext } from '../app-env';
+import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { SessionKey, SessionPolicy } from '../env';
 import { withAuditChain } from './audit';
@@ -204,7 +205,7 @@ async function rotationInsert(
 ): Promise<SqlStatement> {
   // F10.6: the copied device label gets its own encrypted copy, bound to the NEW row; the INSERT copies the label only
   // if it is still the one that was sealed (a label never changes, so this only ever fails on a vanished row).
-  const label = (await db.first<{ device_label: string | null }>('SELECT device_label FROM sessions WHERE id = ? AND user_id = ?', [old.sessionId, old.userId]))?.device_label ?? null;
+  const label = (await (await readerFor(db, old.userId)).openOne('sessions', await db.first<{ id: string; device_label: string | null }>('SELECT id, device_label FROM sessions WHERE id = ? AND user_id = ?', [old.sessionId, old.userId])))?.device_label ?? null;
   const labelCt = await (await sealerFor(db, old.userId)).seal('sessions', 'device_label', { rowId: sessionId }, label);
   return {
     sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id, device_label_ct)
@@ -321,10 +322,10 @@ export async function changePasswordAtomically(
 
 /** The owner's active sessions (expired or idle ones are not listed), newest use first. */
 export async function listSessions(db: Database, userId: string, currentSessionId: string, now: Date, policy: SessionPolicy): Promise<SessionInfo[]> {
-  const rows = await db.all<{ id: string; created_at: string; last_seen_at: string | null; expires_at: string; device_label: string | null }>(
+  const rows = await (await readerFor(db, userId)).open('sessions', await db.all<{ id: string; created_at: string; last_seen_at: string | null; expires_at: string; device_label: string | null }>(
     'SELECT id, created_at, last_seen_at, expires_at, device_label FROM sessions WHERE user_id = ?',
     [userId],
-  );
+  ));
   const t = now.getTime();
   return rows
     .filter((r) => effectiveExpiryMs(r, policy) > t && lastSeenMs(r) + policy.idleMs > t)

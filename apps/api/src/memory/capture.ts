@@ -25,6 +25,8 @@ import type { Database } from '../db/types';
 import type { Logger } from '../logger';
 import { AppError } from '../errors';
 import { recallLife } from '../life/recall';
+import { likeContains, readerFor, scan } from '../crypto/encrypted-read';
+import { lookupActiveMemoriesByKey } from '../crypto/keyed-lookup';
 import { createMemory, normalise, type VaultContext } from './vault';
 
 export interface Candidate {
@@ -160,12 +162,27 @@ export async function retrieveForMessage(db: Database, userId: string, message: 
   if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [], lifeIds: [] };
   const words = tokens(ownWords(message));
   if (words.length === 0) return { permitted: true, lines: [], memoryIds: [], lifeIds: [] };
-  const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
-  const rows = await db.all<ActiveRow>(
-    `SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories
-     WHERE user_id = ? AND status = 'active' AND excluded = 0 AND (${like.join(' OR ')}) ORDER BY updated_at DESC LIMIT 200`,
-    [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
-  );
+  const reader = await readerFor(db, userId);
+  const columns = 'id, kind, content, subject, attribute, search_text, updated_at, version';
+  let rows: ActiveRow[];
+  if (reader.encrypted) {
+    // F10.8 decrypt-and-match: the newest 200 active memories containing any word (ASCII-case-insensitive, as LIKE),
+    // with the search text derived from the decrypted content (never the plaintext column).
+    const found = await scan(
+      (offset, n) => db.all<ActiveRow>(`SELECT ${columns} FROM memories WHERE user_id = ? AND status = 'active' AND excluded = 0 ORDER BY updated_at DESC LIMIT ? OFFSET ?`, [userId, n, offset]),
+      async (batch) =>
+        (await reader.open('memories', batch)).map((m) => ({ ...m, search_text: normalise(m.content) })).filter((m) => words.some((w) => likeContains(m.search_text, w))),
+      200,
+    );
+    rows = found.rows;
+  } else {
+    const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
+    rows = await db.all<ActiveRow>(
+      `SELECT ${columns} FROM memories
+       WHERE user_id = ? AND status = 'active' AND excluded = 0 AND (${like.join(' OR ')}) ORDER BY updated_at DESC LIMIT 200`,
+      [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
+    );
+  }
   const scored = rows
     .map((r) => ({ row: r, score: words.filter((w) => r.search_text.includes(w)).length }))
     .filter((s) => s.score > 0)
@@ -177,15 +194,23 @@ export async function retrieveForMessage(db: Database, userId: string, message: 
   const related: ActiveRow[] = [];
   for (const key of keys) {
     const [subject, attribute] = key.split('\u0000');
-    related.push(...(await db.all<ActiveRow>("SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories WHERE user_id = ? AND status = 'active' AND excluded = 0 AND subject = ? AND attribute = ?", [userId, subject!, attribute!])));
+    if (reader.encrypted) {
+      // F10.8: the keyed subject and attribute hashes (F10.7), then the rows from their copies.
+      const ids = await lookupActiveMemoriesByKey(db, await reader.keys(), userId, subject!, attribute!);
+      const found = ids.length === 0 ? [] : await db.all<ActiveRow>(`SELECT ${columns} FROM memories WHERE user_id = ? AND id IN (${ids.map(() => '?').join(', ')})`, [userId, ...ids]);
+      found.sort((x, y) => ids.indexOf(x.id) - ids.indexOf(y.id)); // rowid order, as the plaintext query returns them
+      related.push(...(await reader.open('memories', found)).map((m) => ({ ...m, search_text: normalise(m.content) })));
+    } else {
+      related.push(...(await db.all<ActiveRow>("SELECT id, kind, content, subject, attribute, search_text, updated_at, version FROM memories WHERE user_id = ? AND status = 'active' AND excluded = 0 AND subject = ? AND attribute = ?", [userId, subject!, attribute!])));
+    }
   }
   const all = [...new Map([...scored, ...related].map((r) => [r.id, r])).values()];
   const versions = new Map<string, CurrentVersionRow>();
   for (const r of all) {
-    const v = await db.first<CurrentVersionRow>(
-      'SELECT memory_id, evidence_kind, confidence, source_type, source_ref, basis, event_time, event_precision, recorded_at FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version = ?',
+    const v = await reader.openOne('memory_versions', await db.first<CurrentVersionRow & { id: string }>(
+      'SELECT id, memory_id, evidence_kind, confidence, source_type, source_ref, basis, event_time, event_precision, recorded_at FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version = ?',
       [r.id, userId, r.version],
-    );
+    ));
     if (v) versions.set(r.id, v);
   }
   const claimOf = (r: ActiveRow): Claim | null => {

@@ -355,13 +355,17 @@ export interface MemoryQuery {
   status?: string;
 }
 
-export const fetchMemories = async (query: MemoryQuery = {}, signal?: AbortSignal): Promise<MemoryInfo[]> => {
+export const fetchMemories = async (query: MemoryQuery = {}, signal?: AbortSignal): Promise<MemoryInfo[]> => (await searchMemories(query, signal)).memories;
+
+/** The memory list with its search bound: `limited` when the server's encrypted search stopped at its limits (F10.8). */
+export const searchMemories = async (query: MemoryQuery = {}, signal?: AbortSignal): Promise<{ memories: MemoryInfo[]; limited: boolean }> => {
   const params = new URLSearchParams();
   if (query.q) params.set('q', query.q);
   if (query.category) params.set('category', query.category);
   if (query.status) params.set('status', query.status);
   const qs = params.toString();
-  return (await apiRequest(`/memories${qs ? `?${qs}` : ''}`, { schema: memoriesResponseSchema, signal })).memories;
+  const res = await apiRequest(`/memories${qs ? `?${qs}` : ''}`, { schema: memoriesResponseSchema, signal });
+  return { memories: res.memories, limited: res.limited === true };
 };
 export const fetchMemory = async (id: string, signal?: AbortSignal): Promise<MemoryDetail> =>
   (await apiRequest(`/memories/${encodeURIComponent(id)}`, { schema: memoryResponseSchema, signal })).memory;

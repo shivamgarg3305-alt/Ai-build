@@ -10,7 +10,7 @@ import {
   createMemory,
   deleteMemory,
   exportMemories,
-  fetchMemories,
+  searchMemories,
   fetchMemory,
   rejectMemory,
   setMemoryExcluded,
@@ -43,6 +43,7 @@ function provenance(m: MemoryInfo): string {
 export function MemoryPage() {
   const flow = useSensitiveAction();
   const [memories, setMemories] = useState<MemoryInfo[] | null>(null);
+  const [limited, setLimited] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [q, setQ] = useState('');
   const [category, setCategory] = useState<MemoryCategory | ''>('');
@@ -57,8 +58,12 @@ export function MemoryPage() {
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
-    fetchMemories({ q, category }, controller.signal)
-      .then((list) => !controller.signal.aborted && setMemories(list))
+    searchMemories({ q, category }, controller.signal)
+      .then((result) => {
+        if (controller.signal.aborted) return;
+        setMemories(result.memories);
+        setLimited(result.limited);
+      })
       .catch((e: unknown) => !controller.signal.aborted && setError(e instanceof ApiError ? e.message : 'Something went wrong.'));
     return () => controller.abort();
   }, [q, category, attempt]);
@@ -165,6 +170,12 @@ export function MemoryPage() {
           ) : null}
 
           <div className="panel">
+            {limited ? (
+              // F10.8 (ENCRYPTION.md section 7): an encrypted search is bounded; say so rather than truncate silently.
+              <p className="hint" role="status">
+                This search covered only your most recent memories (it reached its search limit). Narrow it to find older ones.
+              </p>
+            ) : null}
             {stored.length === 0 ? (
               <StatePanel title={q || category ? 'No memories match' : 'Nothing remembered yet'} description={q || category ? 'Try another search or category.' : 'Add a memory above. EVIE can also suggest memories from your conversations if you allow it in Settings.'} />
             ) : (

@@ -1,5 +1,7 @@
 import type { PublicUser } from '@assistant/shared';
 import { sealerFor } from '../crypto/dual-write';
+import { readerFor, readModeIsEncrypted } from '../crypto/encrypted-read';
+import { lookupUserByEmail } from '../crypto/keyed-lookup';
 import type { Database } from '../db/types';
 
 interface UserRow {
@@ -51,19 +53,31 @@ export async function registerOwner(
 }
 
 export async function findPasswordHash(db: Database, userId: string): Promise<{ email: string; passwordHash: string } | null> {
-  const row = await db.first<{ email: string; password_hash: string }>('SELECT email, password_hash FROM users WHERE id = ?', [userId]);
+  const row = await (await readerFor(db, userId)).openOne('users', await db.first<{ id: string; email: string; password_hash: string }>('SELECT id, email, password_hash FROM users WHERE id = ?', [userId]));
   return row ? { email: row.email, passwordHash: row.password_hash } : null;
 }
 
+/**
+ * Sign-in lookup. While encrypted reads are on (F10.8), the email is matched through the owner's keyed lookup hash
+ * (F10.7: the same canonical form and outcome as `email = ? COLLATE NOCASE`), and the row is read from its copies.
+ */
 export async function findUserByEmail(
   db: Database,
   email: string,
 ): Promise<(PublicUser & { passwordHash: string }) | null> {
+  if (await readModeIsEncrypted(db)) {
+    const owner = await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1');
+    if (!owner) return null;
+    const reader = await readerFor(db, owner.user_id);
+    const id = await lookupUserByEmail(db, await reader.keys(), email);
+    const row = id ? await reader.openOne('users', await db.first<UserRow>('SELECT * FROM users WHERE id = ?', [id])) : null;
+    return row ? { ...toPublic(row), passwordHash: row.password_hash } : null;
+  }
   const row = await db.first<UserRow>('SELECT * FROM users WHERE email = ?', [email]);
   return row ? { ...toPublic(row), passwordHash: row.password_hash } : null;
 }
 
 export async function findUserById(db: Database, id: string): Promise<PublicUser | null> {
-  const row = await db.first<UserRow>('SELECT * FROM users WHERE id = ?', [id]);
+  const row = await (await readerFor(db, id)).openOne('users', await db.first<UserRow>('SELECT * FROM users WHERE id = ?', [id]));
   return row ? toPublic(row) : null;
 }

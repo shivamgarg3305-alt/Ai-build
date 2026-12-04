@@ -38,6 +38,8 @@ import type {
 import { attribution, claimSchema, type Confidence, type KnowledgeKind } from '../assistant/evidence';
 import { withAuditChain } from '../auth/audit';
 import { sealerFor, type Sealer } from '../crypto/dual-write';
+import { asciiLower, likeContains, readerFor, scan } from '../crypto/encrypted-read';
+import { lifeSearchText } from '../crypto/search-text';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import { AppError } from '../errors';
 import { normalise, type VaultContext } from '../memory/vault';
@@ -279,17 +281,20 @@ async function audited(ctx: LifeContext, table: 'life_entities' | 'life_links', 
 
 // ---- entities -----------------------------------------------------------------------------------------------------
 
+// F10.8: every read of an encrypted field goes through the reader (the copies while encrypted reads are on).
 async function loadEntity(db: Database, userId: string, id: string): Promise<EntityRow> {
-  const row = await db.first<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE id = ? AND user_id = ?`, [id, userId]);
+  const row = await (await readerFor(db, userId)).openOne('life_entities', await db.first<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE id = ? AND user_id = ?`, [id, userId]));
   if (!row) throw notFound();
   return row;
 }
 
 async function versionsOf(db: Database, userId: string, id: string): Promise<VersionRow[]> {
-  return db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [id, userId]);
+  return (await readerFor(db, userId)).open('life_entity_versions', await db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [id, userId]));
 }
 
-const parseDetails = (raw: string): LifeDetails => {
+const openLinks = async (db: Database, userId: string, rows: LinkRow[]) => (await readerFor(db, userId)).open('life_links', rows);
+
+export const parseDetails = (raw: string): LifeDetails => {
   try {
     return JSON.parse(raw) as LifeDetails;
   } catch {
@@ -317,7 +322,7 @@ function withDefaults(type: LifeEntityType, d: LifeDetails): LifeDetails {
   return d;
 }
 
-const searchTextOf = (title: string, d: LifeDetails) => normalise([title, d.description, d.context, d.chosen, d.reasoning, d.actualOutcome, d.lessons, ...(d.options ?? [])].filter(Boolean).join(' '));
+const searchTextOf = lifeSearchText; // (crypto/search-text since F10.8, unchanged)
 
 /**
  * The integrity rules for a new snapshot: no invented progress, no completion without evidence, the state fields only
@@ -379,6 +384,24 @@ export interface CreateEntityInput {
   evidence: LifeEvidence;
 }
 
+/**
+ * Live entities of this type whose title equals this one ignoring ASCII case (`lower(title) = ?`). F10.8: while
+ * encrypted reads are on, decrypt-and-match over the same candidates (section 7: life titles have no keyed hash).
+ */
+async function possibleDuplicates(ctx: LifeContext, type: string, title: string): Promise<{ id: string }[]> {
+  const reader = await readerFor(ctx.db, ctx.userId);
+  if (!reader.encrypted) {
+    return ctx.db.all<{ id: string }>("SELECT id FROM life_entities WHERE user_id = ? AND type = ? AND lower(title) = ? AND status <> 'deleted'", [ctx.userId, type, title.toLowerCase()]);
+  }
+  const wanted = title.toLowerCase();
+  const found = await scan(
+    (offset, n) => ctx.db.all<{ id: string; title: string }>("SELECT id, title FROM life_entities WHERE user_id = ? AND type = ? AND status <> 'deleted' ORDER BY rowid LIMIT ? OFFSET ?", [ctx.userId, type, n, offset]),
+    async (batch) => (await reader.open('life_entities', batch)).filter((e) => asciiLower(e.title) === wanted),
+    Number.MAX_SAFE_INTEGER,
+  );
+  return found.rows.map((e) => ({ id: e.id }));
+}
+
 /** Records a new life entity (owner only). Possible duplicates (same type and title) are flagged, not refused. */
 export async function createEntity(ctx: LifeContext, input: CreateEntityInput): Promise<{ entity: LifeEntityDetail; possibleDuplicates: string[] }> {
   const title = input.title.trim();
@@ -389,10 +412,7 @@ export async function createEntity(ctx: LifeContext, input: CreateEntityInput): 
   validateEvidence(title, input.evidence, input.effectiveTime ?? null, ts);
   await assertBasis(ctx.db, ctx.userId, input.evidence.basis);
   checkTransition(input.type, 'created', null, details, note, input.evidence);
-  const duplicates = await ctx.db.all<{ id: string }>(
-    "SELECT id FROM life_entities WHERE user_id = ? AND type = ? AND lower(title) = ? AND status <> 'deleted'",
-    [ctx.userId, input.type, title.toLowerCase()],
-  );
+  const duplicates = await possibleDuplicates(ctx, input.type, title);
   const id = crypto.randomUUID();
   // F10.6 dual-write: the entity's title (version 1) and version 1's fields.
   const sealer = await sealerFor(ctx.db, ctx.userId);
@@ -612,10 +632,10 @@ export async function getEntity(ctx: Reader, id: string, asOf?: string): Promise
   const row = await loadEntity(ctx.db, ctx.userId, id);
   const versions = await versionsOf(ctx.db, ctx.userId, id);
   const states = statesOf(versions);
-  const linkRows = await ctx.db.all<LinkRow>(
+  const linkRows = await openLinks(ctx.db, ctx.userId, await ctx.db.all<LinkRow>(
     `SELECT ${LINK_COLUMNS} FROM life_links WHERE user_id = ? AND status <> 'deleted' AND ((from_kind = 'entity' AND from_id = ?) OR (to_kind = 'entity' AND to_id = ?)) ORDER BY created_at, rowid`,
     [ctx.userId, id, id],
-  );
+  ));
   const links: LifeLinkInfo[] = [];
   for (const l of linkRows) links.push(await linkInfo(ctx, l));
   return {
@@ -639,6 +659,12 @@ export interface EntityFilters {
 const likeTerms = (q: string) => normalise(q).split(' ').filter(Boolean).slice(0, 8).map((t) => `%${t.replace(/[\\%_]/g, (c) => `\\${c}`)}%`);
 
 export async function listEntities(ctx: Reader, filters: EntityFilters): Promise<LifeEntityInfo[]> {
+  return (await searchEntities(ctx, filters)).entities;
+}
+
+/** listEntities with its search bound (`limited`: an encrypted search stopped at the section 7 limits). */
+export async function searchEntities(ctx: Reader, filters: EntityFilters): Promise<{ entities: LifeEntityInfo[]; limited: boolean }> {
+  const reader = await readerFor(ctx.db, ctx.userId);
   const where = ['e.user_id = ?'];
   const params: SqlValue[] = [ctx.userId];
   const statuses = filters.status ?? [...LIVE];
@@ -648,22 +674,40 @@ export async function listEntities(ctx: Reader, filters: EntityFilters): Promise
     where.push(`e.type IN (${filters.type.map(() => '?').join(', ')})`);
     params.push(...filters.type);
   }
-  for (const t of likeTerms(filters.q ?? '')) {
+  for (const t of reader.encrypted ? [] : likeTerms(filters.q ?? '')) {
     where.push("e.search_text LIKE ? ESCAPE '\\'");
     params.push(t);
   }
   if (filters.excluded === 'only') where.push('e.excluded = 1');
   if (filters.excluded === 'hide') where.push('e.excluded = 0');
-  const rows = await ctx.db.all<EntityRow & { v_id: string | null }>(
-    `SELECT ${ENTITY_COLUMNS.split(', ').map((c) => `e.${c}`).join(', ')} FROM life_entities e WHERE ${where.join(' AND ')} ORDER BY e.updated_at DESC, e.rowid DESC LIMIT ?`,
-    [...params, Math.min(Math.max(filters.limit ?? 200, 1), 500)],
-  );
-  const out: LifeEntityInfo[] = [];
-  for (const r of rows) {
-    const v = await ctx.db.first<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? AND version = ?`, [r.id, ctx.userId, r.version]);
-    out.push(entityInfo(r, v ?? undefined));
+  const limit = Math.min(Math.max(filters.limit ?? 200, 1), 500);
+  const select = `SELECT ${ENTITY_COLUMNS.split(', ').map((c) => `e.${c}`).join(', ')} FROM life_entities e WHERE ${where.join(' AND ')} ORDER BY e.updated_at DESC, e.rowid DESC`;
+  const current = async (rows: EntityRow[]) => {
+    const out: [EntityRow, VersionRow | undefined][] = [];
+    for (const r of rows) {
+      const v = await reader.openOne('life_entity_versions', await ctx.db.first<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? AND version = ?`, [r.id, ctx.userId, r.version]));
+      out.push([r, v ?? undefined]);
+    }
+    return out;
+  };
+  if (!reader.encrypted) {
+    const rows = await ctx.db.all<EntityRow>(`${select} LIMIT ?`, [...params, limit]);
+    return { entities: (await current(rows)).map(([r, v]) => entityInfo(r, v)), limited: false };
   }
-  return out;
+  // F10.8 decrypt-and-match: every word in the search text derived from the decrypted title and current details
+  // (= search_text, which verifyBackfill guarantees), ASCII-case-insensitively as LIKE.
+  const words = normalise(filters.q ?? '').split(' ').filter(Boolean).slice(0, 8);
+  const found = await scan(
+    (offset, n) => ctx.db.all<EntityRow>(`${select} LIMIT ? OFFSET ?`, [...params, n, offset]),
+    async (batch) =>
+      (await current(await reader.open('life_entities', batch))).filter(([r, v]) => {
+        if (words.length === 0) return true;
+        const text = v ? lifeSearchText(r.title, parseDetails(v.details)) : '';
+        return words.every((w) => likeContains(text, w));
+      }),
+    limit,
+  );
+  return { entities: found.rows.map(([r, v]) => entityInfo(r, v)), limited: found.limited };
 }
 
 // ---- links --------------------------------------------------------------------------------------------------------
@@ -692,11 +736,12 @@ function checkRelation(relation: LifeRelation, fromType: string, toType: string)
 }
 
 async function endpointInfo(db: Database, userId: string, kind: 'entity' | 'memory', id: string) {
+  const reader = await readerFor(db, userId);
   if (kind === 'entity') {
-    const r = await db.first<{ title: string; type: string; status: string }>('SELECT title, type, status FROM life_entities WHERE id = ? AND user_id = ?', [id, userId]);
+    const r = await reader.openOne('life_entities', await db.first<{ id: string; title: string; type: string; status: string }>('SELECT id, title, type, status FROM life_entities WHERE id = ? AND user_id = ?', [id, userId]));
     return { kind, id, title: r?.title ?? '', type: r?.type ?? 'unknown', status: r?.status ?? 'deleted' };
   }
-  const r = await db.first<{ content: string; kind: string; status: string }>('SELECT content, kind, status FROM memories WHERE id = ? AND user_id = ?', [id, userId]);
+  const r = await reader.openOne('memories', await db.first<{ id: string; content: string; kind: string; status: string }>('SELECT id, content, kind, status FROM memories WHERE id = ? AND user_id = ?', [id, userId]));
   return { kind, id, title: r?.content ?? '', type: r ? `memory (${r.kind})` : 'memory', status: r?.status ?? 'deleted' };
 }
 
@@ -761,7 +806,7 @@ export async function linkInfo(ctx: Reader, l: LinkRow): Promise<LifeLinkInfo> {
 }
 
 async function loadLink(db: Database, userId: string, id: string): Promise<LinkRow> {
-  const row = await db.first<LinkRow>(`SELECT ${LINK_COLUMNS} FROM life_links WHERE id = ? AND user_id = ?`, [id, userId]);
+  const row = await (await readerFor(db, userId)).openOne('life_links', await db.first<LinkRow>(`SELECT ${LINK_COLUMNS} FROM life_links WHERE id = ? AND user_id = ?`, [id, userId]));
   if (!row) throw linkNotFound();
   return row;
 }
@@ -874,7 +919,7 @@ const wordsOf = (text: string) => new Set(normalise(text).split(/[^a-z0-9']+/).f
  * The reason says only what they share: it never claims that one decision caused another or caused an outcome.
  */
 async function relatedDecisions(ctx: Reader, row: EntityRow, links: readonly LinkRow[]): Promise<LifeEntityDetail['relatedDecisions']> {
-  const others = await ctx.db.all<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE user_id = ? AND type = 'decision' AND id <> ? AND status IN ('active', 'outdated', 'disputed')`, [ctx.userId, row.id]);
+  const others = await (await readerFor(ctx.db, ctx.userId)).open('life_entities', await ctx.db.all<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE user_id = ? AND type = 'decision' AND id <> ? AND status IN ('active', 'outdated', 'disputed')`, [ctx.userId, row.id]));
   const live = links.filter((l) => LIVE_LINK.includes(l.status));
   const neighbours = (ls: readonly LinkRow[], self: string) => new Set(ls.flatMap((l) => [l.from_id, l.to_id]).filter((x) => x !== self));
   const mine = neighbours(live, row.id);
@@ -933,10 +978,10 @@ export async function timeline(ctx: Reader, filters: TimelineFilters): Promise<T
   const items: (TimelineItem & { _end: string })[] = [];
   const undated: LifeEntityInfo[] = [];
 
-  const rows = await ctx.db.all<EntityRow>(
+  const rows = await (await readerFor(ctx.db, ctx.userId)).open('life_entities', await ctx.db.all<EntityRow>(
     `SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE user_id = ? AND status IN (${statuses.map(() => '?').join(', ')}) ORDER BY created_at, rowid`,
     [ctx.userId, ...statuses],
-  );
+  ));
   for (const row of rows) {
     if (!typeOk(row.type)) continue;
     const versions = await versionsOf(ctx.db, ctx.userId, row.id);
@@ -975,12 +1020,17 @@ export async function timeline(ctx: Reader, filters: TimelineFilters): Promise<T
 
   let unplacedMemories = 0;
   if (filters.memories !== false && typeOk('memory')) {
-    const mems = await ctx.db.all<{ id: string; kind: string; content: string; status: string; excluded: number; version: number; event_time: string | null; event_precision: string | null; recorded_at: string; evidence_kind: KnowledgeKind; confidence: Confidence; source_type: 'owner' | 'document' | 'conversation' | null; source_ref: string | null; basis: string }>(
-      `SELECT m.id, m.kind, m.content, m.status, m.excluded, m.version, v.event_time, v.event_precision, v.recorded_at, v.evidence_kind, v.confidence, v.source_type, v.source_ref, v.basis
+    type MemRow = { id: string; kind: string; content: string; status: string; excluded: number; version: number; v_id: string; event_time: string | null; event_precision: string | null; recorded_at: string; evidence_kind: KnowledgeKind; confidence: Confidence; source_type: 'owner' | 'document' | 'conversation' | null; source_ref: string | null; basis: string };
+    const raw = await ctx.db.all<MemRow>(
+      `SELECT m.id, m.kind, m.content, m.status, m.excluded, m.version, v.id AS v_id, v.event_time, v.event_precision, v.recorded_at, v.evidence_kind, v.confidence, v.source_type, v.source_ref, v.basis
        FROM memories m JOIN memory_versions v ON v.memory_id = m.id AND v.user_id = m.user_id AND v.version = m.version
        WHERE m.user_id = ? AND m.status IN ('active', 'outdated', 'disputed') AND v.event_time IS NOT NULL ORDER BY m.created_at, m.rowid`,
       [ctx.userId],
     );
+    // F10.8: each table's fields through its own binding (the memory's content, the version's source).
+    const reader = await readerFor(ctx.db, ctx.userId);
+    const sources = new Map((await reader.open('memory_versions', raw.map((r) => ({ id: r.v_id, source_ref: r.source_ref })))).map((v) => [v.id, v.source_ref]));
+    const mems = (await reader.open('memories', raw.map(({ source_ref: _s, ...m }) => m))).map((m) => ({ ...m, source_ref: sources.get(m.v_id) ?? null }));
     for (const m of mems) {
       const precision = (m.event_precision ?? 'approximate') as LifeTime['precision'];
       const start = earliest(m.event_time!, precision);
@@ -1033,7 +1083,7 @@ export async function exportLife(ctx: LifeContext): Promise<LifeExport> {
     const detail = await getEntity(ctx, r.id);
     entities.push({ ...detail, links: [], relatedDecisions: [] });
   }
-  const linkRows = await ctx.db.all<LinkRow>(`SELECT ${LINK_COLUMNS} FROM life_links WHERE user_id = ? ORDER BY created_at, rowid`, [ctx.userId]);
+  const linkRows = await openLinks(ctx.db, ctx.userId, await ctx.db.all<LinkRow>(`SELECT ${LINK_COLUMNS} FROM life_links WHERE user_id = ? ORDER BY created_at, rowid`, [ctx.userId]));
   const links: LifeLinkInfo[] = [];
   for (const l of linkRows) links.push(await linkInfo(ctx, l));
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify({ entities, links }))));

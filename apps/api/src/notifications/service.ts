@@ -24,6 +24,7 @@ import {
   type NotificationPriority,
 } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
+import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
@@ -156,7 +157,7 @@ export function quietUntil(now: Date, quiet: NotificationPreferences['quietHours
 // ---- preferences ------------------------------------------------------------------------------------------------
 
 export async function getPreferences(db: Database, userId: string): Promise<{ preferences: NotificationPreferences; version: number }> {
-  const row = await db.first<{ preferences: string; version: number }>('SELECT preferences, version FROM notification_preferences WHERE user_id = ?', [userId]);
+  const row = await (await readerFor(db, userId)).openOne('notification_preferences', await db.first<{ preferences: string; version: number }>('SELECT preferences, version FROM notification_preferences WHERE user_id = ?', [userId]), { id: () => userId });
   if (!row) return { preferences: DEFAULT_PREFERENCES, version: 0 };
   const parsed = notificationPreferencesSchema.safeParse(JSON.parse(row.preferences));
   // A stored value that no longer validates falls back to the defaults (everything shown) rather than hiding things.

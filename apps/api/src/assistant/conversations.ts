@@ -10,6 +10,7 @@
 // authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
 // numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
 import type { StoredMessage } from '@assistant/shared';
+import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement } from '../db/types';
 
@@ -42,30 +43,30 @@ export function titleFrom(message: string): string {
 
 /** The owner's conversation with this id, or null (also when it belongs to someone else). */
 export async function findConversation(db: Database, userId: string, id: string): Promise<ConversationRow | null> {
-  return db.first<ConversationRow>(
+  return (await readerFor(db, userId)).openOne('conversations', await db.first<ConversationRow>(
     `SELECT ${CONVERSATION_COLUMNS} FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL`,
     [id, userId],
-  );
+  ));
 }
 
 /** The owner's most recently active conversation, or null. */
 export async function latestConversation(db: Database, userId: string): Promise<ConversationRow | null> {
-  return db.first<ConversationRow>(
+  return (await readerFor(db, userId)).openOne('conversations', await db.first<ConversationRow>(
     `SELECT ${CONVERSATION_COLUMNS} FROM conversations WHERE user_id = ? AND archived_at IS NULL ORDER BY updated_at DESC, rowid DESC LIMIT 1`,
     [userId],
-  );
+  ));
 }
 
 /** The owner's conversations, most recently active first. */
 export async function listConversations(db: Database, userId: string, limit: number): Promise<ConversationSummary[]> {
-  return db.all<ConversationSummary>(
+  return (await readerFor(db, userId)).open('conversations', await db.all<ConversationSummary>(
     `SELECT c.id, c.title, c.created_at AS createdAt, c.updated_at AS updatedAt,
             (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS messageCount,
             (SELECT COALESCE(MAX(m.seq), 0) FROM messages m WHERE m.conversation_id = c.id AND m.user_id = c.user_id) AS lastSeq
      FROM conversations c WHERE c.user_id = ? AND c.archived_at IS NULL
      ORDER BY c.updated_at DESC, c.rowid DESC LIMIT ?`,
     [userId, limit],
-  );
+  ));
 }
 
 /**
@@ -75,11 +76,11 @@ export async function listConversations(db: Database, userId: string, limit: num
 export async function loadHistory(db: Database, userId: string, conversationId: string, limit: number): Promise<{ total: number; messages: HistoryMessage[] }> {
   const where = "conversation_id = ? AND user_id = ? AND role IN ('user', 'assistant')";
   const total = (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM messages WHERE ${where}`, [conversationId, userId]))?.n ?? 0;
-  const rows = await db.all<HistoryMessage>(
-    `SELECT role, content FROM messages WHERE ${where} ORDER BY seq DESC LIMIT ?`,
+  const rows = await (await readerFor(db, userId)).open('messages', await db.all<HistoryMessage & { id: string }>(
+    `SELECT id, role, content FROM messages WHERE ${where} ORDER BY seq DESC LIMIT ?`,
     [conversationId, userId, limit],
-  );
-  return { total, messages: rows.reverse() };
+  ));
+  return { total, messages: rows.reverse().map(({ role, content }) => ({ role, content })) };
 }
 
 interface MessageRow {
@@ -95,12 +96,12 @@ const toStored = ({ metadata, ...m }: MessageRow): StoredMessage => ({ ...m, com
 
 /** The last `limit` user/assistant messages of the owner's conversation, in sequence order. */
 export async function listMessages(db: Database, userId: string, conversationId: string, limit: number): Promise<StoredMessage[]> {
-  const rows = await db.all<MessageRow>(
+  const rows = await (await readerFor(db, userId)).open('messages', await db.all<MessageRow>(
     `SELECT id, seq, role, content, created_at AS createdAt, metadata FROM messages
      WHERE conversation_id = ? AND user_id = ? AND role IN ('user', 'assistant')
      ORDER BY seq DESC LIMIT ?`,
     [conversationId, userId, limit],
-  );
+  ));
   return rows.reverse().map(toStored);
 }
 
@@ -109,12 +110,12 @@ export async function listMessages(db: Database, userId: string, conversationId:
  * again from the last seq it received. Idempotent and safe to repeat: the same cursor always returns the same messages.
  */
 export async function messagesAfter(db: Database, userId: string, conversationId: string, after: number, limit: number): Promise<{ messages: StoredMessage[]; lastSeq: number; hasMore: boolean }> {
-  const rows = await db.all<MessageRow>(
+  const rows = await (await readerFor(db, userId)).open('messages', await db.all<MessageRow>(
     `SELECT id, seq, role, content, created_at AS createdAt, metadata FROM messages
      WHERE conversation_id = ? AND user_id = ? AND seq > ? AND role IN ('user', 'assistant')
      ORDER BY seq LIMIT ?`,
     [conversationId, userId, after, limit + 1],
-  );
+  ));
   const page = rows.slice(0, limit);
   const lastSeq = (await db.first<{ n: number }>('SELECT COALESCE(MAX(seq), 0) AS n FROM messages WHERE conversation_id = ? AND user_id = ?', [conversationId, userId]))?.n ?? 0;
   return { messages: page.map(toStored), lastSeq, hasMore: rows.length > limit };

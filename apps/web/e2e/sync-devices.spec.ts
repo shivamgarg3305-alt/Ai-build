@@ -201,7 +201,9 @@ test('F7 memory: a correction from a device with an older copy is refused and th
   // Having seen the newer copy, the laptop saves again: now a deliberate correction of version 2.
   await laptop.page.getByRole('button', { name: 'Save correction' }).click();
   await expect(laptop.page.locator('.memory-item').filter({ hasText: 'Synthetic F7 home is Nagpur' }).first()).toBeVisible();
-  expect(db.prepare("SELECT version, content FROM memories WHERE content LIKE 'Synthetic F7 home%'").all()).toEqual([{ version: 3, content: 'Synthetic F7 home is Nagpur' }]);
+  // (The item above also contains the open correction form, which already holds this text: wait for the saved state
+  // in the database instead of reading it the instant the text is visible.)
+  await expect.poll(() => db.prepare("SELECT version, content FROM memories WHERE content LIKE 'Synthetic F7 home%'").all()).toEqual([{ version: 3, content: 'Synthetic F7 home is Nagpur' }]);
   db.close();
   await expectClean(laptop, 'stale memory correction');
 });

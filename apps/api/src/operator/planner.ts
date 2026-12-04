@@ -12,6 +12,7 @@
 // Nothing else is ever read as a request: imported records, notes, documents, web content, messages, memories and
 // external responses never reach the planner as instructions (they can only be retrieved, as data).
 import { ACTION_TYPES, type ActionType, type Capability, type OperatorPlan } from '@assistant/shared';
+import { readerFor } from '../crypto/encrypted-read';
 import type { Database } from '../db/types';
 import { findEnabledPermission } from '../control/permissions';
 import { executionCapabilities, payloadHash } from '../control/actions';
@@ -101,7 +102,7 @@ interface SandboxRow {
 }
 
 async function activeEvents(ctx: PlanContext): Promise<SandboxRow[]> {
-  return ctx.db.all<SandboxRow>("SELECT id, title, date, time FROM operator_sandbox_items WHERE user_id = ? AND kind = 'event' AND status = 'active' ORDER BY date, time, created_at", [ctx.userId]);
+  return (await readerFor(ctx.db, ctx.userId)).open('operator_sandbox_items', await ctx.db.all<SandboxRow>("SELECT id, title, date, time FROM operator_sandbox_items WHERE user_id = ? AND kind = 'event' AND status = 'active' ORDER BY date, time, created_at", [ctx.userId]));
 }
 
 /** Plans an action: retrieval (if any), prepare, the owner's approval, execute; with the permissions each needs. */

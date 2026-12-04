@@ -27,7 +27,49 @@ import { loadServerWrappingKeys, type Wrapper } from './key-wrapping';
  * (JSON.stringify skips symbol keys).
  */
 const CONTENT_KEYS = Symbol.for('evie.contentWrapKeys');
-type KeyedDatabase = Database & { [CONTENT_KEYS]?: { configured: readonly SessionKey[]; imported?: Promise<Wrapper[]> } };
+interface KeyHolder {
+  configured: readonly SessionKey[];
+  imported?: Promise<Wrapper[]>;
+  /** F10.8: the owner's loaded hierarchy, reused while the owner's key versions are unchanged (fingerprint). */
+  loaded?: Map<string, { fingerprint: string; keys: Promise<KeyHierarchy> }>;
+}
+type KeyedDatabase = Database & { [CONTENT_KEYS]?: KeyHolder };
+
+export class OwnerKeysUnavailable extends Error {
+  constructor() {
+    super('encrypted storage keys could not be loaded');
+    this.name = 'OwnerKeysUnavailable';
+  }
+}
+
+/**
+ * The owner's key hierarchy (F10.2), unwrapped with the configured server wrapping key and checked (structure, key-check
+ * values, canary) when first loaded, then reused while the owner's key-version rows are unchanged: a new version (a
+ * rotation) or any change to a version row reloads and re-checks everything. Throws OwnerKeysUnavailable (never a
+ * partial hierarchy) when the wrapping key is not configured or the keys do not load.
+ */
+export async function ownerKeys(db: Database, userId: string): Promise<KeyHierarchy> {
+  const holder = (db as KeyedDatabase)[CONTENT_KEYS];
+  if (!holder || holder.configured.length === 0) throw new OwnerKeysUnavailable();
+  const fingerprint =
+    (await db.first<{ f: string | null }>("SELECT group_concat(id || ':' || kcv || ':' || seq, ',') AS f FROM (SELECT id, kcv, seq FROM content_key_versions WHERE user_id = ? ORDER BY id)", [userId]))?.f ?? '';
+  holder.loaded ??= new Map();
+  const cached = holder.loaded.get(userId);
+  if (cached && cached.fingerprint === fingerprint) return cached.keys;
+  holder.imported ??= loadServerWrappingKeys(holder.configured);
+  const keys = (async () => {
+    try {
+      const loaded = await loadKeyHierarchy({ db, userId, wrapKeys: await holder.imported! });
+      if (loaded.ownerId !== userId) throw new OwnerKeysUnavailable();
+      return loaded;
+    } catch {
+      holder.loaded!.delete(userId); // never cache a failure
+      throw new OwnerKeysUnavailable();
+    }
+  })();
+  holder.loaded.set(userId, { fingerprint, keys });
+  return keys;
+}
 
 export function attachContentKeys(db: Database, configured: readonly SessionKey[]): void {
   Object.defineProperty(db, CONTENT_KEYS, { value: { configured }, enumerable: true, configurable: true, writable: true });
@@ -71,19 +113,9 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
   const active = row.state !== 'plaintext';
   let keys: Promise<KeyHierarchy> | null = null;
   const hierarchy = () => {
-    keys ??= (async () => {
-      const holder = (db as KeyedDatabase)[CONTENT_KEYS];
-      if (!holder || holder.configured.length === 0) throw unavailable();
-      holder.imported ??= loadServerWrappingKeys(holder.configured);
-      try {
-        const loaded = await loadKeyHierarchy({ db, userId, wrapKeys: await holder.imported });
-        if (loaded.ownerId !== userId) throw unavailable();
-        return loaded;
-      } catch (error) {
-        if (error instanceof AppError) throw error;
-        throw unavailable();
-      }
-    })();
+    keys ??= ownerKeys(db, userId).catch(() => {
+      throw unavailable();
+    });
     return keys;
   };
   const seal: Sealer['seal'] = async (table, column, ref, value) => {

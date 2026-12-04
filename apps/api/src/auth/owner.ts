@@ -1,3 +1,4 @@
+import { readerFor } from '../crypto/encrypted-read';
 import type { Database } from '../db/types';
 
 /**
@@ -12,8 +13,8 @@ export async function getOwnerUserId(db: Database): Promise<string | null> {
 
 /** The owner's normalised email (to protect the owner's throttle row from cleanup), or null if unbound. */
 export async function getOwnerEmail(db: Database): Promise<string | null> {
-  const row = await db.first<{ email: string }>('SELECT u.email FROM owner_binding b JOIN users u ON u.id = b.user_id WHERE b.id = 1');
-  return row?.email ?? null;
+  const row = await db.first<{ id: string; email: string }>('SELECT u.id, u.email FROM owner_binding b JOIN users u ON u.id = b.user_id WHERE b.id = 1');
+  return row ? ((await (await readerFor(db, row.id)).openOne('users', row))?.email ?? null) : null;
 }
 
 export type OwnerCheck = { ok: true } | { ok: false; reason: 'unbound' | 'not_owner' };

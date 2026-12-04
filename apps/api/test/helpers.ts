@@ -2,7 +2,7 @@ import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach } from 'vitest';
 import { randomKeyBytes, toBase64Url } from '../src/crypto/content-crypto';
-import { FIELD_REGISTRY, readEncryptedField } from '../src/crypto/encrypted-storage';
+import { FIELD_REGISTRY, readEncryptedField, runBackfill, startBackfill, verifyBackfill } from '../src/crypto/encrypted-storage';
 import { initialiseKeyHierarchy, loadKeyHierarchy } from '../src/crypto/key-store';
 import { generateRecoveryKey, loadServerWrappingKeys } from '../src/crypto/key-wrapping';
 import type { Database } from '../src/db/types';
@@ -106,7 +106,9 @@ export async function registerOwner(app: Requester): Promise<string> {
 // initialised and the state moves to 'backfilling', so every application write path then runs under dual-write and
 // the database's dual_write_required rules. After each test every stored copy is decrypted and compared with its
 // plaintext, and every value written after activation must have one. Synthetic keys only, generated per run.
-const SWEEP = process.env['EVIE_DUAL_WRITE_SWEEP'] === '1';
+// EVIE_DUAL_WRITE_SWEEP=verified (F10.8) goes on to backfill and verify, so every read is also served from the copies.
+const SWEEP = process.env['EVIE_DUAL_WRITE_SWEEP'] === '1' || process.env['EVIE_DUAL_WRITE_SWEEP'] === 'verified';
+const SWEEP_VERIFIED = process.env['EVIE_DUAL_WRITE_SWEEP'] === 'verified';
 const SWEEP_WRAP_SECRET = toBase64Url(randomKeyBytes());
 const covered = new Set<string>();
 const sweepApps = new Map<unknown, { db: Database; services: Services; ownerId?: string; marks?: Map<string, number> }>();
@@ -121,6 +123,13 @@ async function activateSweep(app: Requester): Promise<void> {
   const marks = new Map<string, number>();
   for (const t of new Set(FIELD_REGISTRY.map((f) => f.table))) marks.set(t, (await db.first<{ m: number | null }>(`SELECT MAX(rowid) AS m FROM ${t}`))?.m ?? 0);
   await db.run("UPDATE encryption_state SET state = 'backfilling' WHERE id = 1 AND state = 'plaintext'");
+  if (SWEEP_VERIFIED) {
+    const keys = await loadKeyHierarchy({ db, userId: binding.user_id, wrapKeys });
+    const bctx = { db, auditKeys: services.config.auditKeys, userId: binding.user_id, now: new Date() };
+    await startBackfill(bctx, keys);
+    await runBackfill(bctx, keys);
+    if (!(await verifyBackfill(bctx, keys)).ok) throw new Error('dual-write sweep: the fresh database did not verify');
+  }
   entry.ownerId = binding.user_id;
   entry.marks = marks;
 }

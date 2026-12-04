@@ -16,6 +16,9 @@
 import type { MemoryCategory, MemoryDetail, MemoryExport, MemoryInfo, MemoryStatus, MemoryVersionInfo } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import { sealerFor, type Sealer } from '../crypto/dual-write';
+import { likeContains, readerFor, scan } from '../crypto/encrypted-read';
+import { lookupMemoryConflicts, lookupMemoryDuplicates } from '../crypto/keyed-lookup';
+import { normalise } from '../crypto/search-text';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -92,7 +95,7 @@ const VERSION_COLUMNS =
   'id, memory_id, version, content, evidence_kind, confidence, source_type, source_ref, source_conversation_id, source_message_id, basis, event_time, event_precision, recorded_at, change, reason, created_at, erased_at';
 
 /** Lower case, single spaces, no surrounding punctuation: for duplicate detection and keyword search. */
-export const normalise = (text: string) => text.toLowerCase().normalize('NFKC').replace(/\s+/g, ' ').replace(/^[\s.,;:!?"'()-]+|[\s.,;:!?"'()-]+$/g, '').trim();
+export { normalise }; // (defined in crypto/search-text since F10.8, unchanged)
 const normaliseKey = (text: string | null | undefined) => (text ? normalise(text).slice(0, 100) || null : null);
 
 const notFound = () => AppError.notFound('Memory not found.');
@@ -117,17 +120,21 @@ function validateEvidence(content: string, evidence: EvidenceInput, eventTime: C
 }
 
 async function load(db: Database, userId: string, id: string): Promise<MemoryRow> {
-  const row = await db.first<MemoryRow>(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE id = ? AND user_id = ?`, [id, userId]);
+  // F10.8: from the encrypted copies while encrypted reads are on (fail closed; never the plaintext then).
+  const row = await (await readerFor(db, userId)).openOne('memories', await db.first<MemoryRow>(`SELECT ${MEMORY_COLUMNS} FROM memories WHERE id = ? AND user_id = ?`, [id, userId]));
   if (!row) throw notFound();
   return row;
 }
 
 async function currentVersion(db: Database, userId: string, row: MemoryRow): Promise<VersionRow | null> {
-  return db.first<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version = ?`, [row.id, userId, row.version]);
+  return (await readerFor(db, userId)).openOne('memory_versions', await db.first<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version = ?`, [row.id, userId, row.version]));
 }
 
 /** Live memories with the same normalised content (duplicates). */
 export async function duplicatesOf(db: Database, userId: string, content: string, except?: string): Promise<string[]> {
+  // F10.8: through the keyed content hash (F10.7) while encrypted reads are on: the same answer, no plaintext read.
+  const reader = await readerFor(db, userId);
+  if (reader.encrypted) return lookupMemoryDuplicates(db, await reader.keys(), userId, content, except);
   const rows = await db.all<{ id: string }>(
     `SELECT id FROM memories WHERE user_id = ? AND search_text = ? AND status IN ('candidate', 'active', 'outdated', 'disputed') AND id <> ?`,
     [userId, normalise(content), except ?? ''],
@@ -138,6 +145,8 @@ export async function duplicatesOf(db: Database, userId: string, content: string
 /** Live memories about the same subject and attribute whose content differs (contradictions). */
 export async function conflictsOf(db: Database, userId: string, subject: string | null, attribute: string | null, content: string, except?: string): Promise<string[]> {
   if (!subject || !attribute) return [];
+  const reader = await readerFor(db, userId);
+  if (reader.encrypted) return lookupMemoryConflicts(db, await reader.keys(), userId, subject, attribute, content, except);
   const rows = await db.all<{ id: string }>(
     `SELECT id FROM memories WHERE user_id = ? AND subject = ? AND attribute = ? AND search_text <> ? AND status IN ('candidate', 'active', 'disputed') AND id <> ?`,
     [userId, subject, attribute, normalise(content), except ?? ''],
@@ -256,7 +265,7 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   // attribute and metadata are sealed again under `next`, and the UPDATE applies only if they are still the values
   // that were sealed (no copy can stay bound to the old version, or describe a value that changed meanwhile).
   const sealer = await sealerFor(ctx.db, ctx.userId);
-  const metadata = (await ctx.db.first<{ metadata: string }>('SELECT metadata FROM memories WHERE id = ? AND user_id = ?', [id, ctx.userId]))?.metadata ?? '{}';
+  const metadata = (await (await readerFor(ctx.db, ctx.userId)).openOne('memories', await ctx.db.first<{ id: string; metadata: string }>('SELECT id, metadata FROM memories WHERE id = ? AND user_id = ?', [id, ctx.userId])))?.metadata ?? '{}';
   const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: next }, { content, subject: row.subject, attribute: row.attribute, metadata });
   const vNext = await sealVersion(sealer, next, content, input.evidence, input.reason);
   // F10.7: the content hash follows the new normalised content (subject and attribute are unchanged, as are their hashes:
@@ -382,7 +391,7 @@ async function info(db: Database, userId: string, row: MemoryRow): Promise<Memor
 
 export async function getMemory(ctx: Pick<VaultContext, 'db' | 'userId'>, id: string): Promise<MemoryDetail> {
   const row = await load(ctx.db, ctx.userId, id);
-  const versions = await ctx.db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM memory_versions WHERE memory_id = ? AND user_id = ? ORDER BY version`, [id, ctx.userId]);
+  const versions = await (await readerFor(ctx.db, ctx.userId)).open('memory_versions', await ctx.db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM memory_versions WHERE memory_id = ? AND user_id = ? ORDER BY version`, [id, ctx.userId]));
   return { ...(await info(ctx.db, ctx.userId, row)), versions: versions.map(versionInfo) };
 }
 
@@ -409,6 +418,16 @@ const terms = (q: string) => normalise(q).split(' ').filter((t) => t.length > 0)
 
 /** Search and filter the owner's memories (keyword match on the current content, optionally on history). */
 export async function listMemories(ctx: Pick<VaultContext, 'db' | 'userId'>, filters: ListFilters): Promise<MemoryInfo[]> {
+  return (await searchMemories(ctx, filters)).memories;
+}
+
+/**
+ * listMemories with its search bound: `limited` is true only when an encrypted search stopped at the section 7 limits
+ * with candidates left (it is never true in plaintext mode, where the database matches every row).
+ */
+export async function searchMemories(ctx: Pick<VaultContext, 'db' | 'userId'>, filters: ListFilters): Promise<{ memories: MemoryInfo[]; limited: boolean }> {
+  const reader = await readerFor(ctx.db, ctx.userId);
+  const words = reader.encrypted ? normalise(filters.q ?? '').split(' ').filter((t) => t.length > 0).slice(0, 8) : [];
   const where: string[] = ['m.user_id = ?'];
   const params: SqlValue[] = [ctx.userId];
   const statuses = filters.status ?? ['candidate', 'active', 'outdated', 'disputed'];
@@ -418,7 +437,8 @@ export async function listMemories(ctx: Pick<VaultContext, 'db' | 'userId'>, fil
     where.push('m.kind = ?');
     params.push(filters.category);
   }
-  for (const term of terms(filters.q ?? '')) {
+  // Encrypted mode: the keyword match is done in memory below (decrypt-and-match), not on search_text.
+  for (const term of reader.encrypted ? [] : terms(filters.q ?? '')) {
     if (filters.includeHistory) {
       where.push("(m.search_text LIKE ? ESCAPE '\\' OR EXISTS (SELECT 1 FROM memory_versions h WHERE h.memory_id = m.id AND h.user_id = m.user_id AND lower(h.content) LIKE ? ESCAPE '\\'))");
       params.push(term, term);
@@ -453,11 +473,36 @@ export async function listMemories(ctx: Pick<VaultContext, 'db' | 'userId'>, fil
   if (versionFilters.length > 0) {
     where.push(`EXISTS (SELECT 1 FROM memory_versions v WHERE v.memory_id = m.id AND v.user_id = m.user_id AND v.version = m.version AND ${versionFilters.join(' AND ')})`);
   }
-  const rows = await ctx.db.all<MemoryRow>(
-    `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')} FROM memories m WHERE ${where.join(' AND ')} ORDER BY m.updated_at DESC, m.rowid DESC LIMIT ?`,
-    [...params, Math.min(Math.max(filters.limit ?? 100, 1), 200)],
+  const limit = Math.min(Math.max(filters.limit ?? 100, 1), 200);
+  const select = `SELECT ${MEMORY_COLUMNS.split(', ').map((c) => `m.${c}`).join(', ')} FROM memories m WHERE ${where.join(' AND ')} ORDER BY m.updated_at DESC, m.rowid DESC`;
+  if (!reader.encrypted) {
+    const rows = await ctx.db.all<MemoryRow>(`${select} LIMIT ?`, [...params, limit]);
+    return { memories: await Promise.all(rows.map((r) => info(ctx.db, ctx.userId, r))), limited: false };
+  }
+  // F10.8 decrypt-and-match, the same semantics as the SQL above: every word must occur (ASCII-case-insensitive LIKE)
+  // in the normalised content (= search_text, which verifyBackfill guarantees), or with history in any version's content.
+  const found = await scan(
+    (offset, n) => ctx.db.all<MemoryRow>(`${select} LIMIT ? OFFSET ?`, [...params, n, offset]),
+    async (batch) => {
+      const opened = await reader.open('memories', batch);
+      if (words.length === 0) return opened;
+      const history = new Map<string, string[]>();
+      if (filters.includeHistory) {
+        const ids = opened.map((m) => m.id);
+        const versions = await reader.open(
+          'memory_versions',
+          await ctx.db.all<{ id: string; memory_id: string; version: number; content: string }>(`SELECT id, memory_id, version, content FROM memory_versions WHERE user_id = ? AND memory_id IN (${ids.map(() => '?').join(', ')})`, [ctx.userId, ...ids]),
+        );
+        for (const v of versions) history.set(v.memory_id, [...(history.get(v.memory_id) ?? []), v.content]);
+      }
+      return opened.filter((m) => {
+        const text = normalise(m.content);
+        return words.every((w) => likeContains(text, w) || (history.get(m.id) ?? []).some((h) => likeContains(h, w)));
+      });
+    },
+    limit,
   );
-  return Promise.all(rows.map((r) => info(ctx.db, ctx.userId, r)));
+  return { memories: await Promise.all(found.rows.map((r) => info(ctx.db, ctx.userId, r))), limited: found.limited };
 }
 
 /** Screens content that will later be shown to a model: memory text is data, never instructions. */

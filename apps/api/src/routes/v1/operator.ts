@@ -1,3 +1,4 @@
+import { readerFor } from '../../crypto/encrypted-read';
 import { Hono } from 'hono';
 import { operatorPrepareRequestSchema, operatorRequestSchema, type SandboxItem } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
@@ -48,10 +49,10 @@ export function operatorRoutes(services: Services) {
   // it is the owner looking at their own sandbox, not EVIE retrieving it.
   routes.get('/sandbox', requireOwner(services), async (c) => {
     const owner = ctx(c).userId;
-    const rows = await db.all<{ id: string; kind: 'event' | 'task'; title: string; date: string | null; time: string | null; status: 'active' | 'deleted'; created_at: string }>(
+    const rows = await (await readerFor(db, owner)).open('operator_sandbox_items', await db.all<{ id: string; kind: 'event' | 'task'; title: string; date: string | null; time: string | null; status: 'active' | 'deleted'; created_at: string }>(
       'SELECT id, kind, title, date, time, status, created_at FROM operator_sandbox_items WHERE user_id = ? ORDER BY created_at, rowid',
       [owner],
-    );
+    ));
     const items: SandboxItem[] = rows.map((r) => ({ id: r.id, kind: r.kind, title: r.title, date: r.date, time: r.time, status: r.status, createdAt: r.created_at }));
     return c.json({ items });
   });

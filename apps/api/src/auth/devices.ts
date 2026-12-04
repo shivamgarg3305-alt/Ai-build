@@ -11,6 +11,7 @@
 // and (at sign-in) belongs to the account whose password is being tried.
 import { DEVICE_COOKIE, type DeviceInfo } from '@assistant/shared';
 import type { Database, SqlStatement } from '../db/types';
+import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { DevicePolicy, SessionKey } from '../env';
 import { timingSafeEqual } from './password';
@@ -280,10 +281,10 @@ export async function revokeDevices(
 
 /** The user's active trusted devices (not revoked, not expired, used within the idle limit), most recently used first. */
 export async function listDevices(db: Database, userId: string, currentDeviceId: string | null, now: Date, policy: DevicePolicy): Promise<DeviceInfo[]> {
-  const rows = await db.all<{ id: string; label: string; created_at: string; last_used_at: string; expires_at: string }>(
+  const rows = await (await readerFor(db, userId)).open('trusted_devices', await db.all<{ id: string; label: string; created_at: string; last_used_at: string; expires_at: string }>(
     'SELECT id, label, created_at, last_used_at, expires_at FROM trusted_devices WHERE user_id = ? AND revoked_at IS NULL ORDER BY last_used_at DESC',
     [userId],
-  );
+  ));
   const t = now.getTime();
   return rows
     .filter((r) => Date.parse(r.expires_at) > t && Date.parse(r.last_used_at) + policy.idleMs > t)

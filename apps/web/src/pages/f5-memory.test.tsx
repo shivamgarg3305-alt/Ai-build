@@ -34,6 +34,19 @@ describe('Memory page (F5)', () => {
     expect(within(memories).queryByText('My favourite tea is masala chai')).toBeNull();
   });
 
+  it('says so when an encrypted search reached its limit (F10.8), and says nothing otherwise', async () => {
+    let limited = true;
+    mockFetch({ 'GET /memories': () => json({ memories: [memory('m1', 'Synthetic recent memory')], ...(limited ? { limited: true } : {}) }) });
+    const { unmount } = render(<MemoryPage />);
+    expect(await screen.findByText(/covered only your most recent memories/)).toBeTruthy();
+    expect(screen.getByText('Synthetic recent memory')).toBeTruthy();
+    unmount();
+    limited = false;
+    render(<MemoryPage />);
+    await screen.findByText('Synthetic recent memory');
+    expect(screen.queryByText(/covered only your most recent memories/)).toBeNull();
+  });
+
   it('confirms and rejects suggestions, corrects with a reason, and searches by keyword', async () => {
     const { calls } = mockFetch({
       'GET /memories': () => json({ memories: [memory('m1', 'Lives in Pune'), memory('c1', 'I prefer aisle seats', { status: 'candidate' })] }),

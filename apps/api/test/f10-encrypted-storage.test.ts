@@ -22,6 +22,7 @@ import {
 } from '../src/crypto/encrypted-storage';
 import { generateRecoveryKey, importServerWrappingKey } from '../src/crypto/key-wrapping';
 import { initialiseKeyHierarchy } from '../src/crypto/key-store';
+import { normalise } from '../src/crypto/search-text';
 import type { Database } from '../src/db/types';
 import { createTestApp, MIGRATIONS_DIR, registerOwner } from './helpers';
 
@@ -40,7 +41,9 @@ async function setup(rows = 5) {
   await app.db.run("INSERT INTO conversations (id, user_id, title) VALUES ('c1', ?, 'Synthetic conversation')", [userId]);
   for (let i = 1; i <= rows; i++) {
     await app.db.run("INSERT INTO messages (id, conversation_id, user_id, role, content, seq) VALUES (?, 'c1', ?, 'user', ?, ?)", [`m${i}`, userId, `${SECRET_WORDS[i % 3]} message ${i}`, i]);
-    await app.db.run('INSERT INTO memories (id, user_id, content, subject, attribute) VALUES (?, ?, ?, ?, NULL)', [`mem${i}`, userId, `${SECRET_WORDS[i % 3]} memory ${i}`, `subject ${i}`]);
+    // search_text as the application writes it (F10.8: verification refuses a stored search text that differs).
+    const content = `${SECRET_WORDS[i % 3]} memory ${i}`;
+    await app.db.run('INSERT INTO memories (id, user_id, content, subject, attribute, search_text) VALUES (?, ?, ?, ?, NULL, ?)', [`mem${i}`, userId, content, `subject ${i}`, normalise(content)]);
   }
   const ctx = (db: Database = app.db): BackfillContext => ({ db, auditKeys, userId, now: NOW });
   return { ...app, userId, keys, ctx };
@@ -343,7 +346,7 @@ describe('F10.5 backfill: checkpoints, resumption, interruption', () => {
 
   it('skips NULL and empty (erased) values; verification flags a ciphertext where there should be none', async () => {
     const s = await setup(2);
-    await s.db.run("UPDATE memories SET content = '' WHERE id = 'mem1'");
+    await s.db.run("UPDATE memories SET content = '', search_text = '' WHERE id = 'mem1'");
     await startBackfill(s.ctx(), s.keys);
     await runBackfill(s.ctx(), s.keys);
     const rows = await s.db.all<{ id: string; content_ct: string | null; attribute_ct: string | null }>('SELECT id, content_ct, attribute_ct FROM memories ORDER BY rowid');

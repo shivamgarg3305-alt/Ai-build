@@ -1,4 +1,4 @@
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { errorResponseSchema } from '@assistant/shared';
@@ -164,6 +164,11 @@ describe('migration 0004 owner backfill', () => {
     expect(await db.all('SELECT id, lineage_id FROM sessions')).toEqual([{ id: 's1', lineage_id: 's1' }]);
     const migrated = await db.first<{ created_at: string; last_seen_at: string; auth_time: string; device_label: string | null }>('SELECT created_at, last_seen_at, auth_time, device_label FROM sessions');
     expect(migrated).toEqual({ created_at: migrated!.created_at, last_seen_at: migrated!.created_at, auth_time: migrated!.created_at, device_label: null });
+    // F10.8: the application reads the encryption state (0020) on every read of a protected field, so the later
+    // migrations are applied before it runs; the ambiguous legacy situation under test is unchanged by them.
+    for (const f of readdirSync(MIGRATIONS_DIR).filter((f) => /^\d{4}_.*\.sql$/.test(f) && Number(f.slice(0, 4)) >= 9)) copyFileSync(join(MIGRATIONS_DIR, f), join(dir, f));
+    migrateSqlite(db, dir);
+    expect(await db.all('SELECT user_id FROM owner_binding')).toEqual([]);
     const { app } = createTestApp({ migrate: false, overrides: { db } });
     expect((await client(app, legacyToken)('GET', '/auth/me')).status).toBe(200);
     const res = await client(app, legacyToken)('GET', '/assistant/preferences');

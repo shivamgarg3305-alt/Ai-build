@@ -20,6 +20,7 @@
 // approval or a permission.
 import type { ActionInfo, Capability } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
+import { readerFor } from '../crypto/encrypted-read';
 import { isEncryptedField, sealerFor } from '../crypto/dual-write';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
@@ -195,7 +196,8 @@ const isPreExecution = (status: string) => (PRE_EXECUTION as readonly string[]).
  *   - F9: an execution whose lease ran out without an outcome (the process was interrupted) is reconciled.
  */
 async function load(ctx: ActionContext, id: string): Promise<ActionRow> {
-  const read = () => ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]);
+  // F10.8: payload, summary, purpose and result from their copies while encrypted reads are on.
+  const read = async () => (await readerFor(ctx.db, ctx.userId)).openOne('action_requests', await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]));
   const row = await read();
   if (!row) throw notFound();
   if (isPreExecution(row.status) && Date.parse(row.expires_at) <= ctx.now.getTime()) {
@@ -540,7 +542,7 @@ export async function claimExecution(ctx: ActionContext, id: string, input: { ap
 
 /** Step 5 and the execution: runs the executor for a claimed action at most once. */
 export async function runClaimed(ctx: ActionContext, id: string): Promise<ActionInfo> {
-  const executing = (await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId]))!;
+  const executing = (await (await readerFor(ctx.db, ctx.userId)).openOne('action_requests', await ctx.db.first<ActionRow>(`SELECT ${ACTION_COLUMNS} FROM action_requests WHERE id = ? AND user_id = ?`, [id, ctx.userId])))!;
   const execution = (await ctx.db.first<ExecutionRow>(`SELECT ${EXECUTION_COLUMNS} FROM action_executions WHERE action_id = ?`, [id]))!;
   if (executing.status !== 'executing' || execution.state !== 'started') return getAction(ctx, id);
   const def = definitionOf(executing.type);

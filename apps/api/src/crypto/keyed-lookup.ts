@@ -13,7 +13,7 @@
 // Equality only: a deterministic keyed hash cannot answer substring or word search (see ENCRYPTION.md, F10.7).
 import { emailSchema } from '@assistant/shared';
 import type { Database } from '../db/types';
-import { normalise } from '../memory/vault';
+import { normalise } from './search-text';
 import { CryptoError } from './content-crypto';
 import { encryptionState, keyedHashCandidatesFor, keyedHashMatchesFor, keyedHashSpecOf } from './encrypted-storage';
 import type { KeyHierarchy } from './key-store';
@@ -102,4 +102,17 @@ export async function integrationContentUnchanged(
   if (keys.ownerId !== userId) throw new CryptoError('invalid_context');
   if (storedMac === null) return false;
   return keyedHashMatchesFor(keys, keyedHashSpecOf('integration_records', 'content_mac'), userId, JSON.stringify([item.kind, item.title, item.body, item.occurredAt]), storedMac).catch(() => false);
+}
+
+/** Active, included memories with exactly this subject and attribute (recall's "show a contradiction whole"). */
+export async function lookupActiveMemoriesByKey(db: Database, keys: KeyHierarchy, userId: string, subject: string, attribute: string): Promise<string[]> {
+  await ready(db, keys, userId);
+  const subjects = await keyedHashCandidatesFor(keys, keyedHashSpecOf('memories', 'subject_mac'), userId, subject);
+  const attributes = await keyedHashCandidatesFor(keys, keyedHashSpecOf('memories', 'attribute_mac'), userId, attribute);
+  const rows = await db.all<{ id: string }>(
+    `SELECT id FROM memories WHERE user_id = ? AND status = 'active' AND excluded = 0
+       AND subject_mac IN (${placeholders(subjects.length)}) AND attribute_mac IN (${placeholders(attributes.length)}) ORDER BY rowid`,
+    [userId, ...subjects, ...attributes],
+  );
+  return rows.map((r) => r.id);
 }

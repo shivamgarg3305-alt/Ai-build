@@ -13,10 +13,13 @@
 //   untrusted     owner-entered text is screened by the F3 instruction guard: a record that reads like an instruction
 //                 is left out entirely, and every value is JSON-quoted inside a line the assembler quotes again.
 import { screenInstruction } from '../assistant/guard';
+import { likeContains, readerFor, scan } from '../crypto/encrypted-read';
+import { lifeSearchText } from '../crypto/search-text';
 import type { Database } from '../db/types';
 import {
   contradictionsOf,
   ENTITY_COLUMNS,
+  parseDetails as parseDetailsOf,
   LINK_COLUMNS,
   RELATION_LABEL,
   statesOf,
@@ -37,11 +40,32 @@ const when = (t: { value: string; precision: string } | null) => (t ? `${t.preci
 
 export async function recallLife(db: Database, userId: string, words: readonly string[], limit = 4): Promise<{ lines: string[]; entityIds: string[] }> {
   if (words.length === 0) return { lines: [], entityIds: [] };
-  const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
-  const rows = await db.all<EntityRow & { search_text: string }>(
-    `SELECT ${ENTITY_COLUMNS}, search_text FROM life_entities WHERE user_id = ? AND status = 'active' AND excluded = 0 AND (${like.join(' OR ')}) ORDER BY updated_at DESC LIMIT 200`,
-    [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
-  );
+  const reader = await readerFor(db, userId);
+  let rows: (EntityRow & { search_text: string })[];
+  if (reader.encrypted) {
+    // F10.8 decrypt-and-match: the newest 200 active entities whose derived search text (decrypted title and current
+    // details) contains any word, ASCII-case-insensitively as LIKE.
+    const found = await scan(
+      (offset, n) => db.all<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE user_id = ? AND status = 'active' AND excluded = 0 ORDER BY updated_at DESC LIMIT ? OFFSET ?`, [userId, n, offset]),
+      async (batch) => {
+        const out: (EntityRow & { search_text: string })[] = [];
+        for (const e of await reader.open('life_entities', batch)) {
+          const v = await reader.openOne('life_entity_versions', await db.first<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? AND version = ?`, [e.id, userId, e.version]));
+          const search_text = v ? lifeSearchText(e.title, parseDetailsOf(v.details)) : '';
+          if (words.some((w) => likeContains(search_text, w))) out.push({ ...e, search_text });
+        }
+        return out;
+      },
+      200,
+    );
+    rows = found.rows;
+  } else {
+    const like = words.map(() => "search_text LIKE ? ESCAPE '\\'");
+    rows = await db.all<EntityRow & { search_text: string }>(
+      `SELECT ${ENTITY_COLUMNS}, search_text FROM life_entities WHERE user_id = ? AND status = 'active' AND excluded = 0 AND (${like.join(' OR ')}) ORDER BY updated_at DESC LIMIT 200`,
+      [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
+    );
+  }
   const ranked = rows
     .map((r) => ({ row: r, score: words.filter((w) => r.search_text.includes(w)).length }))
     .filter((s) => s.score > 0)
@@ -51,7 +75,7 @@ export async function recallLife(db: Database, userId: string, words: readonly s
   const ids: string[] = [];
   for (const { row } of ranked) {
     if (ids.length >= limit || lines.length >= MAX_LINES) break;
-    const versions = await db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [row.id, userId]);
+    const versions = await reader.open('life_entity_versions', await db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [row.id, userId]));
     const states = statesOf(versions);
     const now = states.at(-1);
     if (!now) continue;
@@ -90,10 +114,10 @@ export async function recallLife(db: Database, userId: string, words: readonly s
   let linkLines = 0;
   for (const id of ids) {
     if (lines.length >= MAX_LINES || linkLines >= MAX_LINKS) break;
-    const links = await db.all<LinkRow>(
+    const links = await reader.open('life_links', await db.all<LinkRow>(
       `SELECT ${LINK_COLUMNS} FROM life_links WHERE user_id = ? AND status = 'active' AND ((from_kind = 'entity' AND from_id = ?) OR (to_kind = 'entity' AND to_id = ?)) ORDER BY created_at, rowid`,
       [userId, id, id],
-    );
+    ));
     for (const l of links) {
       if (seen.has(l.id) || lines.length >= MAX_LINES || linkLines >= MAX_LINKS) continue;
       seen.add(l.id);
@@ -117,10 +141,11 @@ export async function recallLife(db: Database, userId: string, words: readonly s
 
 /** The display text of a link end if it may be shown to a model: active, not excluded, not reading like an instruction. */
 async function retrievable(db: Database, userId: string, kind: 'entity' | 'memory', id: string): Promise<string | null> {
+  const reader = await readerFor(db, userId);
   if (kind === 'entity') {
-    const r = await db.first<{ title: string; type: string }>("SELECT title, type FROM life_entities WHERE id = ? AND user_id = ? AND status = 'active' AND excluded = 0", [id, userId]);
+    const r = await reader.openOne('life_entities', await db.first<{ id: string; title: string; type: string }>("SELECT id, title, type FROM life_entities WHERE id = ? AND user_id = ? AND status = 'active' AND excluded = 0", [id, userId]));
     return r && safe(r.title) ? `${r.title} (${r.type})` : null;
   }
-  const r = await db.first<{ content: string }>("SELECT content FROM memories WHERE id = ? AND user_id = ? AND status = 'active' AND excluded = 0", [id, userId]);
+  const r = await reader.openOne('memories', await db.first<{ id: string; content: string }>("SELECT id, content FROM memories WHERE id = ? AND user_id = ? AND status = 'active' AND excluded = 0", [id, userId]));
   return r && safe(r.content) ? `memory: ${r.content}` : null;
 }

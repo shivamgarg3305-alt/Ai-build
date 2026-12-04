@@ -34,6 +34,8 @@ import {
 import { withAuditChain } from '../auth/audit';
 import { findEnabledPermission, permissionDenied, revokePermission, setPermission, type GrantInfo } from '../control/permissions';
 import { sealerFor } from '../crypto/dual-write';
+import { readerFor } from '../crypto/encrypted-read';
+import { integrationContentUnchanged, lookupIntegrationRecords } from '../crypto/keyed-lookup';
 import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { AppError } from '../errors';
@@ -104,7 +106,8 @@ function scopeOf(provider: IntegrationProvider, scope: string) {
 }
 
 async function liveConnection(db: Database, userId: string, provider: string): Promise<ConnectionRow | null> {
-  return db.first<ConnectionRow>(`SELECT ${CONNECTION_COLUMNS} FROM integration_connections WHERE user_id = ? AND provider = ? AND status <> 'disconnected'`, [userId, provider]);
+  // F10.8: the credential reference from its copy while encrypted reads are on.
+  return (await readerFor(db, userId)).openOne('integration_connections', await db.first<ConnectionRow>(`SELECT ${CONNECTION_COLUMNS} FROM integration_connections WHERE user_id = ? AND provider = ? AND status <> 'disconnected'`, [userId, provider]));
 }
 
 async function requireConnected(ctx: IntegrationContext, provider: IntegrationProvider): Promise<ConnectionRow> {
@@ -397,6 +400,7 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
   let newlyQuarantined = 0;
   // F10.6 dual-write: every imported record is written with copies of its title, body and external id.
   const sealer = await sealerFor(ctx.db, ctx.userId);
+  const reader = await readerFor(ctx.db, ctx.userId);
   const ok = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
     Object.assign(result, { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0 });
     newlyQuarantined = 0;
@@ -421,16 +425,25 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
       const body = cleanText(item.body, BODY_MAX);
       const occurredAt = item.occurredAt && !Number.isNaN(Date.parse(item.occurredAt)) ? new Date(item.occurredAt).toISOString() : null;
       const hash = await sha256Hex(JSON.stringify([item.kind, title, body, occurredAt]));
-      const existing = await ctx.db.all<{ id: string; status: string; content_hash: string | null; excluded: number }>(
-        'SELECT id, status, content_hash, excluded FROM integration_records WHERE user_id = ? AND provider = ? AND scope = ? AND external_id = ?',
-        [ctx.userId, provider.definition.id, scope.id, externalId],
-      );
+      // F10.8: identity and "unchanged" through the keyed hashes (F10.7) while encrypted reads are on.
+      const keys = reader.encrypted ? await reader.keys() : null;
+      const existing = keys
+        ? await lookupIntegrationRecords(ctx.db, keys, ctx.userId, provider.definition.id, scope.id, externalId)
+        : await ctx.db.all<{ id: string; status: string; content_hash: string | null; excluded: number }>(
+            'SELECT id, status, content_hash, excluded FROM integration_records WHERE user_id = ? AND provider = ? AND scope = ? AND external_id = ?',
+            [ctx.userId, provider.definition.id, scope.id, externalId],
+          );
       const current = existing.find((r) => r.status === 'available');
       if (!current && existing.some((r) => r.status === 'deleted')) {
         result.skippedDeleted++;
         continue;
       }
-      if (current?.content_hash === hash) {
+      const unchanged = !current
+        ? false
+        : keys
+          ? await integrationContentUnchanged(keys, ctx.userId, (await ctx.db.first<{ content_mac: string | null }>('SELECT content_mac FROM integration_records WHERE id = ?', [current.id]))?.content_mac ?? null, { kind: item.kind, title, body, occurredAt })
+          : (current as unknown as { content_hash: string | null }).content_hash === hash;
+      if (unchanged) {
         result.unchanged++;
         continue;
       }
@@ -527,12 +540,12 @@ export async function listRecords(ctx: Pick<IntegrationContext, 'db' | 'userId'>
     params.push(filters.provider);
   }
   if (!filters.history) where.push("status = 'available'");
-  const rows = await ctx.db.all<RecordRow>(`SELECT ${RECORD_COLUMNS} FROM integration_records WHERE ${where.join(' AND ')} ORDER BY COALESCE(occurred_at, retrieved_at), rowid LIMIT 500`, params);
+  const rows = await (await readerFor(ctx.db, ctx.userId)).open('integration_records', await ctx.db.all<RecordRow>(`SELECT ${RECORD_COLUMNS} FROM integration_records WHERE ${where.join(' AND ')} ORDER BY COALESCE(occurred_at, retrieved_at), rowid LIMIT 500`, params));
   return rows.map((r) => recordInfo(r, labelOf(r.provider)));
 }
 
 async function loadRecord(ctx: Pick<IntegrationContext, 'db' | 'userId'>, id: string): Promise<RecordRow> {
-  const row = await ctx.db.first<RecordRow>(`SELECT ${RECORD_COLUMNS} FROM integration_records WHERE id = ? AND user_id = ?`, [id, ctx.userId]);
+  const row = await (await readerFor(ctx.db, ctx.userId)).openOne('integration_records', await ctx.db.first<RecordRow>(`SELECT ${RECORD_COLUMNS} FROM integration_records WHERE id = ? AND user_id = ?`, [id, ctx.userId]));
   if (!row) throw AppError.notFound('Imported record not found.');
   return row;
 }

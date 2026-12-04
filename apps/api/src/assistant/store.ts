@@ -1,4 +1,5 @@
 import { DEFAULT_PERSONALITY_SETTINGS, personalitySettingsSchema, type PersonalitySettings, type Preference } from '@assistant/shared';
+import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 
@@ -6,10 +7,10 @@ export async function getPersonalitySettings(
   db: Database,
   userId: string,
 ): Promise<{ settings: PersonalitySettings; revision: number }> {
-  const row = await db.first<{ settings: string; revision: number }>(
+  const row = await (await readerFor(db, userId)).openOne('personality_settings', await db.first<{ settings: string; revision: number }>(
     'SELECT settings, revision FROM personality_settings WHERE user_id = ?',
     [userId],
-  );
+  ), { id: () => userId });
   if (!row) return { settings: { ...DEFAULT_PERSONALITY_SETTINGS }, revision: 0 };
   let parsed: unknown;
   try {
@@ -40,10 +41,10 @@ export async function savePersonalitySettings(
 }
 
 export async function listPreferences(db: Database, userId: string): Promise<Preference[]> {
-  return db.all<Preference>(
+  return (await readerFor(db, userId)).open('user_preferences', await db.all<Preference>(
     'SELECT id, text, created_at AS createdAt FROM user_preferences WHERE user_id = ? ORDER BY created_at, id',
     [userId],
-  );
+  ));
 }
 
 export async function countPreferences(db: Database, userId: string): Promise<number> {

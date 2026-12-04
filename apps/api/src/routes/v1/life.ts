@@ -26,7 +26,7 @@ import {
   exportLife,
   getEntity,
   getLink,
-  listEntities,
+  searchEntities,
   setEntityExcluded,
   setEntityStatus,
   setLinkStatus,
@@ -69,15 +69,15 @@ export function lifeRoutes(services: Services) {
       (q['limit'] !== undefined && !/^\d{1,3}$/.test(q['limit']))
     ) throw bad();
     noStore(c);
-    return c.json({
-      entities: await listEntities(ctx(c), {
-        type: types as LifeEntityType[] | undefined,
-        status: statuses as LifeStatus[] | undefined,
-        q: q['q'],
-        excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
-        limit: q['limit'] ? Number(q['limit']) : undefined,
-      }),
+    // F10.8: `limited` only when an encrypted search stopped at its section 7 bounds (never in plaintext mode).
+    const { entities, limited } = await searchEntities(ctx(c), {
+      type: types as LifeEntityType[] | undefined,
+      status: statuses as LifeStatus[] | undefined,
+      q: q['q'],
+      excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
+      limit: q['limit'] ? Number(q['limit']) : undefined,
     });
+    return c.json({ entities, ...(limited ? { limited: true } : {}) });
   });
 
   routes.get('/timeline', requireOwner(services), async (c) => {

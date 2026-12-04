@@ -19,7 +19,7 @@ import {
   deleteMemory,
   exportMemories,
   getMemory,
-  listMemories,
+  searchMemories,
   rejectCandidate,
   setExcluded,
   setStatus,
@@ -60,21 +60,21 @@ export function memoryRoutes(services: Services) {
       (q['limit'] !== undefined && !/^\d{1,3}$/.test(q['limit']));
     if (bad) throw AppError.validation([{ path: 'query', message: 'Invalid filter.' }]);
     noStore(c);
-    return c.json({
-      memories: await listMemories(ctx(c), {
-        q: q['q'],
-        category: category as MemoryCategory | undefined,
-        status: statuses as MemoryStatus[] | undefined,
-        source: source as 'owner' | 'document' | 'conversation' | undefined,
-        eventFrom: q['eventFrom'],
-        eventTo: q['eventTo'],
-        recordedFrom: q['recordedFrom'],
-        recordedTo: q['recordedTo'],
-        includeHistory: q['history'] === '1',
-        excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
-        limit: q['limit'] ? Number(q['limit']) : undefined,
-      }),
+    // F10.8: `limited` only when an encrypted search stopped at its section 7 bounds (never in plaintext mode).
+    const { memories, limited } = await searchMemories(ctx(c), {
+      q: q['q'],
+      category: category as MemoryCategory | undefined,
+      status: statuses as MemoryStatus[] | undefined,
+      source: source as 'owner' | 'document' | 'conversation' | undefined,
+      eventFrom: q['eventFrom'],
+      eventTo: q['eventTo'],
+      recordedFrom: q['recordedFrom'],
+      recordedTo: q['recordedTo'],
+      includeHistory: q['history'] === '1',
+      excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
+      limit: q['limit'] ? Number(q['limit']) : undefined,
     });
+    return c.json({ memories, ...(limited ? { limited: true } : {}) });
   });
 
   // Registered before /:id. A download: attachment, never cached.

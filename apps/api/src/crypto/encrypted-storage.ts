@@ -25,6 +25,7 @@ import type { SessionKey } from '../env';
 import { emailSchema } from '@assistant/shared';
 import { CryptoError, decryptField, encryptField, keyedHash, keyedHashCandidates, keyedHashMatches, type FieldContext } from './content-crypto';
 import type { KeyHierarchy } from './key-store';
+import { lifeSearchText, normalise } from './search-text';
 
 export interface EncryptedFieldSpec {
   table: string;
@@ -497,7 +498,39 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
  * id and count only. A clean report with every checkpoint done moves the state to 'verified' (audited); anything else
  * leaves it as it is.
  */
-export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[] }> {
+/**
+ * F10.8: rows whose stored search text is not the one derived from their content. Encrypted reads search the DERIVED
+ * text (search_text is not encrypted and goes at commit), so a divergent row (for example a memory from before
+ * migration 0014, whose search_text is lower(content)) would be found differently: such rows block 'verified'.
+ */
+async function divergentSearchText(db: Database, ownerId: string): Promise<{ table: string; rowIds: string[] }[]> {
+  const memories = await db.all<{ id: string; content: string; search_text: string }>('SELECT id, content, search_text FROM memories WHERE user_id = ? ORDER BY rowid', [ownerId]);
+  const entities = await db.all<{ id: string; title: string; search_text: string; details: string | null }>(
+    `SELECT e.id, e.title, e.search_text, v.details FROM life_entities e
+       LEFT JOIN life_entity_versions v ON v.entity_id = e.id AND v.user_id = e.user_id AND v.version = e.version
+     WHERE e.user_id = ? ORDER BY e.rowid`,
+    [ownerId],
+  );
+  const details = (raw: string | null) => {
+    try {
+      return raw === null ? null : (JSON.parse(raw) as Parameters<typeof lifeSearchText>[1]);
+    } catch {
+      return null;
+    }
+  };
+  return [
+    { table: 'memories', rowIds: memories.filter((m) => m.search_text !== normalise(m.content)).map((m) => m.id) },
+    {
+      table: 'life_entities',
+      rowIds: entities.filter((e) => {
+        const d = details(e.details);
+        return d === null || e.search_text !== lifeSearchText(e.title, d);
+      }).map((e) => e.id),
+    },
+  ];
+}
+
+export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[]; searchText: { table: string; rowIds: string[] }[] }> {
   const fields: FieldVerification[] = [];
   for (const s of FIELD_REGISTRY) {
     const report: FieldVerification = { table: s.table, column: s.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [] };
@@ -525,7 +558,9 @@ export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): 
     fields.push(report);
   }
   const hashes = await verifyHashes(ctx, keys);
+  const searchText = await divergentSearchText(ctx.db, keys.ownerId);
   const clean =
+    searchText.every((t) => t.rowIds.length === 0) &&
     fields.every((f) => f.missing.length + f.mismatched.length + f.corrupt.length + f.unexpected.length + f.foreignOwner.length === 0) &&
     hashes.every((h) => h.missing.length + h.mismatched.length + h.corrupt.length + h.unexpected.length + h.foreignOwner.length === 0);
   const pending = (await ctx.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM encryption_backfill_progress WHERE status <> 'done'"))!.n;
@@ -536,7 +571,7 @@ export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): 
       { sql: "UPDATE encryption_state SET state = 'verified', updated_at = ? WHERE id = 1 AND state = 'backfilling'", params: [ctx.now.toISOString()] },
     ]);
   }
-  return { ok, fields, hashes };
+  return { ok, fields, hashes, searchText };
 }
 
 /**
