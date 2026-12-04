@@ -191,6 +191,9 @@ const ident = (name: string) => {
   return name;
 };
 
+// F10.10a fix: these queries alias the record id as "rowId", and SQLite identifiers are case-insensitive, so an
+// "ORDER BY rowid" resolved to that alias (the random id text) instead of the table's rowid: batches came in random
+// order and the checkpoint (the last row's rowid) could pass rows never written. Always order by "rid" (the rowid).
 function selectSql(s: EncryptedFieldSpec, where: string): string {
   const version = s.versionColumn ? ident(s.versionColumn) : 'NULL';
   return `SELECT rowid AS rid, ${ident(s.idColumn)} AS rowId, ${ident(s.ownerColumn)} AS ownerId, ${version} AS recordVersion, ${ident(s.column)} AS plain, ${ident(s.ctColumn)} AS ct
@@ -283,7 +286,7 @@ export async function runBackfillBatch(ctx: BackfillContext, keys: KeyHierarchy,
     return k ? hashBatch(ctx, keys, k, progress.find((p) => p.table_name === k.table && p.column_name === k.column)!.last_rowid, batchSize) : null;
   }
   const checkpoint = progress.find((p) => p.table_name === s.table && p.column_name === s.column)!;
-  const rows = await ctx.db.all<FieldRow>(`${selectSql(s, 'WHERE rowid > ?')} ORDER BY rowid LIMIT ?`, [checkpoint.last_rowid, batchSize]);
+  const rows = await ctx.db.all<FieldRow>(`${selectSql(s, 'WHERE rowid > ?')} ORDER BY rid LIMIT ?`, [checkpoint.last_rowid, batchSize]);
   const ts = ctx.now.toISOString();
   if (rows.length === 0) {
     await ctx.db.batch([{ sql: "UPDATE encryption_backfill_progress SET status = 'done', updated_at = ? WHERE table_name = ? AND column_name = ? AND last_rowid = ?", params: [ts, s.table, s.column, checkpoint.last_rowid] }]);
@@ -355,7 +358,7 @@ const driverValues = (k: KeyedHashSpec, row: HashRow): Record<string, string | n
  * of its row's input stops the backfill (row ids only); so does a non-canonical email.
  */
 async function hashBatch(ctx: BackfillContext, keys: KeyHierarchy, k: KeyedHashSpec, lastRowid: number, batchSize: number) {
-  const rows = await ctx.db.all<HashRow>(`${hashSelect(k, 'WHERE rowid > ?')} ORDER BY rowid LIMIT ?`, [lastRowid, batchSize]);
+  const rows = await ctx.db.all<HashRow>(`${hashSelect(k, 'WHERE rowid > ?')} ORDER BY rid LIMIT ?`, [lastRowid, batchSize]);
   const ts = ctx.now.toISOString();
   if (rows.length === 0) {
     await ctx.db.batch([{ sql: "UPDATE encryption_backfill_progress SET status = 'done', updated_at = ? WHERE table_name = ? AND column_name = ? AND last_rowid = ?", params: [ts, k.table, k.column, lastRowid] }]);
@@ -462,7 +465,7 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
   for (const k of KEYED_HASH_REGISTRY) {
     const report: HashVerification = { table: k.table, column: k.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [], olderKeyVersion: 0 };
     const current = ringOf(keys, k).current;
-    for (const row of await ctx.db.all<HashRow>(`${hashSelect(k, '')} ORDER BY rowid`)) {
+    for (const row of await ctx.db.all<HashRow>(`${hashSelect(k, '')} ORDER BY rid`)) {
       report.rows++;
       if (row.ownerId !== keys.ownerId) {
         report.foreignOwner.push(String(row.rowId));
@@ -530,11 +533,15 @@ async function divergentSearchText(db: Database, ownerId: string): Promise<{ tab
   ];
 }
 
-export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[]; searchText: { table: string; rowIds: string[] }[] }> {
+export async function verifyBackfill(
+  ctx: BackfillContext,
+  keys: KeyHierarchy,
+  options: { promote?: boolean } = {},
+): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[]; searchText: { table: string; rowIds: string[] }[] }> {
   const fields: FieldVerification[] = [];
   for (const s of FIELD_REGISTRY) {
     const report: FieldVerification = { table: s.table, column: s.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [] };
-    for (const row of await ctx.db.all<FieldRow>(`${selectSql(s, '')} ORDER BY rowid`)) {
+    for (const row of await ctx.db.all<FieldRow>(`${selectSql(s, '')} ORDER BY rid`)) {
       report.rows++;
       if (row.ownerId !== keys.ownerId) {
         report.foreignOwner.push(String(row.rowId));
@@ -566,7 +573,8 @@ export async function verifyBackfill(ctx: BackfillContext, keys: KeyHierarchy): 
   const pending = (await ctx.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM encryption_backfill_progress WHERE status <> 'done'"))!.n;
   const { state } = await encryptionState(ctx.db);
   const ok = clean && pending === 0 && state !== 'plaintext';
-  if (ok && state === 'backfilling') {
+  // F10.10a: `promote: false` checks only (the host command checks search and lookup equivalence before promoting).
+  if (ok && state === 'backfilling' && options.promote !== false) {
     await audited(ctx, 'encryption.backfill_verified', { fields: fields.length, values: fields.reduce((n, f) => n + f.verified, 0), keyedHashes: hashes.reduce((n, h) => n + h.verified, 0) }, [
       { sql: "UPDATE encryption_state SET state = 'verified', updated_at = ? WHERE id = 1 AND state = 'backfilling'", params: [ctx.now.toISOString()] },
     ]);

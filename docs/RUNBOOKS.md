@@ -193,3 +193,15 @@ Synthetic data only until the procedure has been exercised on your own setup. Ev
 
 **Evidence and retention:** `evidence/<id>/` holds the byte copies of the old journal (`original.*` or `pre-initialise.*`), the files moved aside during installation (`moved.*`), any abandoned replacement, and `report-only.json` (ids and reason codes for tombstones that could not be matched to the audit log: kept for investigation, never replayed). Keep them until every relevant backup has expired and every investigation is closed. Nothing deletes them automatically; a numeric period will be set once a backup schedule exists.
 
+## 8c. Activating encrypted storage (reversible; synthetic data only) [host, Linux only]
+
+Real personal data must not be stored until production key storage is decided (ENCRYPTION.md decision 2). Nothing here is irreversible: there is no commit and no plaintext purge.
+
+1. **Prerequisites:** `CONTENT_WRAP_KEYS` set; the key hierarchy set up (`npm run security:recovery-key -w @assistant/api -- setup`, recovery key written down and confirmed); the deletion journal configured and verifying (`npm run security:deletion-journal -w @assistant/api -- verify`); the audit log verifying. **Stop the server.**
+2. `npm run security:encryption -w @assistant/api -- start` (owner password, then type `START ENCRYPTION BACKFILL`).
+3. `-- run` (type `RUN ENCRYPTION BACKFILL`). It can be interrupted at any time; run it again to resume. `Stopped: existing_ciphertext_mismatch ...` names rows whose copy does not match: roll back and investigate.
+4. `-- verify` (type `SWITCH READS TO ENCRYPTED COPIES`). Problems are listed by row id (`missing`, `mismatched`, `corrupt`, `unexpected`, `foreign_owner`) and the state stays `backfilling`. `equivalence_failed` means an encrypted search or lookup would answer differently: the state stays `backfilling`.
+5. Start the server. Reads now come from the encrypted copies; a damaged copy is refused (`encryption_integrity_error`), never replaced by the plaintext.
+6. **To go back:** stop the server, `-- rollback` (type `ROLL BACK TO PLAINTEXT READS`). It reports the plaintext comparison; `plaintext_changed` must never appear (if it does, stop and investigate).
+7. `-- status` shows the state at any time.
+

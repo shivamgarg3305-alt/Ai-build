@@ -1091,6 +1091,22 @@ An audit entry naming a record that is still live, or a missing tombstone, is a 
    - **Any mismatch stops the migration with the plaintext untouched,** and the report lists row ids only.
 6. **Rollback** (any time before commit): switch reads back to the plaintext columns and clear the `*_ct` and `*_mac` columns. **No data is lost,** because the plaintext was never modified. The pre-migration backup remains the last-resort rollback point **until** commit.
 
+### F10.10a: the reversible activation command (built; synthetic data only)
+
+`npm run security:encryption -w @assistant/api -- status | start | run [--batches N] | verify | rollback` (`src/crypto/activation.ts`). It implements steps 3 to 6 above as a host command and nothing beyond them: **there is no committed state, no plaintext purge and no key destruction.**
+
+| Command | Transition | What it does |
+|---|---|---|
+| `status` | none | State, read mode, checkpoint counts, key health. No password, no lock (read-only). |
+| `start` | `plaintext` -> `backfilling` | Audited `encryption.backfill_started`. Every write is dual-written from now on (migration 0021); reads stay plaintext. |
+| `run` | `backfilling` | Resumable batches; each batch and its checkpoint are one atomic write; an existing copy is never overwritten (a copy that does not decrypt to the plaintext stops the run, by row id). `--batches N` stops after N batches. |
+| `verify` | `backfilling` -> `verified` | Every copy decrypted and compared; every keyed hash recomputed; divergent `search_text` refused. Then **equivalence**: memory and life search, sign-in email lookup, import identity lookup, duplicate and conflict detection must give identical answers on the plaintext and the encrypted paths (`activation-equivalence.ts`). Only then a re-verification promotes the state (audited `encryption.backfill_verified`, state-conditional). Reads then come from the copies with no plaintext fallback. |
+| `rollback` | `backfilling` or `verified` -> `plaintext` | Clears only the copies, keyed hashes and checkpoints (audited `encryption.backfill_rolled_back`). The plaintext of every table holding an encrypted field is hashed before and after; any difference is reported (`plaintext_changed`). |
+
+Every state-changing command: Linux only (`unsupported_platform` elsewhere); an interactive terminal; the owner's password; a typed confirmation; the deletion journal's maintenance lock (so the server must be stopped and cannot start meanwhile); refused unless the audit chain verifies and the deletion-journal startup gate passes; refused unless the wrapping key is configured and every key version loads with its server copy and its recovery-key copy. Output is identifiers and counts only.
+
+**Defect fixed in F10.10a:** the backfill batch queries aliased the record id as `rowId`; SQLite identifiers are case-insensitive, so `ORDER BY rowid` resolved to that alias (the random id text). With more rows than a batch, rows came in random order and the checkpoint could pass rows never written. `verify` would have reported them as missing (it never promoted such a state), but a resume could not fill them. The queries now order by the rowid alias `rid`; a regression test runs small batches over many rows.
+
 ### Commitment (irreversible)
 
 7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.
