@@ -397,6 +397,9 @@ export const confirmMemory = (id: string): Promise<void> => apiRequest<void>(`/m
 export const rejectMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}/reject`, { method: 'POST' });
 export const setMemoryExcluded = (id: string, excluded: boolean): Promise<void> =>
   apiRequest<void>(`/memories/${encodeURIComponent(id)}/retrieval`, { method: 'PUT', body: { excluded } });
+/** Family legacy: shareable with family, or private (the default). Sharing asks for the password again. */
+export const setMemorySharing = (id: string, sharing: 'private' | 'family'): Promise<void> =>
+  apiRequest<void>(`/memories/${encodeURIComponent(id)}/sharing`, { method: 'PUT', body: { sharing } });
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteMemory = (id: string): Promise<void> => apiRequest<void>(`/memories/${encodeURIComponent(id)}`, { method: 'DELETE' });
 /** Sensitive: may fail with reauth_required (403). Returns the export document as text, to be saved by the owner. */
@@ -449,6 +452,8 @@ export const setLifeStatus = (id: string, status: 'active' | 'outdated' | 'dispu
   apiRequest<void>(`/life/entities/${lifeId(id)}/status`, { method: 'POST', body: { status } });
 export const setLifeExcluded = (id: string, excluded: boolean): Promise<void> =>
   apiRequest<void>(`/life/entities/${lifeId(id)}/retrieval`, { method: 'PUT', body: { excluded } });
+export const setLifeSharing = (id: string, sharing: 'private' | 'family'): Promise<void> =>
+  apiRequest<void>(`/life/entities/${lifeId(id)}/sharing`, { method: 'PUT', body: { sharing } });
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteLifeEntity = (id: string): Promise<void> => apiRequest<void>(`/life/entities/${lifeId(id)}`, { method: 'DELETE' });
 export const createLifeLink = async (from: { kind: 'entity' | 'memory'; id: string }, to: { kind: 'entity' | 'memory'; id: string }, relation: LifeRelation, note?: string): Promise<LifeLinkInfo> =>

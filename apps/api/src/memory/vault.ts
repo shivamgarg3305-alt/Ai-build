@@ -13,7 +13,7 @@
 //                 any live status -> deleted. Rejected and deleted are final.
 //   erasure       rejecting or deleting replaces the content of the memory and of every version with '' (tombstone).
 //   audit         every change is written in one batch with its F2.5 audit-chain entry; no content in the audit log.
-import type { MemoryCategory, MemoryDetail, MemoryExport, MemoryInfo, MemoryStatus, MemoryVersionInfo } from '@assistant/shared';
+import type { MemoryCategory, MemoryDetail, MemoryExport, MemoryInfo, MemoryStatus, MemoryVersionInfo, Sharing } from '@assistant/shared';
 import { withAuditChain } from '../auth/audit';
 import { sealerFor, type Sealer } from '../crypto/dual-write';
 import { journaledDeletion } from '../journal/deletion-journal';
@@ -61,6 +61,7 @@ interface MemoryRow {
   status: MemoryStatus;
   version: number;
   excluded: number;
+  sharing: Sharing;
   subject: string | null;
   attribute: string | null;
   created_at: string;
@@ -91,7 +92,7 @@ interface VersionRow {
 
 export const MEMORY_MAX_CHARS = 2000;
 const LIVE: readonly MemoryStatus[] = ['candidate', 'active', 'outdated', 'disputed'];
-const MEMORY_COLUMNS = 'id, kind, content, status, version, excluded, subject, attribute, created_at, updated_at, erased_at';
+const MEMORY_COLUMNS = 'id, kind, content, status, version, excluded, sharing, subject, attribute, created_at, updated_at, erased_at';
 const VERSION_COLUMNS =
   'id, memory_id, version, content, evidence_kind, confidence, source_type, source_ref, source_conversation_id, source_message_id, basis, event_time, event_precision, recorded_at, change, reason, created_at, erased_at';
 
@@ -325,6 +326,22 @@ export async function setExcluded(ctx: VaultContext, id: string, excluded: boole
   return getMemory(ctx, id);
 }
 
+/**
+ * Family legacy (docs/FAMILY.md): the owner marks a live memory shareable with family, or private again. A
+ * classification only (no family access exists yet); audited without content. The route asks for a recent password
+ * before anything is marked shareable.
+ */
+export async function setSharing(ctx: VaultContext, id: string, sharing: Sharing): Promise<MemoryDetail> {
+  const row = await load(ctx.db, ctx.userId, id);
+  if (!LIVE.includes(row.status)) throw new AppError(409, 'memory_final', 'This memory was deleted or rejected.');
+  if (row.sharing === sharing) return getMemory(ctx, id);
+  const ok = await audited(ctx, id, sharing === 'family' ? 'memory.marked_shareable' : 'memory.marked_private', {}, (claim) => [
+    { sql: 'UPDATE memories SET sharing = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND sharing = ? AND status = ?', params: [sharing, claim, ctx.now.toISOString(), id, ctx.userId, row.sharing, row.status] },
+  ]);
+  if (!ok) throw conflictError();
+  return getMemory(ctx, id);
+}
+
 /** Rejects a candidate or deletes a memory: erases the content of the memory and of every version (tombstone). */
 async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[], to: 'rejected' | 'deleted', event: string): Promise<void> {
   const row = await load(ctx.db, ctx.userId, id);
@@ -349,7 +366,7 @@ async function erase(ctx: VaultContext, id: string, from: readonly MemoryStatus[
       params: [ts, id, ctx.userId, id, ctx.userId, row.status, row.version],
     },
     {
-      sql: `UPDATE memories SET status = ?, content = '', search_text = '', subject = NULL, attribute = NULL, source_message_id = NULL, metadata = '{}', erased_at = ?, last_claim = ?, updated_at = ?,
+      sql: `UPDATE memories SET status = ?, content = '', search_text = '', subject = NULL, attribute = NULL, source_message_id = NULL, metadata = '{}', sharing = 'private', erased_at = ?, last_claim = ?, updated_at = ?,
                 content_ct = NULL, subject_ct = NULL, attribute_ct = NULL, metadata_ct = ?, content_mac = NULL, subject_mac = NULL, attribute_mac = NULL
             WHERE id = ? AND user_id = ? AND status = ? AND version = ?`,
       params: [to, ts, claim, ts, metadataCt, id, ctx.userId, row.status, row.version],
@@ -392,6 +409,7 @@ async function info(db: Database, userId: string, row: MemoryRow): Promise<Memor
     subject: row.subject,
     attribute: row.attribute,
     excludedFromRetrieval: row.excluded === 1,
+    sharing: row.sharing,
     version: row.version,
     current: current ? versionInfo(current) : null,
     conflicts,
@@ -419,6 +437,8 @@ export interface ListFilters {
   /** Also match earlier (corrected) versions, not only the current content. */
   includeHistory?: boolean | undefined;
   excluded?: 'include' | 'only' | 'hide' | undefined;
+  /** Family legacy: only records marked so. */
+  sharing?: 'private' | 'family' | undefined;
   limit?: number | undefined;
 }
 
@@ -461,6 +481,10 @@ export async function searchMemories(ctx: Pick<VaultContext, 'db' | 'userId'>, f
   }
   if (filters.excluded === 'only') where.push('m.excluded = 1');
   if (filters.excluded === 'hide') where.push('m.excluded = 0');
+  if (filters.sharing) {
+    where.push('m.sharing = ?');
+    params.push(filters.sharing);
+  }
   const versionFilters: string[] = [];
   if (filters.source) {
     versionFilters.push('v.source_type = ?');

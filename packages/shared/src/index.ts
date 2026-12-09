@@ -670,6 +670,8 @@ export const memorySchema = z.object({
   subject: z.string().nullable(),
   attribute: z.string().nullable(),
   excludedFromRetrieval: z.boolean(),
+  /** Family legacy: 'private' (default) or 'family' (shareable once family access exists; nothing is shared today). */
+  sharing: z.enum(['private', 'family']),
   version: z.number().int().positive(),
   current: memoryVersionSchema.nullable(),
   /** Live memories about the same subject and attribute that say something different (never resolved silently). */
@@ -709,6 +711,10 @@ export const correctMemoryRequestSchema = z.strictObject({
 });
 export const memoryStatusRequestSchema = z.strictObject({ status: z.enum(['active', 'outdated', 'disputed']) });
 export const memoryRetrievalRequestSchema = z.strictObject({ excluded: z.boolean() });
+/** Family legacy (docs/FAMILY.md): every record is private unless the owner marks it shareable with family. */
+export const SHARING = ['private', 'family'] as const;
+export type Sharing = (typeof SHARING)[number];
+export const sharingRequestSchema = z.strictObject({ sharing: z.enum(SHARING) });
 
 /** The portable export (docs/MEMORY.md). */
 export const memoryExportSchema = z.object({
@@ -833,6 +839,7 @@ export const lifeEntitySchema = z.object({
   status: z.enum(LIFE_STATUSES),
   title: z.string(),
   excludedFromRetrieval: z.boolean(),
+  sharing: z.enum(['private', 'family']),
   version: z.number().int().positive(),
   current: lifeVersionSchema.nullable(),
   createdAt: z.string(),

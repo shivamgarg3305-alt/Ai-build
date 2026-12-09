@@ -15,7 +15,7 @@ import {
   searchMemories,
   fetchMemory,
   rejectMemory,
-  setMemoryExcluded,
+  setMemoryExcluded, setMemorySharing,
   setMemoryStatus,
 } from '../lib/api';
 
@@ -175,7 +175,7 @@ export function MemoryPage() {
                     <div>
                       <strong>{m.content}</strong>
                       <p className="session-meta">
-                        {CATEGORY_LABEL[m.category]}{m.status !== 'active' ? ` · ${m.status}` : ''}{m.excludedFromRetrieval ? ' · not recalled' : ''}
+                        {CATEGORY_LABEL[m.category]}{m.status !== 'active' ? ` · ${m.status}` : ''}{m.excludedFromRetrieval ? ' · not recalled' : ''}{m.sharing === 'family' ? ' · shareable with family' : ''}
                         {m.version > 1 ? ` · corrected ${m.version - 1}×` : ''} · {provenance(m)}
                       </p>
                       {m.conflicts.length > 0 ? <p className="session-meta"><strong>Contradicts {m.conflicts.length} other {m.conflicts.length === 1 ? 'memory' : 'memories'}.</strong></p> : null}
@@ -215,6 +215,9 @@ export function MemoryPage() {
                       </select>
                       <button type="button" className="btn" aria-label={`${m.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}: ${m.content}`} disabled={flow.busy} onClick={() => act('change recall', () => setMemoryExcluded(m.id, !m.excludedFromRetrieval))}>
                         {m.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}
+                      </button>
+                      <button type="button" className="btn" aria-label={`${m.sharing === 'family' ? 'Make private' : 'Mark shareable with family'}: ${m.content}`} disabled={flow.busy} onClick={() => act('change sharing', () => setMemorySharing(m.id, m.sharing === 'family' ? 'private' : 'family'))}>
+                        {m.sharing === 'family' ? 'Make private' : 'Mark shareable with family'}
                       </button>
                       <button type="button" className="btn" aria-label={`Delete: ${m.content}`} onClick={() => setDeleting(m.id)}>Delete</button>
                     </div>

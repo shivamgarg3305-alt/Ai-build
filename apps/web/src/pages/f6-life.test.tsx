@@ -13,7 +13,7 @@ const version = (title: string, over: Record<string, unknown> = {}) => ({
   version: 1, title, details: {}, note: null, evidence: evidence(), effectiveTime: null, recordedAt: '2026-12-01T10:00:00.000Z', change: 'created', erased: false, ...over,
 });
 const entity = (id: string, type: string, title: string, over: Record<string, unknown> = {}) => ({
-  id, type, status: 'active', title, excludedFromRetrieval: false, version: 1, current: version(title),
+  id, type, status: 'active', title, excludedFromRetrieval: false, sharing: 'private', version: 1, current: version(title),
   createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null, ...over,
 });
 const detail = (e: ReturnType<typeof entity>, over: Record<string, unknown> = {}) => ({

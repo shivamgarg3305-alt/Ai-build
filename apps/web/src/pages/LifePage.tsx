@@ -31,7 +31,7 @@ import {
   fetchLifeEntities,
   fetchLifeEntity,
   fetchTimeline,
-  setLifeExcluded,
+  setLifeExcluded, setLifeSharing,
   setLifeLinkStatus,
   setLifeStatus,
   type LifeChangeInput,
@@ -73,6 +73,7 @@ function summary(e: LifeEntityInfo): string {
   if (e.type === 'decision') parts.push(d.decisionState ?? 'decided');
   if (e.status !== 'active') parts.push(e.status);
   if (e.excludedFromRetrieval) parts.push('not recalled');
+  if (e.sharing === 'family') parts.push('shareable with family');
   parts.push(when(e.current?.effectiveTime));
   return parts.join(' · ');
 }
@@ -370,6 +371,9 @@ export function LifePage() {
               </select>
               <button type="button" className="btn" disabled={flow.busy} onClick={() => act('change recall', async () => { await setLifeExcluded(open.id, !open.excludedFromRetrieval); await refreshOpen(open.id); })}>
                 {open.excludedFromRetrieval ? 'Allow recall' : 'Never recall'}
+              </button>
+              <button type="button" className="btn" disabled={flow.busy} onClick={() => act('change sharing', async () => { await setLifeSharing(open.id, open.sharing === 'family' ? 'private' : 'family'); await refreshOpen(open.id); })}>
+                {open.sharing === 'family' ? 'Make private' : 'Mark shareable with family'}
               </button>
               <button type="button" className="btn" onClick={() => setDeleting({ kind: 'entity', id: open.id })}>Delete</button>
               <button type="button" className="btn" onClick={close}>Close</button>

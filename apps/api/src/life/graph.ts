@@ -19,6 +19,7 @@
 //                entity or a link: untrusted content can never become an authorised fact or relationship.
 //   audit        every change is written in one batch with its F2.5 audit-chain entry; never any text in the audit.
 import type {
+  Sharing,
   LifeChange,
   LifeDetails,
   LifeEntityDetail,
@@ -62,6 +63,7 @@ export interface EntityRow {
   status: LifeStatus;
   version: number;
   excluded: number;
+  sharing: Sharing;
   created_at: string;
   updated_at: string;
   erased_at: string | null;
@@ -107,7 +109,7 @@ export interface LinkRow {
   updated_at: string;
 }
 
-export const ENTITY_COLUMNS = 'id, type, title, status, version, excluded, created_at, updated_at, erased_at';
+export const ENTITY_COLUMNS = 'id, type, title, status, version, excluded, sharing, created_at, updated_at, erased_at';
 export const VERSION_COLUMNS =
   'id, entity_id, version, title, details, note, evidence_kind, confidence, source_type, source_ref, basis, effective_time, effective_precision, end_time, recorded_at, change, created_at, erased_at';
 export const LINK_COLUMNS =
@@ -511,6 +513,21 @@ export async function setEntityExcluded(ctx: LifeContext, id: string, excluded: 
 }
 
 /**
+ * Family legacy (docs/FAMILY.md): the owner marks a live record shareable with family, or private again. A
+ * classification only (no family access exists yet); audited without content.
+ */
+export async function setEntitySharing(ctx: LifeContext, id: string, sharing: Sharing): Promise<LifeEntityDetail> {
+  const row = await loadEntity(ctx.db, ctx.userId, id);
+  if (!LIVE.includes(row.status)) throw new AppError(409, 'life_final', 'This record was deleted.');
+  if (row.sharing !== sharing) {
+    await audited(ctx, 'life_entities', id, sharing === 'family' ? 'life.marked_shareable' : 'life.marked_private', {}, (claim) => [
+      { sql: 'UPDATE life_entities SET sharing = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND sharing = ? AND status = ?', params: [sharing, claim, ctx.now.toISOString(), id, ctx.userId, row.sharing, row.status] },
+    ]);
+  }
+  return getEntity(ctx, id);
+}
+
+/**
  * Deletes a record: erases the title, details, notes and sources of the entity and of every version, and erases every
  * relationship that touches it (tombstones). Ids, types, times, version numbers and the audit entry remain.
  */
@@ -546,7 +563,7 @@ export async function deleteEntity(ctx: LifeContext, id: string): Promise<void> 
     },
     ...versionErasures,
     {
-      sql: "UPDATE life_entities SET status = 'deleted', title = '', title_ct = NULL, search_text = '', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
+      sql: "UPDATE life_entities SET status = 'deleted', title = '', title_ct = NULL, search_text = '', sharing = 'private', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
       params: [ts, claim, ts, id, ctx.userId, row.status, row.version],
     },
   ]));
@@ -624,6 +641,7 @@ export function entityInfo(row: EntityRow, current: VersionRow | undefined): Lif
     status: row.status,
     title: row.title,
     excludedFromRetrieval: row.excluded === 1,
+    sharing: row.sharing,
     version: row.version,
     current: current ? versionInfo(current) : null,
     createdAt: row.created_at,
@@ -657,6 +675,8 @@ export interface EntityFilters {
   status?: LifeStatus[] | undefined;
   q?: string | undefined;
   excluded?: 'include' | 'only' | 'hide' | undefined;
+  /** Family legacy: only records marked so. */
+  sharing?: 'private' | 'family' | undefined;
   limit?: number | undefined;
 }
 
@@ -684,6 +704,10 @@ export async function searchEntities(ctx: Reader, filters: EntityFilters): Promi
   }
   if (filters.excluded === 'only') where.push('e.excluded = 1');
   if (filters.excluded === 'hide') where.push('e.excluded = 0');
+  if (filters.sharing) {
+    where.push('e.sharing = ?');
+    params.push(filters.sharing);
+  }
   const limit = Math.min(Math.max(filters.limit ?? 200, 1), 500);
   const select = `SELECT ${ENTITY_COLUMNS.split(', ').map((c) => `e.${c}`).join(', ')} FROM life_entities e WHERE ${where.join(' AND ')} ORDER BY e.updated_at DESC, e.rowid DESC`;
   const current = async (rows: EntityRow[]) => {

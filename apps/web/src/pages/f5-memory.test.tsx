@@ -10,7 +10,7 @@ const version = (content: string, over: Record<string, unknown> = {}) => ({
   ...over,
 });
 const memory = (id: string, content: string, over: Record<string, unknown> = {}) => ({
-  id, category: 'fact', status: 'active', content, subject: null, attribute: null, excludedFromRetrieval: false, version: 1,
+  id, category: 'fact', status: 'active', content, subject: null, attribute: null, excludedFromRetrieval: false, sharing: 'private', version: 1,
   current: version(content), conflicts: [], createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null, ...over,
 });
 const reauthRequired = () => apiError(403, 'reauth_required', 'Please enter your password again to continue.', { maxAgeSeconds: 600 });
@@ -64,6 +64,30 @@ describe('Memory page (F5)', () => {
     await waitFor(() => expect(calls.find((c) => c.key === 'POST /memories/m1/corrections')?.body).toEqual({ content: 'Lives in Nagpur', reason: 'Moved in May', expectedVersion: 1 }));
     fireEvent.change(screen.getByLabelText('Search memories'), { target: { value: 'pune' } });
     await waitFor(() => expect(calls.some((c) => c.key === 'GET /memories' && new URLSearchParams(c.search).get('q') === 'pune')).toBe(true));
+  });
+
+  it('marks a memory shareable with family after a password check, and private again (family legacy)', async () => {
+    let fresh = false;
+    let shared = false;
+    const { calls } = mockFetch({
+      'GET /memories': () => json({ memories: [memory('m1', 'Synthetic family recipe', { sharing: shared ? 'family' : 'private' })] }),
+      'PUT /memories/m1/sharing': (call) => {
+        const body = call.body as { sharing: string };
+        if (body.sharing === 'family' && !fresh) return reauthRequired();
+        shared = body.sharing === 'family';
+        return json({ memory: { ...memory('m1', 'Synthetic family recipe', { sharing: shared ? 'family' : 'private' }), versions: [] } });
+      },
+      'POST /auth/reauth': () => ((fresh = true), new Response(null, { status: 204 })),
+    });
+    render(<MemoryPage />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Mark shareable with family: Synthetic family recipe' }));
+    const form = await screen.findByRole('form', { name: 'Confirm with your password' });
+    fireEvent.change(within(form).getByLabelText('Password'), { target: { value: 'correct horse battery staple' } });
+    fireEvent.submit(form);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Make private: Synthetic family recipe' })).toBeTruthy());
+    expect(screen.getByText(/shareable with family/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Make private: Synthetic family recipe' }));
+    await waitFor(() => expect(calls.filter((c) => c.key === 'PUT /memories/m1/sharing').map((c) => c.body)).toEqual([{ sharing: 'family' }, { sharing: 'family' }, { sharing: 'private' }]));
   });
 
   it('deletes only after confirmation and a password check', async () => {

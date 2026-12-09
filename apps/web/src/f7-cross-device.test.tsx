@@ -94,7 +94,7 @@ const evidence = { kind: 'owner_stated', confidence: 'high', source: { type: 'ow
 const memEvidence = { kind: 'owner_stated', confidence: 'high', source: { type: 'owner', ref: 'stated by the owner in EVIE' }, conversationId: null, messageId: null, basis: [] };
 const memVersion = (content: string, version = 1) => ({ version, content, evidence: memEvidence, eventTime: null, recordedAt: '2026-12-01T10:00:00.000Z', change: version === 1 ? 'created' : 'corrected', reason: null, erased: false });
 const memory = (content: string, version = 1) => ({
-  id: 'm1', category: 'fact', status: 'active', content, subject: null, attribute: null, excludedFromRetrieval: false, version,
+  id: 'm1', category: 'fact', status: 'active', content, subject: null, attribute: null, excludedFromRetrieval: false, sharing: 'private', version,
   current: memVersion(content, version), conflicts: [], createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null,
 });
 
@@ -137,7 +137,7 @@ describe('F7 memory and life: newer server data is never overwritten by a stale 
 });
 
 const lifeVersion = (title: string) => ({ version: 1, title, details: {}, note: null, evidence, effectiveTime: null, recordedAt: '2026-12-01T10:00:00.000Z', change: 'created', erased: false });
-const entity = (id: string, title: string) => ({ id, type: 'event', status: 'active', title, excludedFromRetrieval: false, version: 1, current: lifeVersion(title), createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null });
+const entity = (id: string, title: string) => ({ id, type: 'event', status: 'active', title, excludedFromRetrieval: false, sharing: 'private', version: 1, current: lifeVersion(title), createdAt: '2026-12-01T10:00:00.000Z', updatedAt: '2026-12-01T10:00:00.000Z', erasedAt: null });
 const detail = (e: ReturnType<typeof entity>) => ({ ...e, versions: [e.current], states: [{ ...e.current, correctedBy: [], current: true }], links: [], relatedDecisions: [], asOf: null });
 const timeline = { items: [], undated: [], unplacedMemories: 0 };
 

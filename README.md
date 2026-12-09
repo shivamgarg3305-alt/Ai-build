@@ -136,6 +136,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - EVIE **does not work offline** and has no push or background sync.
   - Tested in Chromium, plus emulated Pixel 7 and iPhone-size viewports. **Not on real devices, and not in WebKit.**
   - See [docs/CROSS_DEVICE.md](docs/CROSS_DEVICE.md) and [docs/ANDROID.md](docs/ANDROID.md) (the future Android path: installed PWA first, then a Trusted Web Activity, then native only for capabilities the web cannot provide, on the same API after a separate native device-auth design).
+- **Family legacy, slice 1 (sharing classification):** every memory and life record is private unless the owner marks it shareable with family (a recent password is needed to share; erasure makes a record private again). A classification only: **no family access exists yet**, and the rest of the phase waits for owner decisions. See [docs/FAMILY.md](docs/FAMILY.md).
 - **Life understanding (F6):**
   - A chronological timeline of the owner's life: people, places, events, experiences, projects, goals, milestones, decisions, preferences and beliefs, plus dated memories.
   - When something happened is kept separate from when it was recorded. Approximate dates stay approximate, and unknown dates are never invented.

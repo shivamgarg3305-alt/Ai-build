@@ -9,6 +9,7 @@ import {
   createLifeLinkRequestSchema,
   lifeLinkStatusRequestSchema,
   lifeRetrievalRequestSchema,
+  sharingRequestSchema,
   lifeStatusRequestSchema,
   lifeVersionRequestSchema,
   type LifeEntityType,
@@ -30,6 +31,7 @@ import {
   getLink,
   searchEntities,
   setEntityExcluded,
+  setEntitySharing,
   setEntityStatus,
   setLinkStatus,
   timeline,
@@ -37,7 +39,7 @@ import {
 } from '../../life/graph';
 import { EXPORT_MIN_ITERATIONS, sealExport } from '../../crypto/export-envelope';
 import { requireOwner } from '../../middleware/require-auth';
-import { requireRecentAuth } from '../../middleware/reauth';
+import { isRecentlyAuthenticated, reauthRequired, requireRecentAuth } from '../../middleware/reauth';
 import { parseJson } from '../../middleware/validate';
 import { nowOf, type Services } from '../../services';
 
@@ -68,6 +70,7 @@ export function lifeRoutes(services: Services) {
       (types && types.some((t) => !(LIFE_ENTITY_TYPES as readonly string[]).includes(t))) ||
       (statuses && statuses.some((s) => !(LIFE_STATUSES as readonly string[]).includes(s))) ||
       (q['excluded'] !== undefined && !['include', 'only', 'hide'].includes(q['excluded'])) ||
+      (q['sharing'] !== undefined && !['private', 'family'].includes(q['sharing'])) ||
       (q['q'] !== undefined && q['q'].length > 200) ||
       (q['limit'] !== undefined && !/^\d{1,3}$/.test(q['limit']))
     ) throw bad();
@@ -78,6 +81,7 @@ export function lifeRoutes(services: Services) {
       status: statuses as LifeStatus[] | undefined,
       q: q['q'],
       excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
+      sharing: q['sharing'] as 'private' | 'family' | undefined,
       limit: q['limit'] ? Number(q['limit']) : undefined,
     });
     return c.json({ entities, ...(limited ? { limited: true } : {}) });
@@ -163,6 +167,13 @@ export function lifeRoutes(services: Services) {
   routes.put('/entities/:id/retrieval', requireOwner(services), async (c) => {
     const { excluded } = await parseJson(c, lifeRetrievalRequestSchema);
     return c.json({ entity: await setEntityExcluded(ctx(c), c.req.param('id'), excluded) });
+  });
+
+  // Family legacy: marking a record shareable needs a recent password; making it private again does not.
+  routes.put('/entities/:id/sharing', requireOwner(services), async (c) => {
+    const { sharing } = await parseJson(c, sharingRequestSchema);
+    if (sharing === 'family' && !isRecentlyAuthenticated(c.get('auth'), services)) throw reauthRequired(services);
+    return c.json({ entity: await setEntitySharing(ctx(c), c.req.param('id'), sharing) });
   });
 
   routes.delete('/entities/:id', requireRecentAuth(services), async (c) => {

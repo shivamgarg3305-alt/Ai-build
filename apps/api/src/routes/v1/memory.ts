@@ -7,6 +7,7 @@ import {
   correctMemoryRequestSchema,
   createMemoryRequestSchema,
   memoryRetrievalRequestSchema,
+  sharingRequestSchema,
   memoryStatusRequestSchema,
   type MemoryCategory,
   type MemoryStatus,
@@ -24,12 +25,13 @@ import {
   searchMemories,
   rejectCandidate,
   setExcluded,
+  setSharing,
   setStatus,
   type VaultContext,
 } from '../../memory/vault';
 import { EXPORT_MIN_ITERATIONS, sealExport } from '../../crypto/export-envelope';
 import { requireOwner } from '../../middleware/require-auth';
-import { requireRecentAuth } from '../../middleware/reauth';
+import { isRecentlyAuthenticated, reauthRequired, requireRecentAuth } from '../../middleware/reauth';
 import { parseJson } from '../../middleware/validate';
 import { nowOf, type Services } from '../../services';
 
@@ -59,6 +61,7 @@ export function memoryRoutes(services: Services) {
       (source !== undefined && !['owner', 'document', 'conversation'].includes(source)) ||
       ['eventFrom', 'eventTo', 'recordedFrom', 'recordedTo'].some((k) => q[k] !== undefined && !isoDate.test(q[k]!)) ||
       (q['excluded'] !== undefined && !['include', 'only', 'hide'].includes(q['excluded'])) ||
+      (q['sharing'] !== undefined && !['private', 'family'].includes(q['sharing'])) ||
       (q['q'] !== undefined && q['q'].length > 200) ||
       (q['limit'] !== undefined && !/^\d{1,3}$/.test(q['limit']));
     if (bad) throw AppError.validation([{ path: 'query', message: 'Invalid filter.' }]);
@@ -75,6 +78,7 @@ export function memoryRoutes(services: Services) {
       recordedTo: q['recordedTo'],
       includeHistory: q['history'] === '1',
       excluded: q['excluded'] as 'include' | 'only' | 'hide' | undefined,
+      sharing: q['sharing'] as 'private' | 'family' | undefined,
       limit: q['limit'] ? Number(q['limit']) : undefined,
     });
     return c.json({ memories, ...(limited ? { limited: true } : {}) });
@@ -159,6 +163,12 @@ export function memoryRoutes(services: Services) {
   routes.put('/:id/retrieval', requireOwner(services), async (c) => {
     const { excluded } = await parseJson(c, memoryRetrievalRequestSchema);
     return c.json({ memory: await setExcluded(ctx(c), c.req.param('id'), excluded) });
+  });
+  // Family legacy: marking a memory shareable needs a recent password; making it private again does not.
+  routes.put('/:id/sharing', requireOwner(services), async (c) => {
+    const { sharing } = await parseJson(c, sharingRequestSchema);
+    if (sharing === 'family' && !isRecentlyAuthenticated(c.get('auth'), services)) throw reauthRequired(services);
+    return c.json({ memory: await setSharing(ctx(c), c.req.param('id'), sharing) });
   });
   routes.delete('/:id', requireRecentAuth(services), async (c) => {
     await deleteMemory(ctx(c), c.req.param('id'));

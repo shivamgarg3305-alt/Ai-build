@@ -679,6 +679,7 @@ The "Table" column is the table, or the area for groups of tables.
 | `memories` | `subject`, `attribute` | **E + K** | `subject_mac` and `attribute_mac` keep contradiction detection. |
 | `memories` | `search_text` | **X** | Replaced by `content_mac` (duplicates) and in-memory search. |
 | `memories` | `metadata` | **E** | Unused today (`{}`); encrypted if ever used. |
+| `memories`, `life_entities` | `sharing` | R | Family legacy classification (`private` or `family`; migration 0026, docs/FAMILY.md). No content. |
 | `memories` | `kind`, `status`, `version`, `excluded`, times, `erased_at` | R | Structure. |
 | `memory_versions` | `content`, `source_ref`, `reason` | **E** | Erased versions: **T**. |
 | `memory_versions` | `event_time`, `event_precision` | **R** | **Privacy trade-off (decision 7).** |
