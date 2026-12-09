@@ -19,7 +19,8 @@
     "security:encryption": "tsx src/security/encryption-cli.ts",
     "security:backup": "tsx src/security/backup-cli.ts",
     "security:schema-migrate": "tsx src/security/schema-migrate-cli.ts",
-    "security:preflight": "tsx src/security/preflight-cli.ts"
+    "security:preflight": "tsx src/security/preflight-cli.ts",
+    "security:commit": "tsx src/security/commit-cli.ts"
   },
   "dependencies": {
     "@assistant/shared": "*",

@@ -29,6 +29,8 @@ import { correctMemory, createMemory, deleteMemory } from '../src/memory/vault';
 import { CSRF_HEADERS, MIGRATIONS_DIR, PASSWORD, client, createTestApp, registerOwner, sessionTokenOf } from './helpers';
 import { recordMarkerInDatabase, syntheticCommit, writeJournalMarker } from './commitment-fixture';
 
+// Several file-backed worlds per test: near vitest's 5s default alone, over it under a parallel full run.
+vi.setConfig({ testTimeout: 120_000 });
 const temps: string[] = [];
 afterAll(() => temps.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const START = Date.parse('2026-12-09T09:00:00.000Z');

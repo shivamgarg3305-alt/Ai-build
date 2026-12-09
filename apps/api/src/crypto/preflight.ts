@@ -223,15 +223,24 @@ export async function commitmentPreflight(env: BackupEnv, options: PreflightOpti
           }
         })
         .sort((x, y) => Date.parse(y.createdAt ?? '') - Date.parse(x.createdAt ?? ''));
-      const newest = current[0];
+      // Among those, prefer one whose journal set holds exactly the live journal head too (two backups of one database
+      // state can differ in their journal: a journal-only entry between them).
+      const jhead = await jdb.first<{ seq: number; mac: string }>('SELECT seq, mac FROM deletion_journal_head WHERE id = 1');
+      const journalCurrent = (id: string) => {
+        try {
+          const jm = readSet(env, 'journal', id).manifest['journal']?.['head'];
+          return jhead?.seq === jm?.seq && jhead?.mac === jm?.mac;
+        } catch {
+          return false;
+        }
+      };
+      const newest = current.find((b) => journalCurrent(b.id)) ?? current[0];
       if (!newest) return failed('backup', 'backup_not_current');
       const age = env.now().getTime() - Date.parse(newest.createdAt ?? '');
       if (!(age >= 0 && age <= (options.maxBackupAgeMs ?? 24 * 60 * 60_000))) return failed('backup', 'backup_stale', { backupId: newest.id });
       const journalSet = listBackups(env, 'journal').find((b) => b.id === newest.id && b.complete);
       if (!journalSet) return failed('backup', 'journal_backup_missing', { backupId: newest.id });
-      const jhead = await jdb.first<{ seq: number; mac: string }>('SELECT seq, mac FROM deletion_journal_head WHERE id = 1');
-      const jm = readSet(env, 'journal', newest.id).manifest['journal']?.['head'];
-      if (jhead?.seq !== jm?.seq || jhead?.mac !== jm?.mac) return failed('backup', 'journal_backup_not_current', { backupId: newest.id });
+      if (!journalCurrent(newest.id)) return failed('backup', 'journal_backup_not_current', { backupId: newest.id });
       await verifyBackup(env, 'primary', newest.id, options.recoveryKey);
       await verifyBackup(env, 'journal', newest.id, options.recoveryKey);
       ok('backup', { backupId: newest.id });

@@ -1549,7 +1549,157 @@ The Stage B and part 1 tests now commit through the synthetic fixture. Behaviour
 4. It restored B0: verified and restorable, and the preflight then correctly reported `older_key_version_present`.
 5. The pre-part-3 code restored B1 (re-keyed). Verification was clean with no older version, and the duplicate check, writes and a journaled deletion all worked.
 
+### F10.12 Stage C part 4: the commitment and the plaintext purge (built; executed on SYNTHETIC data only)
+
+**Irreversible.** Once the commitment row and its marker exist, nothing can return the database to plaintext: no rollback, no decommitment, and restore refuses every older backup. The purge itself cannot be undone inside the database; the values live on only in their encrypted copies. Executed only on synthetic development databases created for this purpose (see the final report). No real or unidentified database has been committed or purged.
+
+*Command:* `npm run security:commit -w @assistant/api` (`crypto/commit.ts`, `security/commit-cli.ts`).
+
+*Exact procedure.* One maintenance lock, held from the first check to the last. The server cannot start while it is held, and the lock is refused while the server runs, so no application write happens during the commitment or the purge.
+1. The owner's password, then the offline recovery key: required, and checked read-only against every key version and the canary.
+2. The typed confirmation `COMMIT ENCRYPTION AND PURGE PLAINTEXT`.
+3. A fresh encrypted backup (database and journal sets), verified end to end.
+4. The commitment preflight (part 3), run **under this lock after that backup**. Every one of its 16 checks must pass.
+5. Rechecked immediately before the commitment: the audit head is still the backup's, there is no commitment, the state is `verified`, and the evidence still says "never committed".
+6. **Commitment, write-ahead.** First the journal marker (generation 1, naming the current audit head). Then ONE audited primary batch with the `encryption_commitment` row and the `encryption.commitment_marker` audit record. Both sides must then classify as `committed` (part 2).
+7. **Purge** (inventory below):
+   - `PRAGMA secure_delete = ON` for the purging connection.
+   - Per row, ONE conditional statement. It sets a column's plaintext to NULL only after that column's copy has been decrypted under its full binding and found byte-identical to the plaintext. It applies only if every column and copy is still as read.
+   - The row's derived plaintext goes in the same statement once its source has none left.
+   - Each batch's statements and its `encryption.purge_progress` entry (table and row count) form one atomic audited batch.
+   - After each batch, every planned value must be NULL.
+8. **Verification after the purge** (`verifyPurged`):
+   - no plaintext left in the inventory;
+   - every copy and keyed hash verifies from the copies alone (part 2);
+   - keyed hashes are on the current versions;
+   - integrity, foreign keys, owner isolation (one owner binding, no other owner's rows), the audit chain, the journal gate, and commitment evidence that is `committed`.
+9. `encryption.purge_completed`, written once, with counts.
+10. **Remnants:**
+    - `wal_checkpoint(TRUNCATE)`, an in-place `VACUUM`, then `wal_checkpoint(TRUNCATE)` again.
+    - A byte scan of the database file and WAL for every decrypted value of 8 bytes or more (held in memory only, wiped after).
+    - Any value found stops the command.
+11. **A post-commitment backup**, verified: the anchor that makes every older backup unrestorable (part 2).
+
+*Exact purge inventory:*
+- **The 32 encrypted fields of `FIELD_REGISTRY`** (section 8) are set to NULL wherever the plaintext is non-empty and its copy verifies. Left unchanged:
+  - erased tombstones (`''`, or `'{}'` with no copy);
+  - NULLs;
+  - every copy (`*_ct`), keyed hash, identifier, owner, timestamp, status and relationship.
+- **Derived plaintext:**
+  - `memories.search_text` (source `content`);
+  - `life_entities.search_text` (source `title`);
+  - `integration_records.content_hash` (source `title`);
+  - `action_requests.payload_hash` (source `payload`);
+  - `action_approvals.payload_hash`, wherever the approval carries its keyed hash.
+- **`exchange_requests.request_hash`:** only past its 7-day retention (owner decision 1). Younger ones stay until the retention rule clears them; the application does so at every claim. The command reports how many remain.
+- **Nothing else is touched:** no schema, no other table, no key, no backup.
+
+*Crash and recovery* (running the command again; tested at every phase):
+- **Before the marker:** nothing changed; it starts over.
+- **Marker written, database half not (PENDING):**
+  - every encrypted write is refused meanwhile (part 2);
+  - running again completes the database half, but only if the preflight passes except for the three failures the marker itself causes;
+  - a verified backup must hold exactly this database state, with the journal exactly one entry (that marker) behind; otherwise it is refused (`no_backup_of_this_state`).
+- **Committed, purge incomplete or not started:** running again (password and recovery key) passes the journal gate, then resumes the purge. Already-purged rows no longer match.
+- **Purged, before the remnant step or the anchor backup:** running again verifies, writes `purge_completed` only if missing, scrubs, scans and takes a new anchor backup. It is idempotent.
+- **Every refusal and stop** reports a code and changes nothing further: a failed preflight, a wrong or missing recovery key, a missing wrapping key, inconsistent or stale commitment evidence, a tampered, missing or different copy, a foreign owner, a row changed meanwhile, or failed verification.
+
+*Backup and restore implications:*
+- The pre-commitment backup taken in step 3 and every earlier backup are **kept**, as this stage's boundaries require. They stay encrypted under the backup keys, but they contain the plaintext. Restore refuses them once commitment is established (`backup_precedes_commitment`, part 2).
+- Only backups taken after the commitment are restorable.
+- **Physical erasure of older backups and of exports already given out is NOT performed and NOT claimed.** That is a separate owner decision.
+
+*Old code:*
+- **The database rules (0024/0025) refuse plaintext after commitment,** whatever code runs: `dual_write_required` and `plaintext_after_commitment`.
+- **Code from parts 2 and 3** requires the journal marker and writes ciphertext only.
+- **Code from before part 2** writes ciphertext only (part 1) or is refused by the rules.
+- **Code from before encryption** cannot write plaintext into a committed database.
+
+*Key retirement:*
+- **No key is retired, rotated or removed** by this stage. Older index and lookup key versions, data keys, wrapping keys and recovery material all stay.
+- **Retiring a data key** would make its copies unreadable: never without re-encryption (deferred, D5).
+- **Retiring an index or lookup key** requires every keyed hash on a newer version (part 3). Unkeyed exchange request hashes must also have expired, because their keyed hashes cannot be re-keyed.
+
+*Data remaining outside the purge boundary:*
+- **Older backups** (encrypted).
+- **Exports already given out.**
+- **Unkeyed exchange-request hashes still inside their 7-day retention.**
+- **The mock provider's own credential references.** `integration_mock_credentials.ref` (classified R: it stands in for the external provider and holds no personal data) also holds each integration's credential reference. The byte scan therefore exempts `integration_connections.credential_ref` explicitly and reports the count.
+- **Readable fields classified R** in section 8: structure, statuses, dates, ids.
+- **Any copy outside the primary database file:** operating-system or filesystem snapshots, swap, earlier copies of the file. SQLite's own free pages are covered by `secure_delete` and `VACUUM`, and the byte scan checks the file and WAL.
+- **Cloudflare D1 time travel:** not applicable; D1 is not used.
+
+*Remaining limitations:*
+- The byte scan covers values of 8 bytes or more (shorter ones could match unrelated bytes); it reports how many it skipped.
+- The commitment is single-owner (one owner binding), as is EVIE.
+- Physical media erasure is not in scope.
+
+*Deviations from steps 7 to 10 below (the original plan):*
+- Pre-commit backups and exports are **not destroyed** (this stage's boundary). Restore refuses them instead.
+- The remnant purge uses an in-place `VACUUM` after `secure_delete`, not `VACUUM INTO` and a swap. The byte scan then checks the rebuilt file.
+- The audit record of the commitment is `encryption.commitment_marker` (with `encryption.purge_progress` and `encryption.purge_completed`), not `encryption.committed`.
+- The rules and rebuilds of step 8 were built in Stage B (0024) and part 1 (0025).
+
+*Verification:* `test/f10-12-stage-c4.test.ts` (21 tests, synthetic data, throwaway databases) covers:
+- the full run, with every pre-purge value compared byte for byte with its decrypted copy;
+- the exact inventory purged, nothing else changed, keys kept;
+- the byte scan;
+- sign-in, memories, duplicate detection, the life graph and integrations through encrypted reads;
+- a purged action approved and executed;
+- plaintext writes refused;
+- post-commitment backup and restore (including with the live files lost), and the pre-commitment backup refused;
+- refusals before anything irreversible (terminal, password, recovery key, confirmation, server running, preflight not ready);
+- crashes before the marker, after the marker (pending, completion refused without a backup of that state), after the commitment, mid-purge and before the remnant step;
+- tampered and different copies, a missing copy, a missing wrapping key, a wrong recovery key, a stale journal, a foreign owner, a row changed meanwhile;
+- every `verifyPurged` failure on its own;
+- resume with a broken audit chain;
+- an approval carrying only its unkeyed hash (kept; verification then stops the command);
+- an exchange-request hash past retention (cleared);
+- a value planted in a readable column (the byte scan stops the command);
+- completing a pending commitment refused when any other check fails, or when the only backup of that state has an older journal;
+- an erasure after commitment (its `'{}'` tombstone is not plaintext).
+
+*Defects found and fixed while testing:*
+- **The preflight's choice of backup.** When several backups hold the same database state, it now prefers one whose journal head is also current.
+- **`remainingPlaintext` and erasure tombstones.** It counted the `'{}'` tombstone that an erasure after commitment writes. That tombstone has no content and is no longer counted.
+
+*Mutation testing:* 42 mutants of the commitment, purge, verification and recovery safeguards. 37 are caught; every non-equivalent survivor of the first run got a targeted test. The 5 remaining survivors are equivalent:
+- **The tombstone exemption in the purge.** The command runs only on a database whose verification passed, which proves every non-empty plaintext, `'{}'` included, has a matching copy. Erasure paths write `'{}'` with a copy too, so a `'{}'` without a copy never reaches the purge.
+- **The "source already purged" condition for derived plaintext.** In a verified database every non-empty source is purged in the same statement, and every erasure leaves the derived value empty or NULL with its blanked source.
+- **`secure_delete`.** The command always runs `VACUUM`, which rebuilds the file from live rows only, and then truncates the WAL before the byte scan. Removing `VACUUM` itself is caught.
+- **The "changed since the backup" recheck.** The preflight, run after that backup under the same lock, already requires a backup holding exactly the live audit head. Nothing can write in between.
+- **The final "both sides committed" check.** The marker and its record were written just before, and a failure throws first. On resume, the journal gate, which includes the verdict, passed immediately before.
+
+All five are kept as defence in depth.
+
+*Executed on synthetic data:*
+1. A dedicated development database, journal and backup folders were created in the session scratchpad, holding only generated synthetic data. All 35 encrypted values were synthetic, with freshly generated synthetic secrets. No other database exists in this environment.
+2. The real `security:preflight` reported NOT READY: 15 checks passed and `backup (no_backup)` failed.
+3. The real `security:commit` then completed:
+   - a pre-commitment backup, verified;
+   - the preflight under the lock, with every check passed;
+   - commitment at generation 1;
+   - 35 values purged across 20 encrypted fields, plus 4 derived search texts;
+   - remnant scrub, and a byte scan of 27 values with none found;
+   - a post-commitment backup, verified.
+4. Independently verified on the executed target:
+   - every value decrypts to its pre-purge original;
+   - no plaintext or derived plaintext is left;
+   - keyed hashes are current, `verifyPurged` is clean, the audit chain verifies, and the commitment evidence agrees;
+   - a scan of 22 files in the target (database, journal, backup manifests and encrypted sets) found no synthetic content, and neither did the command output.
+5. On copies of the target:
+   - the pre-commitment backup was refused, both live and with both live files lost;
+   - the post-commitment backup restored with its own journal;
+   - sign-in, memories, the life graph and conversations worked;
+   - a plaintext SQL write was refused.
+6. Old code on copies of the target:
+   - the pre-part-1 code (`fcfc9ad`) could not sign in (409) and wrote nothing;
+   - the part 3 code (`01cf4ae`) worked and wrote ciphertext only;
+   - in both cases no plaintext was reintroduced.
+
 ### Commitment (irreversible)
+
+(The original plan. As built: see "Stage C part 4" above, including its deviations.)
 
 7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.
 8. **Clear plaintext:**

@@ -12,9 +12,12 @@
 // recording the marker. An interruption between the two leaves a PENDING marker, recognisable because the primary audit
 // head is still exactly the one the marker names; anything else is a database that is behind the journal.
 //
-// NOTHING IN THIS MODULE WRITES A COMMITMENT OR A MARKER. It reads and classifies. Commitment itself is the later stage.
+// F10.12 Stage C part 4: the two halves of a marker write (writeJournalMarker, recordMarkerInDatabase) live here; the ONLY
+// caller in the application is the owner-approved commitment command (crypto/commit.ts), under the maintenance lock.
+import { withAuditChain } from '../auth/audit';
 import type { Database } from '../db/types';
-import { isCommitmentMarker, type JournalEntry } from '../journal/deletion-journal';
+import type { SessionKey } from '../env';
+import { isCommitmentMarker, type DeletionJournal, type JournalEntry } from '../journal/deletion-journal';
 
 export const COMMITMENT_MARKER_EVENT = 'encryption.commitment_marker';
 
@@ -200,4 +203,76 @@ export function assessCommitment(d: DatabaseCommitmentEvidence, j: JournalCommit
 /** Both sides, read and classified (the journal's macs are NOT checked here: gateCheck verifies the chain first). */
 export async function commitmentVerdict(db: Database, journalEntries: readonly JournalEntry[]): Promise<CommitmentVerdict> {
   return assessCommitment(await databaseCommitmentEvidence(db), journalCommitmentEvidence(journalEntries));
+}
+
+// ---- writing a marker (F10.12 Stage C part 4; the commitment command only) -----------------------------------------
+
+export interface WrittenMarker {
+  commitmentId: string;
+  generation: number;
+  entry: JournalEntry;
+  committedAt: string;
+  dkVersion: string | null;
+}
+
+/**
+ * The journal half (write-ahead): the next generation's marker, written against the database's CURRENT audit head. For
+ * generation 1 the commitment identity is derived from `now` and the data-key version; later generations name the same
+ * commitment. Nothing is written to the primary database.
+ */
+export async function writeJournalMarker(db: Database, journal: DeletionJournal, now: Date, event = 'committed'): Promise<WrittenMarker> {
+  const ownerId = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1'))!.user_id;
+  const d = await databaseCommitmentEvidence(db);
+  const existing = await journal.commitmentMarkers();
+  const generation = existing.length + 1;
+  let committedAt: string;
+  let dkVersion: string | null;
+  if (d.committed) {
+    committedAt = d.committedAt!;
+    dkVersion = d.dkVersion;
+  } else if (existing.length > 0) {
+    const first = JSON.parse(existing[0]!.marker!) as { committedAt: string; dkVersion: string | null };
+    committedAt = first.committedAt;
+    dkVersion = first.dkVersion;
+  } else {
+    committedAt = now.toISOString();
+    dkVersion = (await db.first<{ dk_version: string | null }>('SELECT dk_version FROM encryption_state WHERE id = 1'))!.dk_version;
+  }
+  const commitmentId = await commitmentIdOf(ownerId, committedAt, dkVersion);
+  const head = (await db.first<{ seq: number; mac: string }>('SELECT seq, mac FROM audit_chain_head WHERE id = 1'))!;
+  const entry = await journal.appendCommitmentMarker({
+    commitmentId,
+    ownerId,
+    generation,
+    recordedAt: now,
+    marker: markerText({ v: 1, event: generation === 1 ? 'committed' : event, generation, commitmentId, ownerId, committedAt, dkVersion, database: { auditSeq: head.seq, auditMac: head.mac } }),
+  });
+  return { commitmentId, generation, entry, committedAt, dkVersion };
+}
+
+/** The primary half: (generation 1) the commitment row, and the audit entry recording the marker; ONE audited batch. */
+export async function recordMarkerInDatabase(db: Database, auditKeys: readonly SessionKey[], now: Date, m: WrittenMarker, event = 'committed'): Promise<void> {
+  const ownerId = (await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1'))!.user_id;
+  await withAuditChain(db, auditKeys, async (link) => ({
+    statements: [
+      ...(m.generation === 1 ? [{ sql: 'INSERT INTO encryption_commitment (id, committed_at, dk_version) VALUES (1, ?, ?)', params: [m.committedAt, m.dkVersion] }] : []),
+      (await link.insert({
+        userId: ownerId,
+        event: COMMITMENT_MARKER_EVENT,
+        entityType: 'encryption_commitment',
+        entityId: m.commitmentId,
+        metadata: { generation: m.generation, event: m.generation === 1 ? 'committed' : event, journalSeq: m.entry.seq, journalMac: m.entry.mac },
+      }, now)).statement,
+    ],
+    result: undefined,
+  }));
+}
+
+/** A pending marker (the journal half written, the primary half not), reconstructed from the journal for completion. */
+export function pendingMarkerOf(entries: readonly JournalEntry[]): WrittenMarker | null {
+  const j = journalCommitmentEvidence(entries);
+  const last = j.markers.at(-1);
+  const entry = entries.find((e) => e.seq === last?.seq);
+  if (!last || !entry) return null;
+  return { commitmentId: last.commitmentId, generation: last.generation, entry, committedAt: last.body.committedAt, dkVersion: last.body.dkVersion };
 }

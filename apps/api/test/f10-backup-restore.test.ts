@@ -254,7 +254,7 @@ describe('F10.11 backup: consistency, encryption, manifests', () => {
       expect(next.primary.id).toBeTruthy();
       for (const d of [w.config.backup.dir, w.config.backup.journalDir]) expect(readdirSync(d).filter((f) => f.startsWith('.staging-')), point).toEqual([]);
     }
-  });
+  }, 60_000); // one backup per crash point: near the 5s default alone, over it under a parallel full run
 });
 
 describe('F10.11 restore', () => {
