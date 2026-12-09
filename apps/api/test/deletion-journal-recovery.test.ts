@@ -425,7 +425,7 @@ describe('P3/P4: rebuild blocks against the audit chain (every combination)', ()
       expect(await f.gate(), name).toBe(code);
       await expect(f.j.checkTail(), name).rejects.toMatchObject({ code: 'deletion_journal_integrity_failed' });
     }
-  });
+  }, 60_000); // many journal worlds: near the 5s default alone, over it under a parallel full run
 
   it('a completed audit entry naming a block that is not in this journal (journal swapped) fails the gate', async () => {
     const f = await blockFixture();

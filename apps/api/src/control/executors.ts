@@ -72,12 +72,13 @@ const sandboxCreate = (kind: 'event' | 'task'): Executor => ({
     const itemId = crypto.randomUUID();
     const title = String(p['title']);
     // F10.6 dual-write: the title's copy is bound to this new item id (unused if the key already created an item).
-    const titleCt = await (await sealerFor(db, userId)).seal('operator_sandbox_items', 'title', { rowId: itemId }, title);
+    const sealer = await sealerFor(db, userId);
+    const titleCt = await sealer.seal('operator_sandbox_items', 'title', { rowId: itemId }, title);
     // Idempotent: a second call with the same key changes nothing (the key is unique), and returns the same item.
     await db.run(
       `INSERT INTO operator_sandbox_items (id, user_id, kind, title, date, time, status, created_by_key, created_at, updated_at, title_ct)
        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?) ON CONFLICT(created_by_key) DO NOTHING`,
-      [itemId, userId, kind, title, (p['date'] as string | undefined) ?? null, (p['time'] as string | null | undefined) ?? null, key, ts, ts, titleCt],
+      [itemId, userId, kind, sealer.stored(title), (p['date'] as string | undefined) ?? null, (p['time'] as string | null | undefined) ?? null, key, ts, ts, titleCt],
     );
     const row = (await db.first<{ id: string }>('SELECT id FROM operator_sandbox_items WHERE created_by_key = ? AND user_id = ?', [key, userId]))!;
     return { itemId: row.id };

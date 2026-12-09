@@ -174,19 +174,19 @@ export async function appendExchange(db: Database, userId: string, exchange: Exc
     const title = titleFrom(exchange.userMessage);
     statements.push({
       sql: 'INSERT INTO conversations (id, user_id, title, created_at, updated_at, title_ct) VALUES (?, ?, ?, ?, ?, ?)',
-      params: [exchange.conversationId, userId, title, ts, ts, await sealer.seal('conversations', 'title', { rowId: exchange.conversationId }, title)],
+      params: [exchange.conversationId, userId, sealer.stored(title), ts, ts, await sealer.seal('conversations', 'title', { rowId: exchange.conversationId }, title)],
     });
   }
   statements.push(
     {
       sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq, content_ct)
             SELECT ?, ?, ?, 'user', ?, '{}', ?, ${nextSeq}, ? WHERE ${owned.sql}`,
-      params: [userMessageId, exchange.conversationId, userId, exchange.userMessage, ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: userMessageId }, exchange.userMessage), ...owned.params],
+      params: [userMessageId, exchange.conversationId, userId, sealer.stored(exchange.userMessage), ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: userMessageId }, exchange.userMessage), ...owned.params],
     },
     {
       sql: `INSERT INTO messages (id, conversation_id, user_id, role, content, metadata, created_at, seq, content_ct)
             SELECT ?, ?, ?, 'assistant', ?, ?, ?, ${nextSeq}, ? WHERE ${owned.sql}`,
-      params: [replyId, exchange.conversationId, userId, exchange.reply.content, JSON.stringify(exchange.reply.metadata), ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: replyId }, exchange.reply.content), ...owned.params],
+      params: [replyId, exchange.conversationId, userId, sealer.stored(exchange.reply.content), JSON.stringify(exchange.reply.metadata), ts, exchange.conversationId, await sealer.seal('messages', 'content', { rowId: replyId }, exchange.reply.content), ...owned.params],
     },
     { sql: 'UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?', params: [ts, exchange.conversationId, userId] },
   );
@@ -227,8 +227,9 @@ export async function renameConversation(db: Database, userId: string, id: strin
       guard = { sql: ' AND title IS ?', params: [expectedTitle] };
     }
   }
-  const titleCt = await (await sealerFor(db, userId)).seal('conversations', 'title', { rowId: id }, title);
-  const { changes } = await db.run(`UPDATE conversations SET title = ?, title_ct = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard.sql}`, [title, titleCt, id, userId, ...guard.params]);
+  const sealer = await sealerFor(db, userId);
+  const titleCt = await sealer.seal('conversations', 'title', { rowId: id }, title);
+  const { changes } = await db.run(`UPDATE conversations SET title = ?, title_ct = ? WHERE id = ? AND user_id = ? AND archived_at IS NULL${guard.sql}`, [sealer.stored(title), titleCt, id, userId, ...guard.params]);
   if (changes > 0) return 'renamed';
   if (expectedTitle === undefined) return 'not_found';
   const exists = await db.first('SELECT id FROM conversations WHERE id = ? AND user_id = ? AND archived_at IS NULL', [id, userId]);

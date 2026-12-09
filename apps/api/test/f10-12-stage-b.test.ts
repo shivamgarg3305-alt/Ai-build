@@ -42,6 +42,8 @@ const directive = (key: string) => (SQL24.split('\n').find((l) => l.startsWith(`
 const REBUILT = directive('tables');
 const REPLACED = directive('replace');
 const ADDED = directive('add');
+// Objects added by later migrations (applied after 0024 in the same run): 0025's insert-time derived-value rules.
+const LATER_ADDED = ['life_entities_commitment_derived_insert', 'memories_commitment_derived_insert'];
 const CROSS_TABLE = ['attachments_same_owner_insert', 'attachments_same_owner_update', 'sessions_same_owner_insert', 'sessions_same_owner_update', 'memory_versions_source_conversation_deleted', 'life_links_insert', 'action_executions_new'];
 const evidence = { kind: 'owner_stated' as const, confidence: 'high' as const, source: { type: 'owner' as const, ref: 'synthetic source' } };
 const temps: string[] = [];
@@ -196,7 +198,7 @@ async function fullSnapshot(db: Database) {
 describe('F10.12 Stage B runner: a rebuild runs only on the guarded path', () => {
   it('a fresh database gets 0024 directly; a database with data is refused without the maintenance authorisation, unchanged', async () => {
     const fresh = SqliteDatabase.open(':memory:');
-    expect(migrateSqlite(fresh, MIGRATIONS_DIR).applied.at(-1)).toBe(M24);
+    expect(migrateSqlite(fresh, MIGRATIONS_DIR).applied).toContain(M24);
     const w = await preWorld();
     await w.stop();
     const db = SqliteDatabase.open(w.dbPath);
@@ -221,7 +223,7 @@ describe('F10.12 Stage B runner: a rebuild runs only on the guarded path', () =>
       const before = await fullSnapshot(db);
       const memoryLink = await db.first('SELECT id, source_message_id FROM memories WHERE source_message_id IS NOT NULL');
       expect(memoryLink).not.toBeNull();
-      expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied).toEqual([M24]);
+      expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied[0]).toBe(M24); // (then any later migration)
       const after = await fullSnapshot(db);
       // Data: every table, every row, every rowid, every value: identical (exchange_requests gains one empty column).
       for (const [t, rows] of Object.entries(before.data)) {
@@ -235,13 +237,13 @@ describe('F10.12 Stage B runner: a rebuild runs only on the guarded path', () =>
       // Schema: exactly the declared differences.
       const changed = [...before.objects.values()].filter((o) => after.objects.get(o.name)?.sql !== o.sql).map((o) => o.name).sort();
       expect(changed).toEqual([...REBUILT, ...REPLACED, 'sqlite_autoindex_users_2'].sort());
-      expect([...after.objects.keys()].filter((n) => !before.objects.has(n)).sort()).toEqual([...ADDED].sort());
+      expect([...after.objects.keys()].filter((n) => !before.objects.has(n)).sort()).toEqual([...ADDED, ...LATER_ADDED].sort());
       for (const name of CROSS_TABLE) expect(after.objects.get(name), name).toEqual(before.objects.get(name));
       expect(REPLACED.filter((n) => CROSS_TABLE.includes(n))).toEqual([]);
       // Every trigger and index of every rebuilt table is back (same names), plus the declared new ones.
       for (const t of REBUILT) {
         const names = (m: typeof before.objects) => [...m.values()].filter((o) => o.tbl_name === t && o.type !== 'table').map((o) => o.name).sort();
-        expect(names(after.objects).filter((n) => !ADDED.includes(n)), t).toEqual(names(before.objects).filter((n) => n !== 'sqlite_autoindex_users_2'));
+        expect(names(after.objects).filter((n) => !ADDED.includes(n) && !LATER_ADDED.includes(n)), t).toEqual(names(before.objects).filter((n) => n !== 'sqlite_autoindex_users_2'));
       }
       // Integrity, foreign keys, pragmas back on, audit chain, encrypted storage.
       expect(await db.all('PRAGMA foreign_key_check')).toEqual([]);
@@ -313,7 +315,7 @@ describe('F10.12 Stage B runner: a rebuild runs only on the guarded path', () =>
       expect(await fullSnapshot(db), point).toEqual(before);
       expect(await db.first('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });
       // And it can then run to completion.
-      expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied).toEqual([M24]);
+      expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied[0]).toBe(M24); // (then any later migration)
       await db.close();
     }
   }, 300_000);
@@ -339,7 +341,7 @@ console.log('NOT CRASHED');
     const db = SqliteDatabase.open(w.dbPath);
     expect(await db.first('PRAGMA integrity_check')).toEqual({ integrity_check: 'ok' });
     expect(await fullSnapshot(db)).toEqual(before);
-    expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied).toEqual([M24]);
+    expect(migrateSqlite(db, MIGRATIONS_DIR, { rebuild: { authorised: 'host_command' } }).applied[0]).toBe(M24); // (then any later migration)
     expect(await db.all('PRAGMA foreign_key_check')).toEqual([]);
     await db.close();
   }, 180_000);
@@ -481,8 +483,9 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     await expect(db.run("UPDATE memories SET status = 'active' WHERE id = ?", [tomb.id])).rejects.toThrow(/invalid_memory_change/);
     const record = (await db.first<{ id: string }>("SELECT id FROM integration_records WHERE status = 'deleted'"))!;
     await expect(db.run("UPDATE integration_records SET status = 'available' WHERE id = ?", [record.id])).rejects.toThrow(/invalid_record_change|CHECK/);
-    // No new plaintext anywhere after commitment (writes become ciphertext-only in a later stage).
-    await expect(addPreference(db, w.ownerId, 'New plaintext', w.clock.now())).rejects.toThrow(/dual_write_required/);
+    // After commitment the application stores NO plaintext (Stage C preparation part 1): a new preference has only its copy.
+    const added = await addPreference(db, w.ownerId, 'New after commitment', w.clock.now());
+    expect(await db.first('SELECT text, text_ct IS NOT NULL AS ct FROM user_preferences WHERE id = ?', [added.id])).toEqual({ text: null, ct: 1 });
     // Erasure of a purged memory: allowed, and ERASED (no copy, no hash) is distinct from PURGED (copy, hash).
     { const d = await w.json('DELETE', `/memories/${w.m1.id}`); expect(d.status, JSON.stringify(d.body)).toBe(204); }
     expect(await db.first('SELECT content, content_ct, content_mac, subject, subject_ct, subject_mac FROM memories WHERE id = ?', [w.m1.id])).toEqual({ content: '', content_ct: null, content_mac: null, subject: null, subject_ct: null, subject_mac: null });
@@ -535,16 +538,19 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     const { verifyPassword } = await import('../src/auth/password');
     expect((await verifyPassword(PASSWORD, account.passwordHash, w.config.password.iterations)).ok).toBe(true);
     const login = await w.app.app.request('/api/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json', ...CSRF_HEADERS }, body: JSON.stringify({ email: 'owner@example.test', password: PASSWORD }) });
-    expect(login.status).toBe(409); // the session write (plaintext device label): refused after commitment, nothing saved
+    expect(login.status).toBe(200); // (Stage C preparation part 1: the new session is stored without its plaintext label)
+    expect(await db.first("SELECT COUNT(*) AS n FROM sessions WHERE device_label IS NOT NULL AND device_label <> ''")).toEqual({ n: 0 });
     // Search and reads come from the copies.
     expect(JSON.stringify((await w.json('GET', '/memories?q=corrected')).body)).toContain('Synthetic memory corrected');
     expect(JSON.stringify((await w.json('GET', '/life/entities')).body)).toContain('Synthetic person corrected');
     // Import identity and change detection through the keyed hashes: nothing new, the deleted item stays deleted.
     expect((await w.json('POST', '/integrations/mock_calendar/import', { scope: 'events' })).body).toMatchObject({ imported: 0, updated: 0, skippedDeleted: 1 });
-    // Rename: the guard compares the decrypted title (stale is still detected); writing new plaintext is refused.
+    // Rename: the guard compares the decrypted title (stale is still detected); the new title is stored as its copy only.
     const conv = (await db.first<{ id: string }>('SELECT id FROM conversations'))!.id;
     expect(await renameConversation(db, w.ownerId, conv, 'New title', 'Not the title')).toBe('stale');
-    await expect(renameConversation(db, w.ownerId, conv, 'New title', 'Synthetic conversation')).rejects.toThrow(/dual_write_required/);
+    expect(await renameConversation(db, w.ownerId, conv, 'New title', 'Synthetic conversation')).toBe('renamed');
+    expect(await db.first('SELECT title, title_ct IS NOT NULL AS ct FROM conversations WHERE id = ?', [conv])).toEqual({ title: null, ct: 1 });
+    expect(await renameConversation(db, w.ownerId, conv, 'Newer title', 'New title')).toBe('renamed'); // decrypted guard
     // Deleting a purged imported record erases every version by keyed identity; it is never imported again.
     const rec = (await db.first<{ id: string }>("SELECT id FROM integration_records WHERE status = 'available' ORDER BY rowid LIMIT 1"))!;
     expect((await w.json('DELETE', `/integrations/records/${rec.id}`)).status).toBe(204);
@@ -630,7 +636,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 1 });
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 2 }); // 0024 (guarded), 0025
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid')).toEqual(memoriesBefore);
@@ -721,7 +727,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');

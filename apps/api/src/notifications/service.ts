@@ -171,7 +171,9 @@ export async function setPreferences(db: Database, auditKeys: readonly SessionKe
   const ts = now.toISOString();
   const json = JSON.stringify(preferences);
   // F10.6 dual-write: keyed by the owner, so the copy is bound to user_id as its row id.
-  const preferencesCt = await (await sealerFor(db, userId)).seal('notification_preferences', 'preferences', { rowId: userId }, json);
+  const sealer = await sealerFor(db, userId);
+  const preferencesCt = await sealer.seal('notification_preferences', 'preferences', { rowId: userId }, json);
+  const stored = sealer.stored(json);
   await withAuditChain(db, auditKeys, async (link) => {
     const current = await db.first<{ version: number }>('SELECT version FROM notification_preferences WHERE user_id = ?', [userId]);
     const audit = await link.insert(
@@ -187,8 +189,8 @@ export async function setPreferences(db: Database, auditKeys: readonly SessionKe
     return {
       statements: [
         current
-          ? { sql: 'UPDATE notification_preferences SET preferences = ?, preferences_ct = ?, version = version + 1, updated_at = ? WHERE user_id = ?', params: [json, preferencesCt, ts, userId] }
-          : { sql: 'INSERT INTO notification_preferences (user_id, preferences, version, updated_at, preferences_ct) VALUES (?, ?, 1, ?, ?)', params: [userId, json, ts, preferencesCt] },
+          ? { sql: 'UPDATE notification_preferences SET preferences = ?, preferences_ct = ?, version = version + 1, updated_at = ? WHERE user_id = ?', params: [stored, preferencesCt, ts, userId] }
+          : { sql: 'INSERT INTO notification_preferences (user_id, preferences, version, updated_at, preferences_ct) VALUES (?, ?, 1, ?, ?)', params: [userId, stored, ts, preferencesCt] },
         audit.statement,
       ],
       result: undefined,

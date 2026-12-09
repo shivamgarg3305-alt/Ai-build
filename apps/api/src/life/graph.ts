@@ -354,10 +354,12 @@ function checkTransition(type: LifeEntityType, change: LifeChange, before: LifeD
 interface SealedVersion {
   id: string;
   ct: Record<string, string | null>;
+  /** F10.12 Stage C preparation: what the plaintext columns store (nothing after commitment). */
+  stored: Sealer['stored'];
 }
 async function sealVersion(sealer: Sealer, version: number, title: string, details: LifeDetails, note: string | null, evidence: LifeEvidence): Promise<SealedVersion> {
   const id = crypto.randomUUID();
-  return { id, ct: await sealer.sealRow('life_entity_versions', { rowId: id, recordVersion: version }, { title, details: JSON.stringify(details), note, source_ref: evidence.source?.ref ?? null }) };
+  return { id, stored: sealer.stored, ct: await sealer.sealRow('life_entity_versions', { rowId: id, recordVersion: version }, { title, details: JSON.stringify(details), note, source_ref: evidence.source?.ref ?? null }) };
 }
 
 function versionInsert(ctx: LifeContext, sealed: SealedVersion, entityId: string, version: number, title: string, details: LifeDetails, note: string | null, evidence: LifeEvidence, time: LifeTime | null, change: LifeChange, claim?: string): SqlStatement {
@@ -367,8 +369,8 @@ function versionInsert(ctx: LifeContext, sealed: SealedVersion, entityId: string
           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE ${claim ? 'EXISTS (SELECT 1 FROM life_entities WHERE id = ? AND last_claim = ?)' : '1'}`,
     params: [
-      sealed.id, entityId, ctx.userId, version, title, JSON.stringify(details), note, evidence.kind, evidence.confidence,
-      evidence.source?.type ?? null, evidence.source?.ref ?? null, JSON.stringify(evidence.basis ?? []),
+      sealed.id, entityId, ctx.userId, version, sealed.stored(title), sealed.stored(JSON.stringify(details)), sealed.stored(note), evidence.kind, evidence.confidence,
+      evidence.source?.type ?? null, sealed.stored(evidence.source?.ref ?? null), JSON.stringify(evidence.basis ?? []),
       time?.value ?? null, time?.precision ?? null, time?.end ?? null, ts, change, ts,
       sealed.ct['title_ct'] ?? null, sealed.ct['details_ct'] ?? null, sealed.ct['note_ct'] ?? null, sealed.ct['source_ref_ct'] ?? null,
       ...(claim ? [entityId, claim] : []),
@@ -422,7 +424,7 @@ export async function createEntity(ctx: LifeContext, input: CreateEntityInput): 
   await audited(ctx, 'life_entities', id, 'life.entity_created', { type: input.type, evidenceKind: input.evidence.kind, dated: Boolean(input.effectiveTime) }, (claim) => [
     {
       sql: `INSERT INTO life_entities (id, user_id, type, title, search_text, status, version, excluded, last_claim, created_at, updated_at, title_ct) VALUES (?, ?, ?, ?, ?, 'active', 1, 0, ?, ?, ?, ?)`,
-      params: [id, ctx.userId, input.type, title, searchTextOf(title, details), claim, ts, ts, titleCt],
+      params: [id, ctx.userId, input.type, sealer.stored(title), sealer.stored(searchTextOf(title, details)), claim, ts, ts, titleCt],
     },
     versionInsert(ctx, v1, id, 1, title, details, note, input.evidence, input.effectiveTime ?? null, 'created'),
   ]);
@@ -478,7 +480,7 @@ export async function addVersion(ctx: LifeContext, id: string, input: VersionInp
   await audited(ctx, 'life_entities', id, 'life.entity_versioned', { type: row.type, change: input.change, version: next, evidenceKind: input.evidence.kind, noteGiven: Boolean(note) }, (claim) => [
     {
       sql: 'UPDATE life_entities SET title = ?, title_ct = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
-      params: [title, titleCt, searchTextOf(title, details), next, claim, ts, id, ctx.userId, row.version, row.status],
+      params: [sealer.stored(title), titleCt, sealer.stored(searchTextOf(title, details)), next, claim, ts, id, ctx.userId, row.version, row.status],
     },
     versionInsert(ctx, vNext, id, next, title, details, note, input.evidence, time, input.change, claim),
   ]);
@@ -842,18 +844,20 @@ async function prepareLink(ctx: LifeContext, input: LinkInput, except: string | 
 }
 
 /** F10.6: the encrypted copies of a new link's note and source. */
-const sealLink = async (ctx: LifeContext, id: string, input: LinkInput, note: string | null) =>
-  (await sealerFor(ctx.db, ctx.userId)).sealRow('life_links', { rowId: id }, { note, source_ref: input.evidence.source?.ref ?? null });
+const sealLink = async (ctx: LifeContext, id: string, input: LinkInput, note: string | null) => {
+  const sealer = await sealerFor(ctx.db, ctx.userId);
+  return { stored: sealer.stored, ct: await sealer.sealRow('life_links', { rowId: id }, { note, source_ref: input.evidence.source?.ref ?? null }) };
+};
 
-function linkInsert(ctx: LifeContext, ct: Record<string, string | null>, id: string, input: LinkInput, note: string | null, supersedes: string | null, claim: string, condition?: { sql: string; params: SqlValue[] }): SqlStatement {
+function linkInsert(ctx: LifeContext, sealed: { ct: Record<string, string | null>; stored: Sealer['stored'] }, id: string, input: LinkInput, note: string | null, supersedes: string | null, claim: string, condition?: { sql: string; params: SqlValue[] }): SqlStatement {
   const ts = ctx.now.toISOString();
   return {
     sql: `INSERT INTO life_links (id, user_id, from_kind, from_id, to_kind, to_id, relation, status, evidence_kind, confidence, source_type, source_ref, note, basis, supersedes, last_claim, created_at, updated_at, note_ct, source_ref_ct)
           SELECT ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${condition?.sql ?? '1'}`,
     params: [
       id, ctx.userId, input.from.kind, input.from.id, input.to.kind, input.to.id, input.relation, input.evidence.kind, input.evidence.confidence,
-      input.evidence.source?.type ?? null, input.evidence.source?.ref ?? null, note, JSON.stringify(input.evidence.basis ?? []), supersedes, claim, ts, ts,
-      ct['note_ct'] ?? null, ct['source_ref_ct'] ?? null, ...(condition?.params ?? []),
+      input.evidence.source?.type ?? null, sealed.stored(input.evidence.source?.ref ?? null), sealed.stored(note), JSON.stringify(input.evidence.basis ?? []), supersedes, claim, ts, ts,
+      sealed.ct['note_ct'] ?? null, sealed.ct['source_ref_ct'] ?? null, ...(condition?.params ?? []),
     ],
   };
 }

@@ -215,12 +215,13 @@ export async function connect(ctx: IntegrationContext, providerId: string): Prom
   const ts = ctx.now.toISOString();
   const expires = new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString();
   const gate = sqlActive(SWITCH);
-  const refCt = await (await sealerFor(ctx.db, ctx.userId)).seal('integration_connections', 'credential_ref', { rowId: id }, ref);
+  const connSealer = await sealerFor(ctx.db, ctx.userId);
+  const refCt = await connSealer.seal('integration_connections', 'credential_ref', { rowId: id }, ref);
   const ok = await auditedConnection(ctx, id, 'integration.connected', { provider: provider.definition.id, kind: provider.definition.kind }, (claim) => [
     {
       sql: `INSERT INTO integration_connections (id, user_id, provider, status, credential_ref, credential_expires_at, version, last_claim, connected_at, created_at, updated_at, credential_ref_ct)
             SELECT ?, ?, ?, 'connected', ?, ?, 1, ?, ?, ?, ?, ? WHERE ${gate.sql}`,
-      params: [id, ctx.userId, provider.definition.id, ref, expires, claim, ts, ts, ts, refCt, ...gate.params],
+      params: [id, ctx.userId, provider.definition.id, connSealer.stored(ref), expires, claim, ts, ts, ts, refCt, ...gate.params],
     },
     provider.issue(ref, ctx.now),
   ]);
@@ -240,14 +241,15 @@ export async function reconnect(ctx: IntegrationContext, providerId: string): Pr
   if (row.status === 'connected') throw new AppError(409, 'already_connected', `${provider.definition.label} is connected and working.`);
   const ref = `mock-credential:${crypto.randomUUID()}`;
   const ts = ctx.now.toISOString();
-  const refCt = await (await sealerFor(ctx.db, ctx.userId)).seal('integration_connections', 'credential_ref', { rowId: row.id }, ref);
+  const connSealer = await sealerFor(ctx.db, ctx.userId);
+  const refCt = await connSealer.seal('integration_connections', 'credential_ref', { rowId: row.id }, ref);
   const ok = await auditedConnection(ctx, row.id, 'integration.reconnected', { provider: provider.definition.id, from: row.status }, (claim) => [
     provider.withdraw(row.credential_ref!, ctx.now),
     provider.issue(ref, ctx.now),
     {
       sql: `UPDATE integration_connections SET status = 'connected', credential_ref = ?, credential_ref_ct = ?, credential_expires_at = ?, error_code = NULL, last_checked_at = ?, version = ?, last_claim = ?, updated_at = ?
             WHERE id = ? AND user_id = ? AND version = ? AND status = ?`,
-      params: [ref, refCt, new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString(), ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, row.status],
+      params: [connSealer.stored(ref), refCt, new Date(ctx.now.getTime() + provider.credentialTtlMs).toISOString(), ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, row.status],
     },
   ]);
   if (!ok) throw conflict();
@@ -471,7 +473,8 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
         sql: `INSERT INTO integration_records (id, user_id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, import_claim, last_claim, created_at, updated_at, title_ct, body_ct, external_id_ct, external_id_mac, content_mac)
               SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${applied.sql}`,
         params: [
-          id, ctx.userId, row.id, provider.definition.id, scope.id, item.kind, externalId, title, body, occurredAt, ts, hash,
+          // (After commitment the plaintext and the unkeyed content hash are not stored; the keyed hashes are.)
+          id, ctx.userId, row.id, provider.definition.id, scope.id, item.kind, sealer.stored(externalId), sealer.stored(title), sealer.stored(body), occurredAt, ts, sealer.stored(hash),
           screen.screening, screen.screening === 'quarantined' ? screen.rule : null, current?.id ?? null, current?.excluded ?? 0, claim, claim, ts, ts,
           ct['title_ct'] ?? null, ct['body_ct'] ?? null, ct['external_id_ct'] ?? null, externalIdMac, contentMac, ...applied.params,
         ],

@@ -43,7 +43,7 @@ export async function registerOwner(
     {
       sql: `INSERT INTO users (id, email, display_name, password_hash, created_at, updated_at, email_ct, display_name_ct, email_lookup)
             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM users) AND NOT EXISTS (SELECT 1 FROM owner_binding)`,
-      params: [id, input.email, input.displayName, input.passwordHash, ts, ts, ct['email_ct'] ?? null, ct['display_name_ct'] ?? null, emailLookup],
+      params: [id, sealer.stored(input.email), sealer.stored(input.displayName), input.passwordHash, ts, ts, ct['email_ct'] ?? null, ct['display_name_ct'] ?? null, emailLookup],
     },
     { sql: 'INSERT INTO owner_binding (id, user_id, bound_at) SELECT 1, id, ? FROM users WHERE id = ?', params: [ts, id] },
   ]);

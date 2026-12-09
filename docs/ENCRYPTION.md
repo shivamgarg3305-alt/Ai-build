@@ -1275,7 +1275,7 @@ A failure before COMMIT leaves the database unchanged and names the backup. **Ro
 - Deletion evidence treats a NULL (purged) external id as unknown: it never matches anything, not even another NULL.
 
 *Not done in Stage B, and why (Stage C prerequisites):*
-- **Application writes after commitment.** Commitment refuses every new plaintext. These application writes still store plaintext and are therefore refused once committed: creating or rotating a session (device label), renames, new preferences, imports of new items, and action effects. Reads, keyed lookups (sign-in lookup, import identity and change detection), search, approval and claim of an existing action, and erasure work on purged rows (tested). Switching writes to ciphertext-only is Stage C work.
+- **Application writes after commitment** (now built in Stage C preparation part 1, below). Commitment refuses every new plaintext. These application writes still store plaintext and are therefore refused once committed: creating or rotating a session (device label), renames, new preferences, imports of new items, and action effects. Reads, keyed lookups (sign-in lookup, import identity and change detection), search, approval and claim of an existing action, and erasure work on purged rows (tested). Switching writes to ciphertext-only is Stage C work.
 - **Verification of purged rows.** `verifyBackfill` compares each copy with its plaintext, so it would report a purged row's copy as "unexpected". This verification is used by activation and restore, and the commitment stage must replace it with a copy-only check.
 - **Pre-commit backups after commitment (decision 5) and the purge itself** are Stage C.
 - **Ciphertext re-encryption and data-key retirement** are deferred (D5).
@@ -1299,6 +1299,44 @@ A failure before COMMIT leaves the database unchanged and names the backup. **Ro
 1. The pre-Stage-B code (`7333e4b`) built an encrypted, verified database at schema 0023.
 2. The new `security:schema-migrate` took and verified a backup, then migrated it to 0024.
 3. The pre-Stage-B code restored that backup in normal mode, re-applying no migrations: schema back at 0023, memories identical, audit chain and encrypted storage verified, sign-in working.
+
+### F10.12 Stage C preparation, part 1: plaintext-free writes after commitment (built; synthetic data only)
+
+This part changes nothing before commitment. No commitment row is written and no plaintext is purged.
+
+*Application (`crypto/dual-write.ts`):*
+- The sealer now reports whether the database is committed: the `encryption_commitment` table exists and holds its row. A committed database whose state is still `plaintext` is refused (fail closed).
+- Every encrypted write passes its plaintext value through `sealer.stored(...)`. Before commitment this returns the value unchanged, so writes are exactly as before. After commitment it returns NULL for every non-empty value; only the copy (`*_ct`) and the keyed hash are stored.
+- The same applies to derived values: `search_text` and the unkeyed hashes (`content_hash`, `payload_hash`).
+- The write sites covered are:
+  - devices, sessions and session rotation;
+  - users (email, display name);
+  - notification preferences;
+  - conversations, messages and renames;
+  - preferences and personality;
+  - memories (create, correct, versions);
+  - the life graph (entities, versions, links);
+  - integrations (credential references, imports);
+  - actions (proposal, transition, sandbox effects);
+  - exchange requests.
+- Two writes now condition on the raw stored values (plaintext and copy) instead of the plaintext alone, so that they still match a purged row: session rotation and memory correction.
+- Erasure is unchanged. It writes `''` or `'{}'`, which the commitment rules allow.
+
+*Exchange request hashes (decision 1):* after commitment a new exchange request stores only its keyed hash (`request_mac`). `request_hash` is NULL and `request_hash_cleared_at` is set to the creation time. Before commitment the unkeyed hash is stored as before. The existing 7-day retention is unchanged: it clears unkeyed hashes only, never `request_mac`. Retries of the same request still match on the keyed hash; a different body under the same id is refused.
+
+*Migration 0025 (`0025_committed_keyed_request_hash.sql`):*
+- It replaces `exchange_requests_hash_insert`. Before commitment it accepts exactly the inserts accepted before. After commitment it also accepts a keyed-only insert, but only when `request_mac` is set and `request_hash_cleared_at` equals `created_at`.
+- It adds `memories_commitment_derived_insert` and `life_entities_commitment_derived_insert`. After commitment these refuse an insert that carries non-empty `search_text`. The Stage B rules covered updates only.
+- It adds or changes no data; on an uncommitted database it is a no-op.
+
+*Verification:* `test/f10-12-stage-c1.test.ts` drives every write path above on a committed test database. It checks that no row holds plaintext (other than the empty `'{}'` erasure marker), that every value reads back correctly through the decrypting reader, and that exchange retries behave as above. The same paths on an uncommitted database store plaintext exactly as before. The database rules are exercised directly. The Stage B tests were updated where behaviour after commitment changed on purpose: new preferences, sign-in and rename now succeed, ciphertext-only.
+
+*Mutation testing:* 17 mutants of the sealer, the write sites and migration 0025. 16 are caught. One is equivalent: dropping the copy comparison from the session-rotation condition. A rotation never changes the label, so the plaintext and copy comparison already decide the same rows; the check is kept as defence in depth.
+
+*Rollback drill (synthetic):*
+1. The pre-part-1 code (`fcfc9ad`) built an encrypted, verified database at 0024 and took backup B0.
+2. The new code opened it, applied 0025 and found every memory row byte-identical. It verified encryption, wrote new data (plaintext and copy, as before commitment) and took backup B1. It then restored B0, re-applying 0025, and verified the restored database.
+3. The pre-part-1 code refused B1 (`backup_schema_unknown`, fail closed). It restored B0 with no migrations: schema back at 0024, memories identical, encryption verified, writes working.
 
 ### Commitment (irreversible)
 

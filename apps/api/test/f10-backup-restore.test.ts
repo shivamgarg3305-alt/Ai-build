@@ -534,7 +534,7 @@ describe('F10.11 restore', () => {
       expect(await db.first("SELECT id FROM audit_logs WHERE event = 'database.restored'"), point).toBeTruthy();
       await db.close();
     }
-  });
+  }, 60_000); // six full restore worlds: near the 5s default alone, over it under a parallel full run
 
   it('the WAL boundary: a crashed server left a WAL; a crash while moving it aside is completed by recovery', async () => {
     const w = await world();

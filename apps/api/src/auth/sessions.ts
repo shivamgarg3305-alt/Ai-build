@@ -84,11 +84,12 @@ export async function createSession(
   const expiresAt = new Date(now.getTime() + policy.absoluteMs).toISOString();
   // A new session starts its own lineage, unless it replaces this browser's session of the same user (sign-in again),
   // in which case it continues that lineage (migration 0007, N2).
-  const labelCt = await (await sealerFor(db, userId)).seal('sessions', 'device_label', { rowId: sessionId }, options.deviceLabel);
+  const sealer = await sealerFor(db, userId);
+  const labelCt = await sealer.seal('sessions', 'device_label', { rowId: sessionId }, options.deviceLabel);
   await db.run(
     `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id, device_label_ct)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, options.deviceLabel, options.rotatedFrom ?? null, options.lineageId ?? sessionId, options.deviceId ?? null, labelCt],
+    [sessionId, userId, await hashToken(current.secret, token), expiresAt, ts, current.id, ts, ts, sealer.stored(options.deviceLabel), options.rotatedFrom ?? null, options.lineageId ?? sessionId, options.deviceId ?? null, labelCt],
   );
   return { token, sessionId, expiresAt };
 }
@@ -205,13 +206,17 @@ async function rotationInsert(
 ): Promise<SqlStatement> {
   // F10.6: the copied device label gets its own encrypted copy, bound to the NEW row; the INSERT copies the label only
   // if it is still the one that was sealed (a label never changes, so this only ever fails on a vanished row).
-  const label = (await (await readerFor(db, old.userId)).openOne('sessions', await db.first<{ id: string; device_label: string | null }>('SELECT id, device_label FROM sessions WHERE id = ? AND user_id = ?', [old.sessionId, old.userId])))?.device_label ?? null;
-  const labelCt = await (await sealerFor(db, old.userId)).seal('sessions', 'device_label', { rowId: sessionId }, label);
+  // F10.12 Stage C preparation: the stored form (raw plaintext column and copy) is what must be unchanged; the label
+  // itself is the decrypted one, stored again for the new row as the sealer says (no plaintext after commitment).
+  const raw = await db.first<{ id: string; device_label: string | null; device_label_ct: string | null }>('SELECT id, device_label, device_label_ct FROM sessions WHERE id = ? AND user_id = ?', [old.sessionId, old.userId]);
+  const label = (await (await readerFor(db, old.userId)).openOne('sessions', raw ? { id: raw.id, device_label: raw.device_label } : null))?.device_label ?? null;
+  const sealer = await sealerFor(db, old.userId);
+  const labelCt = await sealer.seal('sessions', 'device_label', { rowId: sessionId }, label);
   return {
     sql: `INSERT INTO sessions (id, user_id, token_hash, expires_at, created_at, key_version, last_seen_at, auth_time, device_label, rotated_from, lineage_id, device_id, device_label_ct)
-          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, device_label, id, COALESCE(lineage_id, id), device_id, ?
-          FROM sessions WHERE id = ? AND user_id = ? AND device_label IS ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
-    params: [sessionId, tokenHash, ts, keyId, ts, ts, labelCt, old.sessionId, old.userId, label, ...(onlyIf?.params ?? [])],
+          SELECT ?, user_id, ?, MIN(expires_at, strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '+30 days')), ?, ?, ?, ?, ?, id, COALESCE(lineage_id, id), device_id, ?
+          FROM sessions WHERE id = ? AND user_id = ? AND device_label IS ? AND device_label_ct IS ?${onlyIf ? ` AND ${onlyIf.sql}` : ''}`,
+    params: [sessionId, tokenHash, ts, keyId, ts, ts, sealer.stored(label), labelCt, old.sessionId, old.userId, raw?.device_label ?? null, raw?.device_label_ct ?? null, ...(onlyIf?.params ?? [])],
   };
 }
 

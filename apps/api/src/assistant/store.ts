@@ -32,11 +32,12 @@ export async function savePersonalitySettings(
 ): Promise<number> {
   const json = JSON.stringify(settings);
   // F10.6 dual-write: the row is keyed by the owner, so the copy is bound to user_id as its row id.
-  const settingsCt = await (await sealerFor(db, userId)).seal('personality_settings', 'settings', { rowId: userId }, json);
+  const sealer = await sealerFor(db, userId);
+  const settingsCt = await sealer.seal('personality_settings', 'settings', { rowId: userId }, json);
   await db.run(
     `INSERT INTO personality_settings (user_id, settings, revision, updated_at, settings_ct) VALUES (?, ?, 1, ?, ?)
      ON CONFLICT(user_id) DO UPDATE SET settings = excluded.settings, settings_ct = excluded.settings_ct, revision = revision + 1, updated_at = excluded.updated_at`,
-    [userId, json, now.toISOString(), settingsCt],
+    [userId, sealer.stored(json), now.toISOString(), settingsCt],
   );
   return (await getPersonalitySettings(db, userId)).revision;
 }
@@ -55,11 +56,12 @@ export async function countPreferences(db: Database, userId: string): Promise<nu
 
 export async function addPreference(db: Database, userId: string, text: string, now: Date): Promise<Preference> {
   const preference: Preference = { id: crypto.randomUUID(), text, createdAt: now.toISOString() };
-  const textCt = await (await sealerFor(db, userId)).seal('user_preferences', 'text', { rowId: preference.id }, preference.text);
+  const sealer = await sealerFor(db, userId);
+  const textCt = await sealer.seal('user_preferences', 'text', { rowId: preference.id }, preference.text);
   await db.run('INSERT INTO user_preferences (id, user_id, text, created_at, text_ct) VALUES (?, ?, ?, ?, ?)', [
     preference.id,
     userId,
-    preference.text,
+    sealer.stored(preference.text),
     preference.createdAt,
     textCt,
   ]);

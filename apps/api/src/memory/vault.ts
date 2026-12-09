@@ -184,10 +184,12 @@ async function audited(ctx: VaultContext, memoryId: string, event: string, metad
 interface SealedVersion {
   id: string;
   ct: Record<string, string | null>;
+  /** F10.12 Stage C preparation: what the plaintext columns store (nothing after commitment). */
+  stored: Sealer['stored'];
 }
 async function sealVersion(sealer: Sealer, version: number, content: string, evidence: EvidenceInput, reason: string | null): Promise<SealedVersion> {
   const id = crypto.randomUUID();
-  return { id, ct: await sealer.sealRow('memory_versions', { rowId: id, recordVersion: version }, { content, source_ref: evidence.source?.ref ?? null, reason }) };
+  return { id, stored: sealer.stored, ct: await sealer.sealRow('memory_versions', { rowId: id, recordVersion: version }, { content, source_ref: evidence.source?.ref ?? null, reason }) };
 }
 
 function versionInsert(ctx: VaultContext, sealed: SealedVersion, memoryId: string, version: number, content: string, evidence: EvidenceInput, eventTime: CreateInput['eventTime'], change: string, reason: string | null, claim?: string): SqlStatement {
@@ -197,9 +199,9 @@ function versionInsert(ctx: VaultContext, sealed: SealedVersion, memoryId: strin
           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
           WHERE ${claim ? 'EXISTS (SELECT 1 FROM memories WHERE id = ? AND last_claim = ?)' : '1'}`,
     params: [
-      sealed.id, memoryId, ctx.userId, version, content, evidence.kind, evidence.confidence,
-      evidence.source?.type ?? null, evidence.source?.ref ?? null, evidence.conversationId ?? null, evidence.messageId ?? null,
-      JSON.stringify(evidence.basis ?? []), eventTime?.value ?? null, eventTime?.precision ?? null, ts, change, reason, ts,
+      sealed.id, memoryId, ctx.userId, version, sealed.stored(content), evidence.kind, evidence.confidence,
+      evidence.source?.type ?? null, sealed.stored(evidence.source?.ref ?? null), evidence.conversationId ?? null, evidence.messageId ?? null,
+      JSON.stringify(evidence.basis ?? []), eventTime?.value ?? null, eventTime?.precision ?? null, ts, change, sealed.stored(reason), ts,
       sealed.ct['content_ct'] ?? null, sealed.ct['source_ref_ct'] ?? null, sealed.ct['reason_ct'] ?? null,
       ...(claim ? [memoryId, claim] : []),
     ] as SqlValue[],
@@ -238,8 +240,8 @@ export async function createMemory(ctx: VaultContext, input: CreateInput): Promi
   const ok = await audited(ctx, id, input.change === 'captured' ? 'memory.captured' : 'memory.created', { category: input.category, evidenceKind: input.evidence.kind, status: input.status, conflicts: conflicts.length }, (claim) => [
     {
       sql: `INSERT INTO memories (id, user_id, kind, content, source_message_id, status, version, excluded, subject, attribute, search_text, last_claim, created_at, updated_at, metadata, content_ct, subject_ct, attribute_ct, metadata_ct, content_mac, subject_mac, attribute_mac)
-            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?, ?, ?, ?)`,
-      params: [id, ctx.userId, input.category, content, input.evidence.messageId ?? null, input.status, subject, attribute, normalise(content), claim, ts, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, mac.content, mac.subject, mac.attribute],
+            VALUES (?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      params: [id, ctx.userId, input.category, sealer.stored(content), input.evidence.messageId ?? null, input.status, sealer.stored(subject), sealer.stored(attribute), sealer.stored(normalise(content)), claim, ts, ts, sealer.stored('{}'), ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, mac.content, mac.subject, mac.attribute],
     },
     versionInsert(ctx, v1, id, 1, content, input.evidence, input.eventTime ?? null, input.change, null),
   ]);
@@ -266,7 +268,13 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   // attribute and metadata are sealed again under `next`, and the UPDATE applies only if they are still the values
   // that were sealed (no copy can stay bound to the old version, or describe a value that changed meanwhile).
   const sealer = await sealerFor(ctx.db, ctx.userId);
-  const metadata = (await (await readerFor(ctx.db, ctx.userId)).openOne('memories', await ctx.db.first<{ id: string; metadata: string }>('SELECT id, metadata FROM memories WHERE id = ? AND user_id = ?', [id, ctx.userId])))?.metadata ?? '{}';
+  // F10.12 Stage C preparation: the UPDATE is conditional on the STORED form (plaintext columns and copies) being the
+  // one read here; the values sealed again are the decrypted ones (equal to the plaintext before commitment).
+  const stored = (await ctx.db.first<{ id: string; subject: string | null; attribute: string | null; metadata: string | null; subject_ct: string | null; attribute_ct: string | null; metadata_ct: string | null }>(
+    'SELECT id, subject, attribute, metadata, subject_ct, attribute_ct, metadata_ct FROM memories WHERE id = ? AND user_id = ?',
+    [id, ctx.userId],
+  ))!;
+  const metadata = (await (await readerFor(ctx.db, ctx.userId)).openOne('memories', { id: stored.id, metadata: stored.metadata }))?.metadata ?? '{}';
   const ct = await sealer.sealRow('memories', { rowId: id, recordVersion: next }, { content, subject: row.subject, attribute: row.attribute, metadata });
   const vNext = await sealVersion(sealer, next, content, input.evidence, input.reason);
   // F10.7: the content hash follows the new normalised content (subject and attribute are unchanged, as are their hashes:
@@ -277,8 +285,9 @@ export async function correctMemory(ctx: VaultContext, id: string, input: { cont
   const ok = await audited(ctx, id, 'memory.corrected', { version: next, evidenceKind: input.evidence.kind, reasonGiven: Boolean(input.reason), conflicts: conflicts.length }, (claim) => [
     {
       sql: `UPDATE memories SET content = ?, search_text = ?, version = ?, last_claim = ?, updated_at = ?, content_ct = ?, subject_ct = ?, attribute_ct = ?, metadata_ct = ?, content_mac = ?
-            WHERE id = ? AND user_id = ? AND version = ? AND status = ? AND subject IS ? AND attribute IS ? AND metadata IS ?`,
-      params: [content, normalise(content), next, claim, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, contentMac, id, ctx.userId, row.version, row.status, row.subject, row.attribute, metadata],
+            WHERE id = ? AND user_id = ? AND version = ? AND status = ? AND subject IS ? AND attribute IS ? AND metadata IS ? AND subject_ct IS ? AND attribute_ct IS ? AND metadata_ct IS ?`,
+      params: [sealer.stored(content), sealer.stored(normalise(content)), next, claim, ts, ct['content_ct'] ?? null, ct['subject_ct'] ?? null, ct['attribute_ct'] ?? null, ct['metadata_ct'] ?? null, contentMac, id, ctx.userId, row.version, row.status,
+        stored.subject, stored.attribute, stored.metadata, stored.subject_ct, stored.attribute_ct, stored.metadata_ct],
     },
     versionInsert(ctx, vNext, id, next, content, input.evidence, input.eventTime ?? null, 'corrected', input.reason, claim),
   ]);

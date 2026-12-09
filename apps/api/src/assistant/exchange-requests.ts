@@ -103,12 +103,16 @@ export async function claimRequest(
   const id = crypto.randomUUID();
   const claim = crypto.randomUUID();
   // Null in state 'plaintext'; while encrypted storage is on, migration 0023 refuses a claim without it.
-  const mac = await (await sealerFor(db, userId)).appHash('exchange_requests', 'request_mac', input);
+  const sealer = await sealerFor(db, userId);
+  const mac = await sealer.appHash('exchange_requests', 'request_mac', input);
   await clearExpiredRequestHashes(db, userId, now);
+  // F10.12 Stage C preparation (owner decision 1): after commitment a request is stored with its KEYED hash only; its
+  // unkeyed hash is never written (recorded as cleared at creation; migration 0025 allows exactly this).
+  const stored = sealer.stored(hash);
   await db.run(
-    `INSERT INTO exchange_requests (id, user_id, client_request_id, request_hash, request_mac, status, claim, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING`,
-    [id, userId, clientRequestId, hash, mac, claim, ts, ts],
+    `INSERT INTO exchange_requests (id, user_id, client_request_id, request_hash, request_mac, status, claim, created_at, updated_at, request_hash_cleared_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?) ON CONFLICT(user_id, client_request_id) DO NOTHING`,
+    [id, userId, clientRequestId, stored, mac, claim, ts, ts, stored === null ? ts : null],
   );
   const row = await db.first<RequestRow>(
     'SELECT id, request_hash, request_mac, status, claim, conversation_id, user_message_id, reply_message_id, context, updated_at FROM exchange_requests WHERE user_id = ? AND client_request_id = ?',

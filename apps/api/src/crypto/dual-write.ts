@@ -86,6 +86,17 @@ export interface RowRef {
 export interface Sealer {
   /** True while encryption_state is 'backfilling' or 'verified'. */
   readonly active: boolean;
+  /**
+   * F10.12 Stage C preparation: true once encryption is COMMITTED (encryption_commitment holds its row; migration 0024).
+   * From then on no plaintext is stored: every write keeps only the encrypted copy (and keyed hashes).
+   */
+  readonly committed: boolean;
+  /**
+   * The value to store in a plaintext column: the value itself before commitment; after commitment NULL for any
+   * non-empty value (its encrypted copy, written in the same statement, is then the only stored form). Empty values
+   * ('' and NULL) carry no content and are stored as they are. Also used for derived plaintext (search text, unkeyed hashes).
+   */
+  stored<T extends string | null | undefined>(value: T): T | null;
   /** The encrypted copy of one field value: null when inactive, or for NULL and '' (nothing to protect). */
   seal(table: string, column: string, row: RowRef, value: string | null | undefined): Promise<string | null>;
   /** `{ <column>_ct: copy }` for several fields of one row, ready to merge into an INSERT or UPDATE. */
@@ -116,6 +127,13 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
   const row = await db.first<{ state: string }>('SELECT state FROM encryption_state WHERE id = 1');
   if (!row) throw unavailable();
   const active = row.state !== 'plaintext';
+  // F10.12 Stage C preparation. (A database from before migration 0024 has no encryption_commitment table, so it cannot
+  // be committed.) A commitment racing this write is caught by the 0024 rules (the write is refused, never mixed).
+  const committed =
+    (await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'encryption_commitment'"))?.n === 1 &&
+    (await db.first<{ c: number }>('SELECT EXISTS (SELECT 1 FROM encryption_commitment) AS c'))?.c === 1;
+  // (Commitment requires 'verified' and keeps it: migration 0024. A committed sealer is therefore always active.)
+  if (committed && !active) throw unavailable();
   let keys: Promise<KeyHierarchy> | null = null;
   const hierarchy = () => {
     keys ??= ownerKeys(db, userId).catch(() => {
@@ -158,6 +176,8 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
   };
   return {
     active,
+    committed,
+    stored: (value) => (committed && value !== null && value !== undefined && value !== '' ? null : (value ?? null)) as never,
     seal,
     hash,
     appHash,

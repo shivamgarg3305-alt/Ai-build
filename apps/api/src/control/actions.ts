@@ -319,13 +319,16 @@ async function transition(
   // F10.6 dual-write: every encrypted column this transition changes (payload, summary, result) gets its new copy in
   // the same UPDATE. Action rows are unversioned: the copy is bound to the row, column and owner.
   const encrypted = (Object.keys(changes) as (keyof Changes)[]).filter((c) => isEncryptedField('action_requests', c));
-  const sealed = encrypted.length > 0 ? await (await sealerFor(ctx.db, ctx.userId)).sealRow('action_requests', { rowId: row.id }, Object.fromEntries(encrypted.map((c) => [c, changes[c] ?? null]))) : {};
+  // F10.12 Stage C preparation: after commitment the plaintext (and the unkeyed payload hash) is not stored.
+  const plain = new Set<string>([...encrypted, 'payload_hash']);
+  const sealer = encrypted.length > 0 || 'payload_hash' in changes ? await sealerFor(ctx.db, ctx.userId) : null;
+  const sealed = encrypted.length > 0 ? await sealer!.sealRow('action_requests', { rowId: row.id }, Object.fromEntries(encrypted.map((c) => [c, changes[c] ?? null]))) : {};
   const auditId = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
     const claim = crypto.randomUUID();
     // (A trigger refusal below aborts the whole batch: see refusedByDatabase.)
     const columns = [...(Object.keys(changes) as string[]), ...Object.keys(sealed)];
     const sets = columns.map((c) => `${c} = ?`).join(', ');
-    const values = columns.map((c) => (c in sealed ? sealed[c] : changes[c as keyof Changes]) ?? null);
+    const values = columns.map((c) => (c in sealed ? sealed[c] : sealer && plain.has(c) ? sealer.stored(changes[c as keyof Changes] ?? null) : changes[c as keyof Changes]) ?? null);
     const next = row.revision + 1;
     const cond = extraCondition?.(claim);
     const where = `id = ? AND user_id = ? AND revision = ? AND status = ?${cond ? ` AND ${cond.sql}` : ''}`;
@@ -396,7 +399,7 @@ export async function proposeAction(
           {
             sql: `INSERT INTO action_requests (id, user_id, type, resource, origin, status, payload, payload_hash, payload_mac, approval_token, summary, revision, created_at, updated_at, expires_at, purpose, client_request_id, payload_ct, summary_ct, purpose_ct)
                   VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`,
-            params: [id, ctx.userId, def.type, def.resource, origin, payloadJson, hash, mac, token, summary, ts, ts, expires, purpose, options.clientRequestId ?? null, ct['payload_ct'] ?? null, ct['summary_ct'] ?? null, ct['purpose_ct'] ?? null],
+            params: [id, ctx.userId, def.type, def.resource, origin, sealer.stored(payloadJson), sealer.stored(hash), mac, token, sealer.stored(summary), ts, ts, expires, sealer.stored(purpose), options.clientRequestId ?? null, ct['payload_ct'] ?? null, ct['summary_ct'] ?? null, ct['purpose_ct'] ?? null],
           },
           audit.statement,
         ],
