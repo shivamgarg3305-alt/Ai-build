@@ -1,4 +1,4 @@
-// `npm run security:encryption -w @assistant/api -- status | start | run [--batches N] | verify | rollback` (F10.10a).
+// `npm run security:encryption -w @assistant/api -- status | start | run [--batches N] | verify | rollback | rekey [--batches N]` (F10.10a; rekey: F10.12 Stage C preparation part 3, re-keys keyed hashes in 'verified' without changing the state).
 // Reversible activation of encrypted storage, SYNTHETIC development data only (crypto/activation.ts). Linux only; an
 // interactive terminal, the owner's password and a typed confirmation for every state-changing command; the server
 // stopped. There is no commit, no plaintext purge and no key destruction. Output: identifiers and counts only.
@@ -14,8 +14,8 @@ import { acquireMaintenanceLock } from '../journal/locks';
 import { loadDotEnv } from '../load-env';
 
 const command = process.argv[2] as Command;
-if (!['status', 'start', 'run', 'verify', 'rollback'].includes(command)) {
-  console.error('Usage: npm run security:encryption -w @assistant/api -- status | start | run [--batches N] | verify | rollback');
+if (!['status', 'start', 'run', 'verify', 'rollback', 'rekey'].includes(command)) {
+  console.error('Usage: npm run security:encryption -w @assistant/api -- status | start | run [--batches N] | verify | rollback | rekey [--batches N]');
   process.exit(2);
 }
 if (process.platform !== 'linux') {

@@ -343,7 +343,12 @@ export async function startBackfill(ctx: BackfillContext, keys: KeyHierarchy): P
 }
 
 export class BackfillStopped extends Error {
-  constructor(readonly code: 'existing_ciphertext_mismatch' | 'existing_hash_mismatch' | 'non_canonical_value' | 'foreign_owner' | 'not_backfilling', readonly table: string, readonly column: string, readonly rowIds: string[]) {
+  constructor(
+    readonly code: 'existing_ciphertext_mismatch' | 'existing_hash_mismatch' | 'non_canonical_value' | 'foreign_owner' | 'not_backfilling' | 'not_verified' | 'unknown_key_version' | 'unique_conflict',
+    readonly table: string,
+    readonly column: string,
+    readonly rowIds: string[],
+  ) {
     super(`backfill stopped: ${code}`);
     this.name = 'BackfillStopped';
   }
@@ -641,6 +646,168 @@ export async function catchUpKeyedHashes(ctx: BackfillContext, keys: KeyHierarch
   filled += approvals;
   if (filled > 0) await audited(ctx, 'encryption.keyed_hashes_caught_up', { filled, columns, state }, []);
   return { filled, columns };
+}
+
+// ---- F10.12 Stage C preparation part 3: re-keying keyed hashes in 'verified' ---------------------------------------
+
+export const REKEY_EVENTS = { started: 'encryption.rekey_started', progress: 'encryption.rekey_progress', completed: 'encryption.rekey_completed' } as const;
+
+export interface RekeyRun {
+  runId: string;
+  targets: { index: string; lookup: string };
+}
+
+/**
+ * The re-key run that was started and never completed (the newest 'rekey_started' without its 'rekey_completed'), read
+ * from the audit chain. A newer start supersedes an older unfinished one.
+ */
+export async function pendingRekey(db: Database): Promise<RekeyRun | null> {
+  const rows = await db.all<{ event: string; metadata: string }>('SELECT event, metadata FROM audit_logs WHERE event IN (?, ?) ORDER BY chain_seq', [REKEY_EVENTS.started, REKEY_EVENTS.completed]);
+  let open: RekeyRun | null = null;
+  for (const r of rows) {
+    let m: Record<string, any>;
+    try {
+      m = JSON.parse(r.metadata) as Record<string, any>;
+    } catch {
+      continue;
+    }
+    if (r.event === REKEY_EVENTS.started) open = { runId: String(m['runId']), targets: { index: String(m['targets']?.['index']), lookup: String(m['targets']?.['lookup']) } };
+    else if (open && m['runId'] === open.runId) open = null;
+  }
+  return open;
+}
+
+/** Keyed hashes (of KEYED_HASH_REGISTRY) not under their ring's current version, per column. */
+export async function hashesNotOnCurrentVersion(db: Database, keys: KeyHierarchy): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  for (const k of KEYED_HASH_REGISTRY) {
+    const n = (await db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${ident(k.table)} WHERE ${ident(k.column)} IS NOT NULL AND ${ident(k.column)} NOT LIKE ?`, [`hmac:v1:${ringOf(keys, k).current}:%`]))!.n;
+    if (n > 0) out[`${k.table}.${k.column}`] = n;
+  }
+  return out;
+}
+
+export interface RekeyResult {
+  runId: string;
+  resumed: boolean;
+  /** Every keyed hash is now under the current version (the run is recorded as completed). */
+  finished: boolean;
+  batches: number;
+  rekeyed: Record<string, number>;
+  approvals: number;
+  /** Writes that did not land because the row changed meanwhile (left for the next run; never overwritten). */
+  concurrent: number;
+}
+
+/**
+ * F10.12 Stage C preparation part 3 (owner decision 3): re-keys every keyed hash made under an older index or lookup
+ * key version to the ring's CURRENT version, in state 'verified', WITHOUT changing the state (startBackfill would move
+ * it to 'backfilling'; after commitment that is refused, and reads would fall back to plaintext). Also after a purge:
+ * a purged driver's input comes from its decrypted, authenticated copy (effectiveInputs).
+ *
+ *   per row    the stored hash must be the hash of the row's input under the version it names (constant-time check);
+ *              a hash under a version no longer held, a mismatching or malformed hash, a copy that does not
+ *              authenticate, a foreign owner or a non-canonical email STOP the run (nothing is invented or overwritten)
+ *   write      conditional: the hash still the one read, every driver as stored and (purged) every copy unchanged, so a
+ *              concurrent write always wins (its hash is already current); approvals holding the action's old hash
+ *              follow it in the same batch
+ *   resume     idempotent: rows already on the current version are not touched; an interrupted run is resumed under
+ *              its run id (audit chain: rekey_started; rekey_progress IN each batch's own atomic write; rekey_completed;
+ *              counts and versions only)
+ *   keys       no key is retired or removed: older versions stay until retirement is separately authorised
+ */
+export async function rekeyKeyedHashes(ctx: BackfillContext, keys: KeyHierarchy, options: { batchSize?: number; maxBatches?: number; hook?: (point: string) => void } = {}): Promise<RekeyResult> {
+  if ((await encryptionState(ctx.db)).state !== 'verified') throw new BackfillStopped('not_verified', '', '', []);
+  const batchSize = options.batchSize ?? 200;
+  const targets = { index: keys.indexKeys.current, lookup: keys.lookupKeys.current };
+  const pending = await pendingRekey(ctx.db);
+  const resumed = pending !== null && pending.targets.index === targets.index && pending.targets.lookup === targets.lookup;
+  const runId = resumed ? pending!.runId : crypto.randomUUID();
+  if (!resumed) await audited(ctx, REKEY_EVENTS.started, { runId, targets, keyedHashes: KEYED_HASH_REGISTRY.length, ...(pending ? { supersedes: pending.runId } : {}) }, []);
+  const committed = await isCommitted(ctx.db);
+  const result: RekeyResult = { runId, resumed, finished: false, batches: 0, rekeyed: {}, approvals: 0, concurrent: 0 };
+  for (const k of KEYED_HASH_REGISTRY) {
+    const ring = ringOf(keys, k);
+    const name = `${k.table}.${k.column}`;
+    let last = 0;
+    let done = 0;
+    for (;;) {
+      if (options.maxBatches !== undefined && result.batches >= options.maxBatches) return result;
+      const rows = await ctx.db.all<HashRow>(`${hashSelect(k, `WHERE rowid > ? AND ${ident(k.column)} IS NOT NULL AND ${ident(k.column)} NOT LIKE ?`)} ORDER BY rid LIMIT ?`, [last, `hmac:v1:${ring.current}:%`, batchSize]);
+      if (rows.length === 0) break;
+      last = rows.at(-1)!.rid;
+      const writes: SqlStatement[] = [];
+      const stops: Record<'foreign_owner' | 'existing_ciphertext_mismatch' | 'existing_hash_mismatch' | 'non_canonical_value' | 'unknown_key_version', string[]> = { foreign_owner: [], existing_ciphertext_mismatch: [], existing_hash_mismatch: [], non_canonical_value: [], unknown_key_version: [] };
+      const planned: { rid: number; hash: string }[] = [];
+      for (const row of rows) {
+        const id = String(row.rowId);
+        if (row.ownerId !== keys.ownerId) {
+          stops.foreign_owner.push(id);
+          continue;
+        }
+        const eff = await effectiveInputs(keys, k, row, committed);
+        if (eff.corrupt) {
+          stops.existing_ciphertext_mismatch.push(id);
+          continue;
+        }
+        const input = k.input(eff.values);
+        if (input === null) {
+          stops.existing_hash_mismatch.push(id); // a hash where there is nothing to hash
+          continue;
+        }
+        if (k.canonical && !k.canonical(input)) {
+          stops.non_canonical_value.push(id);
+          continue;
+        }
+        const old = row.hash!;
+        let matches: boolean;
+        try {
+          matches = await keyedHashMatchesFor(keys, k, keys.ownerId, input, old);
+        } catch (error) {
+          (error instanceof CryptoError && error.code === 'unknown_key_version' ? stops.unknown_key_version : stops.existing_hash_mismatch).push(id);
+          continue;
+        }
+        if (!matches) {
+          stops.existing_hash_mismatch.push(id);
+          continue;
+        }
+        const hash = await keyedHashFor(keys, k, keys.ownerId, input);
+        writes.push({ sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS ? AND ${unchangedSql(k, eff)}`, params: [hash, row.rid, old, ...unchangedParams(k, eff, row)] as SqlValue[] });
+        if (k.table === 'action_requests' && k.column === 'payload_mac') {
+          // Approvals of exactly this payload (they hold the action's old hash) follow it, only once the action holds the new one.
+          writes.push({ sql: 'UPDATE action_approvals SET payload_mac = ? WHERE action_id = ? AND payload_mac IS ? AND EXISTS (SELECT 1 FROM action_requests WHERE id = ? AND payload_mac = ?)', params: [hash, id, old, id, hash] });
+        }
+        planned.push({ rid: row.rid, hash });
+      }
+      for (const code of ['foreign_owner', 'existing_ciphertext_mismatch', 'unknown_key_version', 'non_canonical_value', 'existing_hash_mismatch'] as const) {
+        if (stops[code].length > 0) throw new BackfillStopped(code, k.table, k.column, stops[code]);
+      }
+      const approvalsBefore = k.table === 'action_requests' ? (await ctx.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM action_approvals WHERE payload_mac LIKE ?', [`hmac:v1:${ring.current}:%`]))!.n : 0;
+      if (writes.length > 0) {
+        try {
+          // The writes and their progress entry are ONE atomic, audited batch: an interruption never loses or doubles
+          // either (`written`: conditional writes issued; one that found its row changed lands nothing).
+          await audited(ctx, REKEY_EVENTS.progress, { runId, column: name, written: planned.length }, writes);
+        } catch (error) {
+          if (/UNIQUE/i.test(error instanceof Error ? error.message : String(error))) throw new BackfillStopped('unique_conflict', k.table, k.column, rows.map((r) => String(r.rowId)));
+          throw error;
+        }
+      }
+      let landed = 0;
+      for (const p of planned) if ((await ctx.db.first<{ h: string | null }>(`SELECT ${ident(k.column)} AS h FROM ${ident(k.table)} WHERE rowid = ?`, [p.rid]))?.h === p.hash) landed++;
+      if (k.table === 'action_requests') result.approvals += (await ctx.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM action_approvals WHERE payload_mac LIKE ?', [`hmac:v1:${ring.current}:%`]))!.n - approvalsBefore;
+      done += landed;
+      result.concurrent += planned.length - landed;
+      result.batches++;
+      options.hook?.('after_batch');
+    }
+    if (done > 0) result.rekeyed[name] = done;
+  }
+  if (Object.keys(await hashesNotOnCurrentVersion(ctx.db, keys)).length === 0) {
+    await audited(ctx, REKEY_EVENTS.completed, { runId, targets, rekeyed: result.rekeyed, approvals: result.approvals }, []);
+    result.finished = true;
+  }
+  return result;
 }
 
 /** Runs batches until every field is done (or `maxBatches` is reached: the checkpoints make stopping anywhere safe). */

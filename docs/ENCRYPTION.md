@@ -1447,6 +1447,108 @@ The Stage B and part 1 tests now commit through the synthetic fixture. Behaviour
    - It took backup B1 (manifest: no commitment) and restored B0 cleanly.
 3. The pre-part-2 code restored B1 with the 0003 journal live. The journal verified, the gate passed and encryption verified. Writes and a journaled deletion worked, and the journal still verified.
 
+### F10.12 Stage C preparation, part 3: re-keying and the commitment preflight (built; synthetic data only)
+
+**The irreversible commitment and the plaintext purge have NOT been performed.** Neither re-keying nor the preflight writes a commitment, a marker or a purge. Outside synthetic test fixtures in throwaway databases, `encryption_commitment` is empty and all plaintext is intact.
+
+*Re-keying keyed hashes (owner decision 3; `rekeyKeyedHashes` in `crypto/encrypted-storage.ts`; `security:encryption rekey [--batches N]`):*
+
+**Procedure**
+1. Rotate the index and/or lookup key with the recovery key (`addKeyVersion`). New writes use the new version at once, and lookups match every version held.
+2. Run `security:encryption rekey`. It requires: the server stopped, the owner's password, the typed confirmation `RE-KEY KEYED HASHES`, the audit chain and journal gate, and healthy keys.
+3. Run it again until it reports that every keyed hash is on the current key version.
+
+**Rules**
+- **State:** only in `verified`, and the state never changes. (`startBackfill` would move it to `backfilling`; after commitment that is refused, and reads would fall back to plaintext.)
+- **Inputs:** before commitment, the stored plaintext. After a purge, the decrypted and authenticated copy, with derived inputs recomputed exactly as the application writes them (part 2).
+- **Each row is checked first.** The stored hash must be the hash of the row's input under the version it names (constant time). The run stops and writes nothing for that batch on any of:
+  - a hash under a version not held (`unknown_key_version`);
+  - a wrong or malformed hash, or a hash with nothing to hash (`existing_hash_mismatch`);
+  - a copy that does not authenticate (`existing_ciphertext_mismatch`);
+  - a foreign owner or a non-canonical email;
+  - a new hash that would duplicate a unique lookup (`unique_conflict`; the batch rolls back whole).
+- **Writes are conditional.** The hash must still be the one read, every driver as stored, and every copy used unchanged. A concurrent application write therefore always wins: its hash is already current. The skipped row is re-keyed by the next run.
+- **Approvals** holding the action's old hash follow it in the same batch, and only once the action holds the new one.
+
+**Resumable and audited**
+- Each batch's writes and its `encryption.rekey_progress` entry (run id, column, number of conditional writes) are one atomic audited batch.
+- `encryption.rekey_started` opens a run; `encryption.rekey_completed` closes it once no keyed hash remains on an older version.
+- An interrupted run is resumed under its run id, and rows already re-keyed are not touched again. A run never re-keys a row twice: the progress counts add up exactly to the number of hashes re-keyed (tested).
+- Audit entries hold ids, versions and counts only.
+
+**Keys and lookups**
+- No key is retired or removed: older versions stay until retirement is separately authorised.
+- Lookups and uniqueness behave as before. Sign-in, duplicate-memory detection and import identity are tested before and after.
+
+*Key-version verification:* `hashesNotOnCurrentVersion` counts the keyed hashes not on their ring's current version. `verifyBackfill` still reports `olderKeyVersion`.
+
+*The commitment preflight (`commitmentPreflight` in `crypto/preflight.ts`; `security:preflight`):*
+- **How it runs:** read only and fail closed. It needs the server stopped (maintenance lock), an interactive terminal and the owner's password; the recovery key is asked for.
+- **It never writes:**
+  - The primary database and the journal are opened read only.
+  - It writes no audit entry (the recovery-key check uses a read-only variant, `checkRecoveryKeyReadOnly`).
+  - Backup verification decrypts into a scratch folder that is removed afterwards.
+  - The database, the journal and their WAL files are byte-identical afterwards (tested).
+- **The report:** each check is `passed`, `failed` (with a code) or `unavailable`. READY only when all 16 checks pass:
+
+  | Check | Passes when |
+  |---|---|
+  | `platform` | Linux |
+  | `database` | The database file exists |
+  | `schema` | Every migration of this code applied, none unknown, journal migrations exactly this code's |
+  | `integrity` | `integrity_check` and `foreign_key_check` pass |
+  | `audit_chain` | The audit chain verifies |
+  | `not_committed` | No commitment row |
+  | `deletion_journal` | The full gate passes: journal chain, audit, rebuild blocks, commitment evidence |
+  | `commitment_evidence` | The database and journal establish "never committed" |
+  | `encryption_state` | `verified` |
+  | `wrapping_keys` | The hierarchy is healthy, and every version has a recovery copy and a copy under the current wrapping key |
+  | `recovery_key` | The typed recovery key opens every version and the canary; unavailable if not given |
+  | `encrypted_records` | Every copy decrypts and matches, every keyed hash verifies, search text matches, no checkpoint pending |
+  | `keyed_hash_versions` | Every keyed hash is on the current version |
+  | `no_pending_operations` | No backfill checkpoint and no re-key run open |
+  | `no_unresolved_recovery` | No restore staging copy or journal waiting to be installed |
+  | `backup` | A complete backup holds exactly the live audit head and journal head, is at most 24 hours old (configurable), and both its sets verify end to end |
+
+*Known limitations:*
+- **`exchange_requests.request_mac` cannot be re-keyed.** Its input (the request) is not stored. These short-lived idempotency records keep their older version, and retries still match while that key is held. This is also why the preflight checks only the stored keyed hashes. Retiring an index key must wait until such records have expired.
+- **Dead approvals of superseded payloads keep their older version.** They can never authenticate.
+- **The preflight cannot prove that no other copy of a pre-commitment backup or export exists outside the backup folders.** Destroying those copies belongs to the commitment stage.
+- **The preflight checks preconditions at one moment.** The commitment stage must hold the maintenance lock from the preflight through the commitment.
+
+*Verification:* `test/f10-12-stage-c3.test.ts` (20 tests) covers:
+- re-keying before commitment: hashes, state, plaintext digest, copies, kept keys, lookups and audit;
+- re-keying after a synthetic purge;
+- an interruption and a crash, then resume (exactly once);
+- a concurrent write;
+- a unique conflict and the unique rule afterwards;
+- tampered copy, lost copy, unknown key version, wrong hash, and a state other than verified;
+- the maintenance command;
+- the preflight:
+  - ready, and read only;
+  - recovery key missing or wrong;
+  - backup missing, not current, stale, or journal set missing;
+  - older key versions, a pending re-key, a pending checkpoint;
+  - invalid audit chain, a pending marker, a missing copy, already committed;
+  - wrapping key missing or wrong, not verified, an unresolved restore, unsupported platform, no database;
+  - the host command.
+- Each safeguard on its own:
+  - a foreign owner and a non-canonical email stop a re-key;
+  - an approval does not move when its action changed meanwhile;
+  - a run that leaves an older hash behind is not recorded as completed;
+  - pending and unknown migrations, and a broken foreign key, fail the preflight;
+  - a new wrapping key under which the keys are not yet wrapped fails it;
+  - so do a journal changed after the backup and a backup that does not authenticate.
+
+*Mutation testing:* 42 mutants of the part 3 safeguards (re-key checks and conditional writes, resumption and completion, every preflight check, the host command). 41 are caught. The first run caught 30; the 11 survivors that were real test gaps each got a targeted test and are now caught. One survivor is equivalent: dropping the "hash still the one read" condition from the re-key write. That write is also conditional on every driver and every copy used being unchanged, so the value it writes is exactly the correct hash of the unchanged input under the current version. Whatever a concurrent writer left there, the result is correct, never stale. The condition is kept as defence in depth.
+
+*Cross-version rollback drill (synthetic):*
+1. The pre-part-3 code (`af20999`) built an encrypted, verified database, rotated the index and lookup keys (hashes left on ik1/lk1), and took backup B0.
+2. The part 3 code opened it with memories unchanged. It re-keyed every hash (run finished, nothing left on an older version, verification clean). The duplicate check worked through the re-keyed hash, and writes worked.
+3. It took backup B1, and the preflight reported READY with all 16 checks passed.
+4. It restored B0: verified and restorable, and the preflight then correctly reported `older_key_version_present`.
+5. The pre-part-3 code restored B1 (re-keyed). Verification was clean with no older version, and the duplicate check, writes and a journaled deletion all worked.
+
 ### Commitment (irreversible)
 
 7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.

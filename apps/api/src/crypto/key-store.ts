@@ -447,6 +447,17 @@ async function unwrapAllWithRecoveryKey(ctx: Pick<KeyStoreContext, 'db' | 'userI
 }
 
 /**
+ * F10.12 Stage C preparation part 3: the same check as the yearly drill (the recovery key against its check value, then
+ * EVERY key version and the canary through it), READ ONLY: no audit entry, nothing written (the commitment preflight).
+ * Throws CryptoError on any failure.
+ */
+export async function checkRecoveryKeyReadOnly(ctx: Pick<KeyStoreContext, 'db' | 'userId'>, recoveryKey: Uint8Array): Promise<{ versions: number; generation: number }> {
+  const { hierarchy, versions, raws } = await unwrapAllWithRecoveryKey(ctx, recoveryKey);
+  wipe(raws.values());
+  return { versions: versions.length, generation: hierarchy.recovery_generation };
+}
+
+/**
  * The owner's recovery-key check (the yearly drill): verifies the recovery key and, through it, EVERY key version and
  * the canary. Changes no key and no data. One metadata-only audit entry records the outcome (counts and a failure
  * code; never key material). Throws the failure after recording it.

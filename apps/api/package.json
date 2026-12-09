@@ -18,7 +18,8 @@
     "security:deletion-journal": "tsx src/security/deletion-journal-cli.ts",
     "security:encryption": "tsx src/security/encryption-cli.ts",
     "security:backup": "tsx src/security/backup-cli.ts",
-    "security:schema-migrate": "tsx src/security/schema-migrate-cli.ts"
+    "security:schema-migrate": "tsx src/security/schema-migrate-cli.ts",
+    "security:preflight": "tsx src/security/preflight-cli.ts"
   },
   "dependencies": {
     "@assistant/shared": "*",
