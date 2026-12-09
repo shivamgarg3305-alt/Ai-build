@@ -25,6 +25,7 @@ import type { SessionKey } from '../env';
 import { emailSchema } from '@assistant/shared';
 import { CryptoError, decryptField, encryptField, keyedHash, keyedHashCandidates, keyedHashMatches, type FieldContext } from './content-crypto';
 import type { KeyHierarchy } from './key-store';
+import { sha256Hex } from '../assistant/layers';
 import { lifeSearchText, normalise } from './search-text';
 
 export interface EncryptedFieldSpec {
@@ -84,6 +85,24 @@ export const FIELD_REGISTRY: readonly EncryptedFieldSpec[] = [
   spec('action_requests', 'result'),
   spec('operator_sandbox_items', 'title'),
 ];
+
+/**
+ * F10.12 Stage C preparation part 2: the encrypted columns that were NOT NULL before migration 0024 (checked by
+ * test/f10-12-stage-c2.test.ts against the 0023 schema). Erasure writes '' (or '{}') to them, never NULL; so after
+ * commitment one of these with neither plaintext nor copy is a purged value that LOST its copy, never an erased one.
+ */
+export const PURGE_REQUIRED: ReadonlySet<string> = new Set([
+  'users.email', 'users.display_name', 'trusted_devices.label', 'messages.content', 'user_preferences.text', 'personality_settings.settings',
+  'notification_preferences.preferences', 'memories.content', 'memories.metadata', 'memory_versions.content', 'life_entities.title',
+  'life_entity_versions.title', 'life_entity_versions.details', 'integration_records.title', 'integration_records.body',
+  'integration_records.external_id', 'action_requests.payload', 'action_requests.summary', 'operator_sandbox_items.title',
+]);
+
+/** F10.12: whether the database is committed (its encryption_commitment row exists; none before migration 0024). */
+export async function isCommitted(db: Database): Promise<boolean> {
+  if ((await db.first<{ n: number }>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'encryption_commitment'"))?.n !== 1) return false;
+  return (await db.first<{ c: number }>('SELECT EXISTS (SELECT 1 FROM encryption_commitment) AS c'))?.c === 1;
+}
 
 /**
  * F10.7: the keyed lookup hashes (K fields, migration 0020) that are maintained: HMAC-SHA-256 under the owner's index
@@ -404,11 +423,83 @@ interface HashRow {
   hash: string | null;
   [driver: string]: string | number | null;
 }
-const hashSelect = (k: KeyedHashSpec, where: string) =>
-  `SELECT rowid AS rid, ${ident(k.idColumn)} AS rowId, ${ident(k.ownerColumn)} AS ownerId, ${ident(k.column)} AS hash, ${k.drivers.map((d) => `${ident(d)} AS "d_${ident(d)}"`).join(', ')}
+const fieldSpecOf = (table: string, column: string) => FIELD_REGISTRY.find((f) => f.table === table && f.column === column) ?? null;
+
+/**
+ * F10.12 Stage C preparation part 2: derived plaintext drivers (purged together with their source) and how they are
+ * recomputed from the decrypted source, exactly as the application computes them when writing.
+ */
+const DERIVED_DRIVERS: Readonly<Record<string, { sources: readonly string[]; derive(v: Readonly<Record<string, string | null>>): Promise<string | null> }>> = {
+  // memory/vault.ts: search_text = normalise(content)
+  'memories.search_text': { sources: ['content'], derive: async (v) => (v['content'] === null ? null : normalise(v['content']!)) },
+  // integrations/service.ts: content_hash = sha256(JSON [kind, title, body, occurred_at])
+  'integration_records.content_hash': { sources: ['kind', 'title', 'body', 'occurred_at'], derive: (v) => sha256Hex(JSON.stringify([v['kind'], v['title'], v['body'], v['occurred_at']])) },
+};
+/** The encrypted columns whose copy can stand in for a purged driver (or a purged source of a derived driver). */
+const purgeColumns = (k: KeyedHashSpec): string[] =>
+  [...new Set(k.drivers.flatMap((d) => [d, ...(DERIVED_DRIVERS[`${k.table}.${d}`]?.sources ?? [])]))].filter((c) => fieldSpecOf(k.table, c) !== null);
+const versionOf = (k: KeyedHashSpec) => purgeColumns(k).map((c) => fieldSpecOf(k.table, c)!.versionColumn).find((v) => v !== null) ?? null;
+
+const hashSelect = (k: KeyedHashSpec, where: string) => {
+  const extra = purgeColumns(k).map((c) => `${ident(c)} AS "p_${ident(c)}", ${ident(`${c}_ct`)} AS "ct_${ident(c)}"`);
+  const version = versionOf(k);
+  return `SELECT rowid AS rid, ${ident(k.idColumn)} AS rowId, ${ident(k.ownerColumn)} AS ownerId, ${ident(k.column)} AS hash, ${k.drivers.map((d) => `${ident(d)} AS "d_${ident(d)}"`).join(', ')}${extra.length ? `, ${extra.join(', ')}` : ''}${version ? `, ${ident(version)} AS "rv"` : ''}
    FROM ${ident(k.table)} ${where}`;
+};
 const driverValues = (k: KeyedHashSpec, row: HashRow): Record<string, string | null> =>
   Object.fromEntries(k.drivers.map((d) => [d, row[`d_${d}`] === null || row[`d_${d}`] === undefined ? null : String(row[`d_${d}`])]));
+const str = (v: unknown) => (v === null || v === undefined ? null : String(v));
+
+interface EffectiveInputs {
+  /** The driver values a keyed hash is computed from: the stored ones, or (purged) the decrypted copies. */
+  values: Record<string, string | null>;
+  /** The driver values as stored (what a conditional write compares). */
+  raw: Record<string, string | null>;
+  /** Columns read from their copy (purged). */
+  purged: string[];
+  /** A purged value whose copy does not authenticate. */
+  corrupt: boolean;
+}
+
+/**
+ * F10.12 Stage C preparation part 2: the inputs of a keyed hash for one row. Before commitment exactly the stored
+ * driver values (unchanged behaviour). After commitment a PURGED driver (plaintext NULL, copy present) is read from its
+ * decrypted copy, and a purged derived driver is recomputed from its decrypted source; a value that is merely empty or
+ * NULL without a copy (erased, or never set) stays as it is: it is never invented from anything.
+ */
+async function effectiveInputs(keys: KeyHierarchy, k: KeyedHashSpec, row: HashRow, committed: boolean): Promise<EffectiveInputs> {
+  const raw = driverValues(k, row);
+  const values = { ...raw };
+  const purged: string[] = [];
+  let corrupt = false;
+  if (!committed) return { values, raw, purged, corrupt };
+  const plain: Record<string, string | null> = {};
+  for (const c of purgeColumns(k)) {
+    const p = str(row[`p_${c}`]);
+    const ct = str(row[`ct_${c}`]);
+    if (p === null && ct !== null) {
+      try {
+        plain[c] = await readEncryptedField(keys, fieldSpecOf(k.table, c)!, { rowId: String(row.rowId), ownerId: String(row.ownerId), recordVersion: row['rv'] === null || row['rv'] === undefined ? null : Number(row['rv']) }, ct);
+        purged.push(c);
+      } catch {
+        corrupt = true;
+        plain[c] = null;
+      }
+    } else plain[c] = p;
+  }
+  for (const d of k.drivers) if (purged.includes(d)) values[d] = plain[d] ?? null;
+  for (const d of k.drivers) {
+    const rule = DERIVED_DRIVERS[`${k.table}.${d}`];
+    if (!rule || values[d] !== null || !rule.sources.some((x) => purged.includes(x))) continue;
+    values[d] = await rule.derive(Object.fromEntries(rule.sources.map((x) => [x, x in plain ? plain[x]! : (values[x] ?? str(row[`p_${x}`]))])));
+  }
+  return { values, raw, purged, corrupt };
+}
+
+/** The condition of a conditional hash write: every driver as stored, and (purged) the copy it was read from. */
+const unchangedSql = (k: KeyedHashSpec, e: EffectiveInputs) =>
+  [...k.drivers.map((d) => `${ident(d)} IS ? COLLATE BINARY`), ...e.purged.filter((c) => !k.drivers.includes(c)).map((c) => `${ident(c)} IS NULL`), ...e.purged.map((c) => `${ident(`${c}_ct`)} IS ?`)].join(' AND ');
+const unchangedParams = (k: KeyedHashSpec, e: EffectiveInputs, row: HashRow): SqlValue[] => [...k.drivers.map((d) => e.raw[d] ?? null), ...e.purged.map((c) => str(row[`ct_${c}`]))];
 
 /**
  * One batch of a keyed hash: fills a missing hash, re-keys a hash made under an older key version (rotation), and
@@ -424,17 +515,22 @@ async function hashBatch(ctx: BackfillContext, keys: KeyHierarchy, k: KeyedHashS
     return { table: k.table, column: k.column, encrypted: 0, skipped: 0, done: true };
   }
   const ring = ringOf(keys, k);
+  const committed = await isCommitted(ctx.db);
   const writes: SqlStatement[] = [];
   const companionWrites: SqlStatement[] = [];
-  const stops: Record<'foreign_owner' | 'existing_hash_mismatch' | 'non_canonical_value', string[]> = { foreign_owner: [], existing_hash_mismatch: [], non_canonical_value: [] };
+  const stops: Record<'foreign_owner' | 'existing_hash_mismatch' | 'non_canonical_value' | 'existing_ciphertext_mismatch', string[]> = { foreign_owner: [], existing_hash_mismatch: [], non_canonical_value: [], existing_ciphertext_mismatch: [] };
   let skipped = 0;
   for (const row of rows) {
     if (row.ownerId !== keys.ownerId) {
       stops.foreign_owner.push(String(row.rowId));
       continue;
     }
-    const values = driverValues(k, row);
-    const input = k.input(values);
+    const eff = await effectiveInputs(keys, k, row, committed);
+    if (eff.corrupt) {
+      stops.existing_ciphertext_mismatch.push(String(row.rowId));
+      continue;
+    }
+    const input = k.input(eff.values);
     if (input === null) {
       if (row.hash !== null) stops.existing_hash_mismatch.push(String(row.rowId));
       else skipped++;
@@ -457,12 +553,12 @@ async function hashBatch(ctx: BackfillContext, keys: KeyHierarchy, k: KeyedHashS
     }
     const hash = await keyedHashFor(keys, k, keys.ownerId, input);
     writes.push({
-      sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS ? AND ${k.drivers.map((d) => `${ident(d)} IS ? COLLATE BINARY`).join(' AND ')}`,
-      params: [hash, row.rid, row.hash, ...k.drivers.map((d) => values[d] ?? null)] as SqlValue[],
+      sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS ? AND ${unchangedSql(k, eff)}`,
+      params: [hash, row.rid, row.hash, ...unchangedParams(k, eff, row)] as SqlValue[],
     });
     if (k.companions) companionWrites.push(...k.companions({ rowId: String(row.rowId), hash, previous: row.hash }));
   }
-  for (const code of ['foreign_owner', 'non_canonical_value', 'existing_hash_mismatch'] as const) {
+  for (const code of ['foreign_owner', 'existing_ciphertext_mismatch', 'non_canonical_value', 'existing_hash_mismatch'] as const) {
     if (stops[code].length > 0) throw new BackfillStopped(code, k.table, k.column, stops[code]);
   }
   await ctx.db.batch([
@@ -491,6 +587,7 @@ export async function catchUpKeyedHashes(ctx: BackfillContext, keys: KeyHierarch
   let filled = 0;
   const nullApprovals = async () => (await ctx.db.first<{ n: number }>('SELECT COUNT(*) AS n FROM action_approvals WHERE payload_mac IS NULL AND user_id = ?', [keys.ownerId]))!.n;
   const approvalsBefore = await nullApprovals();
+  const committed = await isCommitted(ctx.db);
   for (const k of KEYED_HASH_REGISTRY) {
     let last = 0;
     for (;;) {
@@ -498,14 +595,18 @@ export async function catchUpKeyedHashes(ctx: BackfillContext, keys: KeyHierarch
       if (rows.length === 0) break;
       last = rows.at(-1)!.rid;
       const writes: SqlStatement[] = [];
-      const stops: Record<'foreign_owner' | 'non_canonical_value', string[]> = { foreign_owner: [], non_canonical_value: [] };
+      const stops: Record<'foreign_owner' | 'non_canonical_value' | 'existing_ciphertext_mismatch', string[]> = { foreign_owner: [], non_canonical_value: [], existing_ciphertext_mismatch: [] };
       for (const row of rows) {
         if (row.ownerId !== keys.ownerId) {
           stops.foreign_owner.push(String(row.rowId));
           continue;
         }
-        const values = driverValues(k, row);
-        const input = k.input(values);
+        const eff = await effectiveInputs(keys, k, row, committed);
+        if (eff.corrupt) {
+          stops.existing_ciphertext_mismatch.push(String(row.rowId));
+          continue;
+        }
+        const input = k.input(eff.values);
         if (input === null) continue;
         if (k.canonical && !k.canonical(input)) {
           stops.non_canonical_value.push(String(row.rowId));
@@ -513,12 +614,12 @@ export async function catchUpKeyedHashes(ctx: BackfillContext, keys: KeyHierarch
         }
         const hash = await keyedHashFor(keys, k, keys.ownerId, input);
         writes.push({
-          sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS NULL AND ${k.drivers.map((d) => `${ident(d)} IS ? COLLATE BINARY`).join(' AND ')}`,
-          params: [hash, row.rid, ...k.drivers.map((d) => values[d] ?? null)] as SqlValue[],
+          sql: `UPDATE ${ident(k.table)} SET ${ident(k.column)} = ? WHERE rowid = ? AND ${ident(k.column)} IS NULL AND ${unchangedSql(k, eff)}`,
+          params: [hash, row.rid, ...unchangedParams(k, eff, row)] as SqlValue[],
         });
         if (k.companions) writes.push(...k.companions({ rowId: String(row.rowId), hash, previous: null }));
       }
-      for (const code of ['foreign_owner', 'non_canonical_value'] as const) {
+      for (const code of ['foreign_owner', 'existing_ciphertext_mismatch', 'non_canonical_value'] as const) {
         if (stops[code].length > 0) throw new BackfillStopped(code, k.table, k.column, stops[code]);
       }
       if (writes.length > 0) await ctx.db.batch(writes);
@@ -568,6 +669,13 @@ export interface FieldVerification {
   unexpected: string[];
   /** Rows of another owner (or of none): not this hierarchy's to encrypt or read. */
   foreignOwner: string[];
+  /**
+   * F10.12 (after commitment): values PURGED (plaintext NULL) whose copy authenticates and decrypts; also counted in
+   * `verified`. A purged value is never confused with an erased one (no copy) or a lost one (`missing`).
+   */
+  purged: number;
+  /** F10.12 (after commitment): a purged value's copy that decrypts to nothing (a copy is never made of an empty value). */
+  inconsistent: string[];
 }
 
 export interface HashVerification {
@@ -588,7 +696,7 @@ export interface HashVerification {
   olderKeyVersion: number;
 }
 
-async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<HashVerification[]> {
+async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy, committed: boolean): Promise<HashVerification[]> {
   const out: HashVerification[] = [];
   for (const k of KEYED_HASH_REGISTRY) {
     const report: HashVerification = { table: k.table, column: k.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [], olderKeyVersion: 0 };
@@ -599,7 +707,12 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
         report.foreignOwner.push(String(row.rowId));
         continue;
       }
-      const input = k.input(driverValues(k, row));
+      const eff = await effectiveInputs(keys, k, row, committed);
+      if (eff.corrupt) {
+        report.corrupt.push(String(row.rowId));
+        continue;
+      }
+      const input = k.input(eff.values);
       if (input === null) {
         if (row.hash !== null) report.unexpected.push(String(row.rowId));
         continue;
@@ -625,8 +738,11 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
   // stays valid once the action is hashed); approvals of a superseded payload are dead and keep what they had.
   const approvals: HashVerification = { table: 'action_approvals', column: 'payload_mac', rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [], olderKeyVersion: 0 };
   for (const row of await ctx.db.all<{ id: string; user_id: string; mac: string | null; action_mac: string | null }>(
+    // F10.12 (after commitment): an approval whose unkeyed hash was purged with its action's is bound by the keyed hash
+    // alone; one holding exactly the action's hash is of the current payload (one holding another is of a superseded
+    // payload: dead, and refused at execution, which recomputes the hash from the decrypted payload).
     `SELECT p.id, p.user_id, p.payload_mac AS mac, a.payload_mac AS action_mac FROM action_approvals p JOIN action_requests a ON a.id = p.action_id
-     WHERE p.payload_hash = a.payload_hash ORDER BY p.rowid`,
+     WHERE p.payload_hash = a.payload_hash${committed ? ' OR (p.payload_hash IS NULL AND a.payload_hash IS NULL AND (p.payload_mac IS NULL OR p.payload_mac = a.payload_mac))' : ''} ORDER BY p.rowid`,
   )) {
     approvals.rows++;
     if (row.user_id !== keys.ownerId) approvals.foreignOwner.push(row.id);
@@ -650,10 +766,14 @@ async function verifyHashes(ctx: BackfillContext, keys: KeyHierarchy): Promise<H
  * text (search_text is not encrypted and goes at commit), so a divergent row (for example a memory from before
  * migration 0014, whose search_text is lower(content)) would be found differently: such rows block 'verified'.
  */
-async function divergentSearchText(db: Database, ownerId: string): Promise<{ table: string; rowIds: string[] }[]> {
-  const memories = await db.all<{ id: string; content: string; search_text: string }>('SELECT id, content, search_text FROM memories WHERE user_id = ? ORDER BY rowid', [ownerId]);
-  const entities = await db.all<{ id: string; title: string; search_text: string; details: string | null }>(
-    `SELECT e.id, e.title, e.search_text, v.details FROM life_entities e
+async function divergentSearchText(db: Database, keys: KeyHierarchy, committed: boolean): Promise<{ table: string; rowIds: string[] }[]> {
+  const ownerId = keys.ownerId;
+  const memories = await db.all<{ id: string; content: string | null; content_ct: string | null; version: number; search_text: string | null }>(
+    'SELECT id, content, content_ct, version, search_text FROM memories WHERE user_id = ? ORDER BY rowid',
+    [ownerId],
+  );
+  const entities = await db.all<{ id: string; title: string | null; title_ct: string | null; version: number; search_text: string | null; vid: string | null; details: string | null; details_ct: string | null }>(
+    `SELECT e.id, e.title, e.title_ct, e.version, e.search_text, v.id AS vid, v.details, v.details_ct FROM life_entities e
        LEFT JOIN life_entity_versions v ON v.entity_id = e.id AND v.user_id = e.user_id AND v.version = e.version
      WHERE e.user_id = ? ORDER BY e.rowid`,
     [ownerId],
@@ -665,15 +785,36 @@ async function divergentSearchText(db: Database, ownerId: string): Promise<{ tab
       return null;
     }
   };
+  /**
+   * F10.12 (after commitment): a PURGED value is read from its decrypted copy. Its stored search text must then be
+   * purged too (NULL) or still be exactly the derived one (a row not yet purged); a value with neither plaintext nor copy,
+   * or a copy that does not authenticate, never verifies. Before commitment: exactly the stored values, as before.
+   */
+  const open = async (table: string, column: string, row: { id: string; version: number | null }, plain: string | null, ct: string | null): Promise<{ value: string | null; purged: boolean; bad: boolean }> => {
+    if (!committed || plain !== null || ct === null) return { value: plain, purged: false, bad: committed && plain === null };
+    try {
+      return { value: await readEncryptedField(keys, fieldSpecOf(table, column)!, { rowId: row.id, ownerId, recordVersion: row.version }, ct), purged: true, bad: false };
+    } catch {
+      return { value: null, purged: true, bad: true };
+    }
+  };
+  const memoryIds: string[] = [];
+  for (const m of memories) {
+    const c = await open('memories', 'content', m, m.content, m.content_ct);
+    if (c.bad || c.value === null) memoryIds.push(m.id);
+    else if (c.purged ? m.search_text !== null && m.search_text !== normalise(c.value) : m.search_text !== normalise(c.value)) memoryIds.push(m.id);
+  }
+  const entityIds: string[] = [];
+  for (const e of entities) {
+    const t = await open('life_entities', 'title', e, e.title, e.title_ct);
+    const dv = e.vid === null ? { value: e.details, purged: false, bad: false } : await open('life_entity_versions', 'details', { id: e.vid, version: e.version }, e.details, e.details_ct);
+    const d = details(dv.value);
+    if (t.bad || dv.bad || t.value === null || d === null) entityIds.push(e.id);
+    else if (t.purged || dv.purged ? e.search_text !== null && e.search_text !== lifeSearchText(t.value, d) : e.search_text !== lifeSearchText(t.value, d)) entityIds.push(e.id);
+  }
   return [
-    { table: 'memories', rowIds: memories.filter((m) => m.search_text !== normalise(m.content)).map((m) => m.id) },
-    {
-      table: 'life_entities',
-      rowIds: entities.filter((e) => {
-        const d = details(e.details);
-        return d === null || e.search_text !== lifeSearchText(e.title, d);
-      }).map((e) => e.id),
-    },
+    { table: 'memories', rowIds: memoryIds },
+    { table: 'life_entities', rowIds: entityIds },
   ];
 }
 
@@ -681,18 +822,36 @@ export async function verifyBackfill(
   ctx: BackfillContext,
   keys: KeyHierarchy,
   options: { promote?: boolean } = {},
-): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[]; searchText: { table: string; rowIds: string[] }[] }> {
+): Promise<{ ok: boolean; fields: FieldVerification[]; hashes: HashVerification[]; searchText: { table: string; rowIds: string[] }[]; committed: boolean }> {
   const fields: FieldVerification[] = [];
+  const committed = await isCommitted(ctx.db);
   for (const s of FIELD_REGISTRY) {
-    const report: FieldVerification = { table: s.table, column: s.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [] };
+    const report: FieldVerification = { table: s.table, column: s.column, rows: 0, verified: 0, missing: [], mismatched: [], corrupt: [], unexpected: [], foreignOwner: [], purged: 0, inconsistent: [] };
     for (const row of await ctx.db.all<FieldRow>(`${selectSql(s, '')} ORDER BY rid`)) {
       report.rows++;
       if (row.ownerId !== keys.ownerId) {
         report.foreignOwner.push(String(row.rowId));
         continue;
       }
+      // F10.12 Stage C preparation part 2: plaintext NULL with a copy is a PURGED value, which only commitment allows.
+      // Before commitment it stays what it always was here: a copy where there is nothing to protect.
+      if (committed && row.plain === null && row.ct !== null) {
+        try {
+          const value = await readEncryptedField(keys, s, row, row.ct);
+          if (value === '') report.inconsistent.push(String(row.rowId));
+          else {
+            report.verified++;
+            report.purged++;
+          }
+        } catch {
+          report.corrupt.push(String(row.rowId));
+        }
+        continue;
+      }
       if (nothingToEncrypt(row.plain)) {
         if (row.ct !== null) report.unexpected.push(String(row.rowId));
+        // After commitment: a required value with neither plaintext nor copy lost its copy (erasure writes '' instead).
+        else if (committed && row.plain === null && PURGE_REQUIRED.has(`${s.table}.${s.column}`)) report.missing.push(String(row.rowId));
         continue;
       }
       if (row.ct === null) {
@@ -708,11 +867,11 @@ export async function verifyBackfill(
     }
     fields.push(report);
   }
-  const hashes = await verifyHashes(ctx, keys);
-  const searchText = await divergentSearchText(ctx.db, keys.ownerId);
+  const hashes = await verifyHashes(ctx, keys, committed);
+  const searchText = await divergentSearchText(ctx.db, keys, committed);
   const clean =
     searchText.every((t) => t.rowIds.length === 0) &&
-    fields.every((f) => f.missing.length + f.mismatched.length + f.corrupt.length + f.unexpected.length + f.foreignOwner.length === 0) &&
+    fields.every((f) => f.missing.length + f.mismatched.length + f.corrupt.length + f.unexpected.length + f.foreignOwner.length + f.inconsistent.length === 0) &&
     hashes.every((h) => h.missing.length + h.mismatched.length + h.corrupt.length + h.unexpected.length + h.foreignOwner.length === 0);
   const pending = (await ctx.db.first<{ n: number }>("SELECT COUNT(*) AS n FROM encryption_backfill_progress WHERE status <> 'done'"))!.n;
   const { state } = await encryptionState(ctx.db);
@@ -723,7 +882,7 @@ export async function verifyBackfill(
       { sql: "UPDATE encryption_state SET state = 'verified', updated_at = ? WHERE id = 1 AND state = 'backfilling'", params: [ctx.now.toISOString()] },
     ]);
   }
-  return { ok, fields, hashes, searchText };
+  return { ok, fields, hashes, searchText, committed };
 }
 
 /**

@@ -17,6 +17,8 @@
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
+import { journalOf } from '../journal/deletion-journal';
+import { commitmentVerdict } from './commitment';
 import { appKeyedHashFor, appKeyedHashMatches, encryptForField, FIELD_REGISTRY, keyedHashFor, keyedHashMatchesFor, keyedHashSpecOf, readEncryptedField, type EncryptedFieldSpec } from './encrypted-storage';
 import { loadKeyHierarchy, type KeyHierarchy } from './key-store';
 import { loadServerWrappingKeys, type Wrapper } from './key-wrapping';
@@ -122,6 +124,34 @@ export const specOf = (table: string, column: string): EncryptedFieldSpec => {
 };
 export const isEncryptedField = (table: string, column: string) => specs.has(`${table}.${column}`);
 
+/**
+ * F10.12 Stage C preparation part 2: a write proceeds only when the commitment state is established. A committed
+ * database needs its journal, holding exactly the markers the database records (crypto/commitment.ts); a database that
+ * is NOT committed while its journal holds a marker (a database-only rollback, or an interrupted marker operation) is
+ * refused too. Before commitment, with no marker anywhere, writes are exactly as before (a journal that cannot be read
+ * is then reported by the deletion gate, as before, and does not stop writes).
+ */
+async function commitmentGuard(db: Database, committed: boolean): Promise<void> {
+  const journal = journalOf(db);
+  if (!journal) {
+    if (committed) throw unavailable();
+    return;
+  }
+  let markers: Awaited<ReturnType<typeof journal.commitmentMarkers>>;
+  try {
+    markers = await journal.commitmentMarkers();
+  } catch {
+    if (committed) throw unavailable();
+    return;
+  }
+  if (!committed) {
+    if (markers.length > 0) throw unavailable();
+    return;
+  }
+  const v = await commitmentVerdict(db, markers).catch(() => null);
+  if (v?.state !== 'committed') throw unavailable();
+}
+
 /** The sealer for one operation by `userId` (the owner whose rows are written). Reads the state once. */
 export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
   const row = await db.first<{ state: string }>('SELECT state FROM encryption_state WHERE id = 1');
@@ -134,6 +164,7 @@ export async function sealerFor(db: Database, userId: string): Promise<Sealer> {
     (await db.first<{ c: number }>('SELECT EXISTS (SELECT 1 FROM encryption_commitment) AS c'))?.c === 1;
   // (Commitment requires 'verified' and keeps it: migration 0024. A committed sealer is therefore always active.)
   if (committed && !active) throw unavailable();
+  await commitmentGuard(db, committed);
   let keys: Promise<KeyHierarchy> | null = null;
   const hierarchy = () => {
     keys ??= ownerKeys(db, userId).catch(() => {

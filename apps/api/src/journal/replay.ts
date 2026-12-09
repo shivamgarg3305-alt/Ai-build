@@ -19,7 +19,7 @@ import { deleteProviderRecords, deleteRecord } from '../integrations/service';
 import { deleteEntity, deleteLink } from '../life/graph';
 import { deleteMemory, rejectCandidate } from '../memory/vault';
 import { verifyAuditChain } from '../auth/audit';
-import { journalIntegrityFailed, replayHandle, type DeletionJournal, type JournalEntry, type JournalFailureCode } from './deletion-journal';
+import { isCommitmentMarker, journalIntegrityFailed, replayHandle, type DeletionJournal, type JournalEntry, type JournalFailureCode } from './deletion-journal';
 import { parseBlocks, rebuildAudits, validateJournalBlocks } from './rebuild-blocks';
 
 export interface ReplayTarget {
@@ -71,6 +71,7 @@ export function selectForReplay(entries: readonly JournalEntry[], after: Date, c
   const chosen = new Map<string, JournalEntry>();
   for (const e of entries) {
     if (e.kind === 'journal_rebuild') continue;
+    if (isCommitmentMarker(e)) continue; // F10.12: a commitment marker is never a deletion
     if ((e.format ?? 1) === 2) {
       if (!e.rebuild_id || !completedBlocks.has(e.rebuild_id)) continue;
     } else if (e.phase === 'committed' && e.deleted_at < since) continue;

@@ -23,6 +23,7 @@ import { restoreBackup } from '../src/crypto/restore';
 import { runSchemaMigrate, SCHEMA_CONFIRM } from '../src/crypto/schema-migrate';
 import { migrateSqlite, RebuildRefused } from '../src/db/migrate-node';
 import { SqliteDatabase } from '../src/db/sqlite';
+import type { SessionKey } from '../src/env';
 import type { Database } from '../src/db/types';
 import type { DeletionJournal } from '../src/journal/deletion-journal';
 import { collectEvidence } from '../src/journal/evidence';
@@ -32,6 +33,7 @@ import { addVersion, createEntity, createLink, deleteEntity } from '../src/life/
 import { correctMemory, createMemory, deleteMemory, type VaultContext } from '../src/memory/vault';
 import { setPreferences } from '../src/notifications/service';
 import { client, createTestApp, CSRF_HEADERS, MIGRATIONS_DIR, PASSWORD, registerOwner, sessionTokenOf } from './helpers';
+import { syntheticCommit } from './commitment-fixture';
 
 const START = Date.parse('2026-12-04T12:00:00.000Z');
 const MIN = 60_000;
@@ -394,8 +396,9 @@ async function upgraded() {
   return w;
 }
 /** TEST DATABASES ONLY: commit, then purge every plaintext value that has its copy (as a later stage would). */
-async function commitAndPurge(db: Database, now: Date, commit = true) {
-  if (commit) await db.run("INSERT INTO encryption_commitment (id, committed_at, dk_version) VALUES (1, ?, 'dk1')", [now.toISOString()]);
+async function commitAndPurge(db: Database, now: Date, commit = true, auditKeys: readonly SessionKey[] = []) {
+  // (Stage C preparation part 2: commitment with its synthetic journal marker and audit record; a bare row fails closed.)
+  if (commit) await syntheticCommit(db, auditKeys, now);
   for (const f of FIELD_REGISTRY) await db.run(`UPDATE ${f.table} SET ${f.column} = NULL WHERE ${f.column} IS NOT NULL AND ${f.column} <> '' AND ${f.ctColumn} IS NOT NULL`);
   await db.run('UPDATE memories SET search_text = NULL WHERE content IS NULL');
   await db.run('UPDATE life_entities SET search_text = NULL WHERE title IS NULL');
@@ -463,7 +466,7 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     // (Re-authentication rotates the session, which writes plaintext: application writes become ciphertext-only in a
     // later stage, so the 10-minute window is opened BEFORE commitment.)
     await w.reauth();
-    await db.run("INSERT INTO encryption_commitment (id, committed_at) VALUES (1, 'now')");
+    await syntheticCommit(db, w.config.auditKeys, w.clock.now());
     // A purge that changes the copy, or drops the keyed hash, is refused.
     await expect(db.run("UPDATE memories SET content = NULL, content_ct = ? WHERE id = ?", [`${before!.content_ct}x`, w.m1.id])).rejects.toThrow(/dual_write_required|CHECK/);
     await expect(db.run('UPDATE memories SET subject = NULL, subject_mac = NULL WHERE id = ?', [w.m1.id])).rejects.toThrow(/keyed_hash_required/);
@@ -496,7 +499,7 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     const w = await upgraded();
     const db = w.app.db;
     await w.reauth(); // (before commitment: re-authentication writes plaintext; see above)
-    await commitAndPurge(db, w.clock.now());
+    await commitAndPurge(db, w.clock.now(), true, w.config.auditKeys);
     const row = (await db.first<{ payload: string | null; payload_hash: string | null; payload_mac: string }>('SELECT payload, payload_hash, payload_mac FROM action_requests WHERE id = ?', [w.waiting.id]))!;
     expect(row).toMatchObject({ payload: null, payload_hash: null });
     // A forged keyed hash (rules allow a re-key) makes it unapprovable: recomputed from the decrypted payload.
@@ -523,7 +526,7 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     const w = await upgraded();
     const db = w.app.db;
     await w.reauth(); // (before commitment: re-authentication writes plaintext; see above)
-    await commitAndPurge(db, w.clock.now());
+    await commitAndPurge(db, w.clock.now(), true, w.config.auditKeys);
     expect(await db.first('SELECT email, display_name FROM users')).toEqual({ email: null, display_name: null });
     // Sign-in's account lookup and password check need no plaintext: the keyed email lookup (any case), the password
     // hash, and the decrypted address. (Creating the NEW session still writes its device label as plaintext, which
@@ -572,7 +575,7 @@ describe('F10.12 Stage B rules: commitment is required, final, and purged values
     await w.reauth();
     expect((await w.json('POST', '/integrations/mock_calendar/import', { scope: 'events' })).body).toMatchObject({ updated: 1 });
     await w.reauth();
-    await commitAndPurge(db, w.clock.now());
+    await commitAndPurge(db, w.clock.now(), true, w.config.auditKeys);
     const versions = await db.all<{ id: string }>("SELECT id FROM integration_records WHERE supersedes IS NOT NULL OR id IN (SELECT supersedes FROM integration_records WHERE supersedes IS NOT NULL) ORDER BY rowid");
     expect(versions).toHaveLength(2);
     expect((await w.json('DELETE', `/integrations/records/${versions[1]!.id}`)).status).toBe(204);

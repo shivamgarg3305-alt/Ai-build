@@ -20,12 +20,14 @@ import { fileURLToPath } from 'node:url';
 import { verifyAuditChain, withAuditChain } from '../auth/audit';
 import { SqliteDatabase } from '../db/sqlite';
 import type { AppConfig } from '../env';
-import { DeletionJournal } from '../journal/deletion-journal';
+import { DeletionJournal, type JournalEntry } from '../journal/deletion-journal';
 import { fsyncDir } from '../journal/locks';
 import { JOURNAL_MIGRATIONS_DIR } from '../journal/node-journal';
 import { gateCheck } from '../journal/rebuild-blocks';
 import { BackupError, backupKeyCheck, canonicalJson, checkManifestMac, decryptFile, deriveBackupKeys, encryptFile, manifestMac, rawFromSecret, sha256File, unwrapBackupKeyWithRecoveryKey, wrapBackupKeyWithRecoveryKey, type BackupKeys } from './backup-format';
-import { verifyWithRecoveryKey } from './key-store';
+import { databaseCommitmentEvidence, journalCommitmentEvidence, type DatabaseCommitmentEvidence, type JournalCommitmentEvidence } from './commitment';
+import { verifyBackfill } from './encrypted-storage';
+import { loadKeyHierarchy, verifyWithRecoveryKey } from './key-store';
 import { loadServerWrappingKeys } from './key-wrapping';
 
 export const MIGRATIONS_DIR = fileURLToPath(new URL('../../migrations', import.meta.url));
@@ -152,7 +154,11 @@ async function primaryFacts(db: SqliteDatabase, migrationsDir: string) {
   const generation = await db.first<{ g: number }>('SELECT recovery_generation AS g FROM content_key_hierarchy').catch(() => null);
   const head = await db.first<{ seq: number; mac: string }>('SELECT seq, mac FROM audit_chain_head WHERE id = 1').catch(() => null);
   const auditVersions = (await db.all<{ v: string }>('SELECT DISTINCT key_version AS v FROM audit_logs WHERE key_version IS NOT NULL ORDER BY v')).map((r) => r.v);
+  const commitment = await databaseCommitmentEvidence(db);
   return {
+    // F10.12 Stage C preparation part 2: the database's commitment evidence (identity and generation; ids, positions and
+    // macs only). A restore checks it against the decrypted copy, the journal and every other backup's manifest.
+    commitment: primaryCommitmentFacts(commitment),
     ownerId: owner?.user_id ?? null,
     schema: { migrations: applied.map((name) => ({ name, sha256: hashes[name] ?? null })), schemaSha256: createHash('sha256').update(schema).digest('hex') },
     encryption: { state: state?.state ?? null, dkVersion: state?.dk_version ?? null, keyVersions, wrappers, recoveryGeneration: generation?.g ?? null },
@@ -167,8 +173,27 @@ async function journalFacts(db: SqliteDatabase) {
   const applied = (await db.all<{ name: string }>('SELECT name FROM _migrations ORDER BY name')).map((r) => r.name);
   const entries = (await db.first<{ n: number }>('SELECT COUNT(*) AS n FROM deletion_journal'))!.n;
   const newest = await db.first<{ t: string | null }>('SELECT MAX(deleted_at) AS t FROM deletion_journal');
-  return { head: head ? { seq: head.seq, mac: head.mac, keyVersion: head.key_version } : null, keyVersions: versions, migrations: applied, entries, newestEntryAt: newest?.t ?? null };
+  const markers = journalCommitmentEvidence(await db.all<JournalEntry>('SELECT * FROM deletion_journal ORDER BY seq'));
+  return {
+    commitment: journalCommitmentFacts(markers),
+    head: head ? { seq: head.seq, mac: head.mac, keyVersion: head.key_version } : null, keyVersions: versions, migrations: applied, entries, newestEntryAt: newest?.t ?? null };
 }
+
+/** F10.12: what a primary manifest records of the commitment (compared exactly by restore and verify). */
+export const primaryCommitmentFacts = (d: DatabaseCommitmentEvidence) => ({
+  committed: d.committed,
+  generation: d.records.length,
+  commitmentId: d.commitmentId,
+  invalid: d.invalid,
+  records: d.records.map((r) => ({ generation: r.generation, event: r.event, journalSeq: r.journalSeq, journalMac: r.journalMac })),
+});
+/** F10.12: what a journal manifest records of the commitment markers. */
+export const journalCommitmentFacts = (j: JournalCommitmentEvidence) => ({
+  generation: j.markers.length,
+  commitmentId: j.markers[0]?.commitmentId ?? null,
+  invalid: j.invalid,
+  markers: j.markers.map((m) => ({ generation: m.generation, seq: m.seq, mac: m.mac })),
+});
 
 // ---- create --------------------------------------------------------------------------------------------------------
 
@@ -342,6 +367,31 @@ export interface VerifyReport {
   database: 'ok';
   chain: string;
   rows: number;
+  /** F10.12: the commitment generation the set holds (0: never committed). */
+  commitmentGeneration: number;
+}
+
+/** What a manifest from before F10.12 Stage C preparation part 2 is taken to record: no commitment. */
+export const NO_PRIMARY_COMMITMENT = { committed: false, generation: 0, commitmentId: null, invalid: false, records: [] };
+export const NO_JOURNAL_COMMITMENT = { generation: 0, commitmentId: null, invalid: false, markers: [] };
+export const sameFacts = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
+
+/**
+ * F10.12: a committed copy's encrypted records verify without plaintext (purged values from their copies, keyed hashes
+ * and derived search text from the decrypted values). Read only. The content keys load under a configured wrapping
+ * key (the recovery key cannot recover them into a read-only copy: restore does that on its staging copy).
+ */
+async function verifyCommittedRecords(env: BackupEnv, db: SqliteDatabase): Promise<void> {
+  const owner = await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1');
+  if (!owner) throw new BackupError('no_owner');
+  let keys;
+  try {
+    keys = await loadKeyHierarchy({ db, userId: owner.user_id, wrapKeys: await loadServerWrappingKeys(env.config.contentWrapKeys) });
+  } catch {
+    throw new BackupError('content_keys_unavailable');
+  }
+  const v = await verifyBackfill({ db, auditKeys: env.config.auditKeys, userId: owner.user_id, now: env.now() }, keys, { promote: false });
+  if (!v.ok) throw new BackupError('encrypted_records_unverified');
 }
 
 /** Full verification of one set, without installing anything. */
@@ -361,12 +411,19 @@ export async function verifyBackup(env: BackupEnv, kind: BackupKind, id: string,
         if (audit.status !== 'verified') throw new BackupError('backup_audit_unverified', { status: audit.status });
         const head = await db.first<{ seq: number; mac: string }>('SELECT seq, mac FROM audit_chain_head WHERE id = 1');
         if (head?.seq !== set.manifest['audit']?.headSeq || head?.mac !== set.manifest['audit']?.headMac) throw new BackupError('manifest_mismatch');
+        // F10.12: the copy's commitment evidence is exactly what the manifest records (a manifest from before Part 2
+        // records none, and then the copy must hold none); a committed copy's records verify WITHOUT plaintext.
+        const commitment = primaryCommitmentFacts(await databaseCommitmentEvidence(db));
+        if (commitment.invalid || !sameFacts(commitment, set.manifest['commitment'] ?? NO_PRIMARY_COMMITMENT)) throw new BackupError('manifest_mismatch', { part: 'commitment' });
+        if (commitment.committed) await verifyCommittedRecords(env, db);
         const rows = Object.values(set.manifest['rows'] as Record<string, number>).reduce((a, b) => a + b, 0);
-        return { id, kind, createdAt: set.manifest['createdAt'], database: 'ok', chain: 'verified', rows };
+        return { id, kind, createdAt: set.manifest['createdAt'], database: 'ok', chain: 'verified', rows, commitmentGeneration: commitment.generation };
       }
       const v = await new DeletionJournal(db, env.config.deletionJournal.keys).verify();
       if (v.status !== 'verified') throw new BackupError('backup_journal_unverified', { code: v.failures[0]?.code });
-      return { id, kind, createdAt: set.manifest['createdAt'], database: 'ok', chain: 'verified', rows: v.entries };
+      const markers = journalCommitmentFacts(journalCommitmentEvidence(await db.all<JournalEntry>('SELECT * FROM deletion_journal ORDER BY seq')));
+      if (markers.invalid || !sameFacts(markers, set.manifest['journal']?.['commitment'] ?? NO_JOURNAL_COMMITMENT)) throw new BackupError('manifest_mismatch', { part: 'commitment' });
+      return { id, kind, createdAt: set.manifest['createdAt'], database: 'ok', chain: 'verified', rows: v.entries, commitmentGeneration: markers.generation };
     } finally {
       await db.close();
     }

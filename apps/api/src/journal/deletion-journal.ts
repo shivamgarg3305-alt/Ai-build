@@ -34,31 +34,47 @@ export type JournalGateCode =
   | 'rebuild_audit_duplicate'
   | 'rebuild_audit_conflict'
   | 'rebuild_manifest_mismatch'
-  | 'rebuild_block_invalid';
+  | 'rebuild_block_invalid'
+  // F10.12 Stage C preparation part 2: the primary database's commitment records and the journal's commitment markers
+  // do not establish one consistent commitment state (crypto/commitment.ts). Fail closed.
+  | 'commitment_evidence_invalid'
+  | 'commitment_evidence_incomplete'
+  | 'commitment_evidence_mismatch'
+  | 'commitment_marker_missing'
+  | 'commitment_marker_pending'
+  | 'commitment_database_behind';
 /** A rebuilt (format 2) entry's evidence class. */
 export type EvidenceClass = 'confirmed' | 'inferred';
 
 export interface JournalEntry {
   seq: number;
   entry_id: string;
-  kind: JournalKind | 'journal_rebuild';
+  kind: JournalKind | 'journal_rebuild' | 'encryption_commitment';
   record_id: string;
   owner_id: string;
-  phase: JournalPhase | 'begin' | 'end';
+  phase: JournalPhase | 'begin' | 'end' | 'marker';
   deleted_at: string;
   prev_mac: string;
   key_version: string;
   mac: string;
-  /** 1: live (v1 mac). 2: written by the recovery command (v2 mac over every column). Absent before migration 0002. */
-  format?: 1 | 2;
-  origin?: 'rebuilt' | null;
+  /**
+   * 1: live (v1 mac). 2: written by the recovery command (v2 mac over every column). Absent before migration 0002.
+   * 3: a commitment marker (v3 mac over every column, generation included; journal migration 0003).
+   */
+  format?: 1 | 2 | 3;
+  origin?: 'rebuilt' | 'commitment' | null;
   evidence_class?: EvidenceClass | null;
   category?: string | null;
   evidence?: string | null;
   rebuild_id?: string | null;
   recorded_at?: string | null;
   marker?: string | null;
+  /** Format 3 only: the commitment generation (1, 2, ...). Absent before journal migration 0003. */
+  generation?: number | null;
 }
+
+/** F10.12 Stage C preparation part 2: a commitment marker (never a deletion; replay, blocks and evidence skip it). */
+export const isCommitmentMarker = (e: Pick<JournalEntry, 'kind' | 'format'>) => e.kind === 'encryption_commitment' || (e.format ?? 1) === 3;
 
 /** A format-2 row to append (the journal fills seq, entry_id, prev_mac, key_version and mac). */
 export interface RebuiltRow {
@@ -107,7 +123,10 @@ const hmacHex = async (k: SessionKey, parts: readonly (string | number)[]) =>
 
 /** The canonical entry the mac covers: every field but the mac itself, in a fixed order, domain-separated. */
 const entryParts = (e: Omit<JournalEntry, 'mac'>): (string | number)[] =>
-  (e.format ?? 1) === 2
+  (e.format ?? 1) === 3
+    ? ['evie.deletion-journal.v3', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version, 3,
+       e.origin ?? '', e.evidence_class ?? '', e.category ?? '', e.evidence ?? '', e.rebuild_id ?? '', e.recorded_at ?? '', e.marker ?? '', e.generation ?? '']
+    : (e.format ?? 1) === 2
     ? ['evie.deletion-journal.v2', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version, 2,
        e.origin ?? '', e.evidence_class ?? '', e.category ?? '', e.evidence ?? '', e.rebuild_id ?? '', e.recorded_at ?? '', e.marker ?? '']
     : ['evie.deletion-journal.v1', e.seq, e.entry_id, e.kind, e.record_id, e.owner_id, e.phase, e.deleted_at, e.prev_mac, e.key_version];
@@ -368,6 +387,64 @@ export class DeletionJournal {
 
   async entries(): Promise<JournalEntry[]> {
     return this.db.all<JournalEntry>('SELECT * FROM deletion_journal ORDER BY seq');
+  }
+
+  /**
+   * F10.12 Stage C preparation part 2: the commitment markers, in generation order (read through the unique index).
+   * Their macs are checked by verify(); a journal from before migration 0003 has none.
+   */
+  async commitmentMarkers(): Promise<JournalEntry[]> {
+    const columns = await this.db.all<{ name: string }>('PRAGMA table_info(deletion_journal)');
+    if (!columns.some((c) => c.name === 'generation')) return [];
+    return this.db.all<JournalEntry>('SELECT * FROM deletion_journal WHERE generation IS NOT NULL ORDER BY generation');
+  }
+
+  /**
+   * Appends ONE commitment marker (format 3), chained to the head, in one atomic batch with the head's move. The journal
+   * rules require the next generation and the same commitment and owner as generation 1. Never retried: a marker that
+   * cannot be written leaves the journal as it was, and the caller stops.
+   *
+   * Only the (separately approved) commitment stage and synthetic tests write markers; nothing in this stage does.
+   */
+  async appendCommitmentMarker(m: { commitmentId: string; ownerId: string; generation: number; marker: string; recordedAt: Date }): Promise<JournalEntry> {
+    const key = this.keys[0]!;
+    await this.ensureHead(m.recordedAt);
+    const head = await this.db.first<HeadRow>('SELECT seq, mac, key_version, head_mac FROM deletion_journal_head WHERE id = 1');
+    if (!head) throw journalUnavailable();
+    const at = m.recordedAt.toISOString();
+    const base: Omit<JournalEntry, 'mac'> = {
+      seq: head.seq + 1,
+      entry_id: crypto.randomUUID(),
+      kind: 'encryption_commitment',
+      record_id: m.commitmentId,
+      owner_id: m.ownerId,
+      phase: 'marker',
+      deleted_at: at,
+      prev_mac: head.mac,
+      key_version: key.id,
+      format: 3,
+      origin: 'commitment',
+      evidence_class: null,
+      category: null,
+      evidence: null,
+      rebuild_id: null,
+      recorded_at: at,
+      marker: m.marker,
+      generation: m.generation,
+    };
+    const row: JournalEntry = { ...base, mac: await hmacHex(key, entryParts(base)) };
+    await this.db.batch([
+      {
+        sql: `INSERT INTO deletion_journal (seq, entry_id, kind, record_id, owner_id, phase, deleted_at, prev_mac, key_version, mac, format, origin, recorded_at, marker, generation)
+              VALUES (?, ?, 'encryption_commitment', ?, ?, 'marker', ?, ?, ?, ?, 3, 'commitment', ?, ?, ?)`,
+        params: [row.seq, row.entry_id, row.record_id, row.owner_id, at, row.prev_mac, row.key_version, row.mac, at, m.marker, m.generation],
+      },
+      {
+        sql: 'UPDATE deletion_journal_head SET seq = ?, mac = ?, key_version = ?, head_mac = ?, updated_at = ? WHERE id = 1 AND seq = ?',
+        params: [row.seq, row.mac, key.id, await hmacHex(key, headParts(row.seq, row.mac, key.id)), at, head.seq],
+      },
+    ]);
+    return row;
   }
 }
 

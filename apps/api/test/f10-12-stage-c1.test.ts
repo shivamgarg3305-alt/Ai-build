@@ -17,6 +17,7 @@ import { addVersion, createEntity, createLink, correctLink, deleteEntity } from 
 import { correctMemory, createMemory, deleteMemory, setStatus, type VaultContext } from '../src/memory/vault';
 import { setPreferences } from '../src/notifications/service';
 import { client, createTestApp, PASSWORD, registerOwner, sessionTokenOf } from './helpers';
+import { syntheticCommit } from './commitment-fixture';
 
 const START = Date.parse('2026-12-09T12:00:00.000Z');
 const STALE = 5 * 60_000;
@@ -32,7 +33,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-/** Encrypted, verified; `commit`: the commitment row inserted (TEST DATABASE ONLY). */
+/** Encrypted, verified; `commit`: committed with synthetic evidence (TEST DATABASE ONLY; test/commitment-fixture.ts). */
 async function setup(options: { commit: boolean }) {
   let t = START;
   const clock = { now: () => new Date(t), advance: (ms: number) => void (t += ms) };
@@ -49,7 +50,8 @@ async function setup(options: { commit: boolean }) {
   // The rows that exist now (written before commitment) are not under test; everything after them is.
   const marks = new Map<string, number>();
   for (const table of new Set([...FIELD_REGISTRY.map((f) => f.table), ...DERIVED.map(([x]) => x)])) marks.set(table, (await app.db.first<{ m: number | null }>(`SELECT MAX(rowid) AS m FROM ${table}`))?.m ?? 0);
-  if (options.commit) await app.db.run("INSERT INTO encryption_commitment (id, committed_at, dk_version) VALUES (1, ?, 'dk1')", [clock.now().toISOString()]);
+  // (Part 2: a commitment row alone now fails closed; the synthetic commitment carries its journal marker and audit record.)
+  if (options.commit) await syntheticCommit(app.db, auditKeys, clock.now());
   const api = async (method: string, path: string, body?: unknown) => {
     const res = await client(app.app, token)(method, path, body);
     token = sessionTokenOf(res) ?? token;

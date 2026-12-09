@@ -14,7 +14,8 @@
 import { verifyAuditChain, withAuditChain } from '../auth/audit';
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
-import type { DeletionJournal, EvidenceClass, JournalEntry, JournalGateCode, JournalKind } from './deletion-journal';
+import { commitmentVerdict } from '../crypto/commitment';
+import { isCommitmentMarker, type DeletionJournal, type EvidenceClass, type JournalEntry, type JournalGateCode, type JournalKind } from './deletion-journal';
 
 // ---- categories ---------------------------------------------------------------------------------------------------
 
@@ -122,6 +123,11 @@ export function parseBlocks(rows: readonly JournalEntry[]): { blocks: Block[]; s
   let open: Block | null = null;
   for (const r of rows) {
     const fmt = r.format ?? 1;
+    // F10.12: a commitment marker is neither a block row nor a deletion; like a live entry, it may not interleave a block.
+    if (isCommitmentMarker(r)) {
+      if (open) open.problems.push('interleaved_live_entry');
+      continue;
+    }
     if (r.kind === 'journal_rebuild' && r.phase === 'begin') {
       if (open) open.problems.push('nested_begin');
       const id = r.rebuild_id ?? '';
@@ -319,9 +325,15 @@ export async function gateCheck(journal: DeletionJournal, primary: Database, aud
       journal.setGate('audit_unverified');
       return { journal: 'verified', audit: audit.status, gate: null, code: 'audit_unverified' };
     }
-    const gate = await validateJournalBlocks(await journal.entries(), await rebuildAudits(primary));
-    journal.setGate(gate.code);
-    return { journal: 'verified', audit: 'verified', gate, code: gate.code };
+    const entries = await journal.entries();
+    const gate = await validateJournalBlocks(entries, await rebuildAudits(primary));
+    // F10.12 Stage C preparation part 2: the primary database and the journal must establish ONE commitment state (none,
+    // or the same commitment at the same generation). Pending, behind, missing, mismatched or invalid evidence pauses
+    // deletion here, and refuses backups, restores and maintenance commands that run this gate.
+    const commitment = gate.code ? null : (await commitmentVerdict(primary, entries)).code;
+    const code: JournalGateCode | null = gate.code ?? commitment;
+    journal.setGate(code);
+    return { journal: 'verified', audit: 'verified', gate, code };
   } catch {
     journal.setGate('audit_unverified');
     return { journal: 'failed', audit: 'error', gate: null, code: 'audit_unverified' };

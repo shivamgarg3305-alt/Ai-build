@@ -1338,6 +1338,115 @@ This part changes nothing before commitment. No commitment row is written and no
 2. The new code opened it, applied 0025 and found every memory row byte-identical. It verified encryption, wrote new data (plaintext and copy, as before commitment) and took backup B1. It then restored B0, re-applying 0025, and verified the restored database.
 3. The pre-part-1 code refused B1 (`backup_schema_unknown`, fail closed). It restored B0 with no migrations: schema back at 0024, memories identical, encryption verified, writes working.
 
+### F10.12 Stage C preparation, part 2: purged-record verification, commitment evidence, backup and restore (built; synthetic data only)
+
+**The irreversible commitment and the purge have NOT been performed.** Every `encryption_commitment` table outside throwaway test databases is still empty. No plaintext has been purged, erased or overwritten. Nothing in `src/` can write a commitment or a marker: tests use a synthetic fixture (`test/commitment-fixture.ts`) on throwaway databases only.
+
+*Purged-record verification (`verifyBackfill`, hash backfill, catch-up, restore step 9):*
+- **Before commitment nothing changes.** Each copy is compared with its plaintext. A plaintext NULL with a copy is still reported as `unexpected`. The report gains two fields, which stay empty before commitment: `purged` (a count) and `inconsistent` (row ids).
+- **After commitment, a purged value** (plaintext NULL, copy present) is decrypted with its full binding: table, column, row, owner and record version. If it authenticates it counts as `verified` and `purged`. Otherwise:
+
+  | Case | Reported as |
+  |---|---|
+  | Copy does not authenticate (tampered, moved, wrong key) | `corrupt` |
+  | Copy decrypts to an empty value (a copy is never made of one) | `inconsistent` |
+  | Plaintext and copy both NULL in a column that was NOT NULL before 0024 (`PURGE_REQUIRED`; a test checks the list against the 0023 schema) | `missing` |
+
+  The last case is a value that lost its copy. It is never treated as erased, because erasure writes `''` or `'{}'` and no copy.
+- **Keyed hashes** are recomputed from the decrypted value of a purged driver. Derived drivers are recomputed from their decrypted source exactly as the application writes them:
+  - `memories.search_text` = `normalise(content)`;
+  - `integration_records.content_hash` = SHA-256 of `[kind, title, body, occurred_at]`.
+
+  A value that is empty or NULL without a copy stays as it is; nothing is invented. A purged driver whose copy does not authenticate makes its hash `corrupt`. Backfill and catch-up stop with `existing_ciphertext_mismatch` and write nothing.
+- **Conditional hash writes** compare the stored values. For purged rows they also require that the copy is unchanged. Before commitment the SQL is identical to before.
+- **Derived search text** of a purged memory or life entity must be NULL (purged) or exactly the value derived from the decrypted source (a row not yet purged). A stale remnant, a value with neither plaintext nor copy, or a copy that does not authenticate is reported by row id.
+- **Approvals:** an approval whose unkeyed hash was purged with its action's is bound by the keyed hash alone.
+
+*Authenticated external commitment evidence (owner decision 2; `src/crypto/commitment.ts`, journal migration `0003_commitment_marker.sql`):*
+- **The journal side** is one marker per generation: format 3, kind `encryption_commitment`, phase `marker`.
+  - The v3 mac covers every column, including the generation.
+  - The marker body records: the event, the generation, the commitment identity, the owner, the commit time, the data-key version, and the primary audit head the marker was written against.
+  - The journal rules (append-only, in order) make generations 1, 2, … strictly consecutive and unique, with one identity and one owner.
+  - Journals without markers behave exactly as before. Replay, rebuild blocks and deletion evidence never treat a marker as a deletion.
+- **The database side** is the `encryption_commitment` row plus, for every generation, an audit entry `encryption.commitment_marker`. The audit chain authenticates it under AUDIT_KEYS, and it names the journal entry's sequence number and mac.
+- **The commitment identity** is `ec1:` + SHA-256 of the owner, commit time and data-key version, so it is bound to the row.
+- **Write order (for the later stage):** the journal marker first, then one audited primary batch.
+- **Classification** (`assessCommitment`): only `none` and `committed` (both sides agree on the generation) establish a state. Everything else fails closed with a code:
+
+  | Code | Meaning |
+  |---|---|
+  | `commitment_evidence_invalid` | Malformed, duplicated or skipped records |
+  | `commitment_evidence_incomplete` | A row without its record, or the reverse |
+  | `commitment_evidence_mismatch` | Same generation, but a different identity, event, sequence number, mac, owner, time or key |
+  | `commitment_marker_missing` | The journal is older than the database: a stale or replaced journal |
+  | `commitment_marker_pending` | The journal is exactly one generation ahead, written against this database's current audit head: an interrupted write. A database rolled back to exactly that state looks the same and is also refused. |
+  | `commitment_database_behind` | Any other journal lead: a database-only rollback |
+
+- **Fail closed:**
+  - The deletion gate (`gateCheck`) runs the classification. This pauses deletion and refuses backups, restores' post-gate, schema migration, activation and the journal command.
+  - The sealer refuses every encrypted write (503 `encryption_unavailable`) in three cases:
+    - a committed database has no journal, an unreadable journal, or a verdict other than `committed`;
+    - an uncommitted database's journal holds any marker;
+    - the commitment state cannot be established in any other way.
+  - Before commitment, with no marker anywhere, writes are unchanged.
+- **Known limit:** a journal rebuilt by the recovery command carries no marker. A committed database then fails closed with `commitment_marker_missing`. Re-recording a marker needs owner approval and belongs to the commitment stage; no unauthenticated fallback exists.
+
+*Backup and restore compatibility:*
+- **Manifests:** each primary manifest records the copy's commitment facts (committed, generation, identity, and each record's journal sequence number and mac). Each journal manifest records its markers. Manifests from before part 2 carry no such field and are taken as "no commitment"; the decrypted copy must then hold none.
+- **`verifyBackup`** checks that the copy's evidence is exactly what the manifest records. For a committed copy it also verifies every encrypted record without plaintext, using the purged-record rules.
+- **Restore step 7b** (before replay):
+  - The staged copy's evidence must match its manifest.
+  - The established generation is the highest recorded by any of: the live database (only when its audit chain verifies; when it does not, any commitment it shows is refused as unverifiable), the journal being installed, and every authenticated backup manifest in both backup directories.
+  - A manifest that claims a commitment but does not authenticate makes the evidence unverifiable (refused).
+  - All sources must name one identity.
+  - A backup below the established generation is refused: `backup_precedes_commitment` (a pre-commitment backup) or `backup_commitment_stale` (an older generation).
+  - The database and its journal must classify as exactly the database's own state.
+- **Old database plus old journal:** with both live files lost, a pre-commitment database backup with a pre-commitment journal backup is still refused, because the post-commitment manifests establish the commitment. The commitment stage must therefore take a backup immediately after committing (to be part of its preflight).
+- **Crash recovery** (`recoverRestore`) re-runs these rules against the journal that will be live, and the manifests, before installing a prepared copy. It never installs one that the evidence has moved past.
+- **Replay on purged copies** erases as before: an erased record has no copy and no hash, and every other purged value stays purged.
+- **Unchanged:** the F10.11 safeguards (authentication, recovery key, audit and journal gates, evidence copies, invalidation) are as before.
+
+*Verification:* `test/f10-12-stage-c2.test.ts` (20 tests) covers:
+- the `PURGE_REQUIRED` list against the 0023 schema;
+- unchanged behaviour before commitment;
+- clean verification of a purged database from copies alone;
+- each kind of damage reported by row id: tampered copy, lost copy, wrong keyed hash, empty copy, remnant search text;
+- erased versus purged;
+- catch-up from decrypted copies;
+- journal migration 0003, which preserves entries and macs, keeps markers monotonic with one identity and one owner, and keeps them out of replay and rebuild blocks;
+- generation 1 to 2;
+- an interrupted marker operation (pending);
+- a database-only rollback (pending for the exact pre-commit state, behind for an older one);
+- a stale journal (older copy, older generation);
+- a bare commitment row;
+- tampered and forged evidence;
+- the backup and restore cases:
+  - before commitment, unchanged;
+  - committed and purged copies verify and restore;
+  - tampered, lost and wrong-hash backups are refused;
+  - a pre-commitment backup is refused against live evidence and against manifests;
+  - an old database with an old journal is refused;
+  - an unauthenticated manifest is refused;
+  - a stale generation is refused;
+  - an interrupted restore is completed, then refused once the evidence moves past it;
+  - replay with purged records;
+- a committed database opened without its journal (writes refused).
+
+The Stage B and part 1 tests now commit through the synthetic fixture. Behaviour changed on purpose here: a bare commitment row without its marker now fails closed.
+
+*Mutation testing:* 44 mutants of the part 2 safeguards (purged-record verification, hash inputs and conditional writes, commitment classification, the sealer guard, journal format and rules, backup and restore rules). 42 are caught. The first run caught 30; the 12 survivors that were real gaps each got a targeted test and are now caught. The 2 remaining survivors are equivalent:
+- **The explicit marker branch in `parseBlocks`.** Without it, a format-3 row falls through to the same "interleaved while a block is open" rule.
+- **The `bad` flag for a value with neither plaintext nor copy in the search-text check.** There `bad` is true only when the value is NULL, and both callers already reject a NULL value.
+
+*Cross-version rollback drill (synthetic):*
+1. The pre-part-2 code (`bcba349`) built an encrypted, verified database with a file journal holding a deletion, and took backup B0.
+2. The part 2 code opened it:
+   - Journal migration 0003 applied, with every entry's sequence number and mac unchanged; the journal verified.
+   - The commitment state was `none` and the gate passed; memories were identical and verification was clean (`committed: false`).
+   - New writes kept their plaintext, as before commitment.
+   - It took backup B1 (manifest: no commitment) and restored B0 cleanly.
+3. The pre-part-2 code restored B1 with the 0003 journal live. The journal verified, the gate passed and encryption verified. Writes and a journaled deletion worked, and the journal still verified.
+
 ### Commitment (irreversible)
 
 7. **Commit** needs the owner's re-authenticated approval and is audited (`encryption.committed`). Reads switch to the ciphertext only.

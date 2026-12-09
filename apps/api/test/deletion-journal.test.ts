@@ -108,9 +108,10 @@ describe('deletion journal: creation and verification', () => {
     expect(entries[0]!.prev_mac).toBe('');
     expect(entries[1]!.prev_mac).toBe(entries[0]!.mac);
     expect(entries.every((e) => /^[0-9a-f]{64}$/.test(e.mac) && e.key_version === 'j1' && e.deleted_at === new Date(START).toISOString())).toBe(true);
-    expect(Object.keys(entries[0]!).sort()).toEqual(['category', 'deleted_at', 'entry_id', 'evidence', 'evidence_class', 'format', 'key_version', 'kind', 'mac', 'marker', 'origin', 'owner_id', 'phase', 'prev_mac', 'rebuild_id', 'record_id', 'recorded_at', 'seq']);
+    expect(Object.keys(entries[0]!).sort()).toEqual(['category', 'deleted_at', 'entry_id', 'evidence', 'evidence_class', 'format', 'generation', 'key_version', 'kind', 'mac', 'marker', 'origin', 'owner_id', 'phase', 'prev_mac', 'rebuild_id', 'record_id', 'recorded_at', 'seq']);
+    // (generation: journal migration 0003, set on commitment markers only.)
     // Live entries are format 1: none of the rebuild columns is set.
-    expect(entries.every((e) => e.format === 1 && e.origin === null && e.evidence === null && e.rebuild_id === null && e.marker === null)).toBe(true);
+    expect(entries.every((e) => e.format === 1 && e.generation === null && e.origin === null && e.evidence === null && e.rebuild_id === null && e.marker === null)).toBe(true);
     expect(await s.journal!.verify()).toEqual({ status: 'verified', entries: 2, failures: [] });
     // Nothing of the content reaches the journal's database.
     const dump = JSON.stringify(await s.journal!.db.all('SELECT * FROM deletion_journal')) + JSON.stringify(await s.journal!.db.all('SELECT * FROM deletion_journal_head'));

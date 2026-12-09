@@ -29,13 +29,15 @@ import { verifyAuditChain, withAuditChain } from '../auth/audit';
 import { findUserByEmail } from '../auth/users';
 import { migrateSqlite } from '../db/migrate-node';
 import { SqliteDatabase } from '../db/sqlite';
-import { DeletionJournal } from '../journal/deletion-journal';
+import { attachDeletionJournal, DeletionJournal } from '../journal/deletion-journal';
 import { fsyncDir } from '../journal/locks';
 import { JOURNAL_MIGRATIONS_DIR } from '../journal/node-journal';
 import { gateCheck, rebuildAudits, validateJournalBlocks } from '../journal/rebuild-blocks';
 import { replayDeletions } from '../journal/replay';
 import { BackupError, sha256File } from './backup-format';
-import { MIGRATIONS_DIR, migrationHashes, openSet, readSet, requireLinux, type BackupEnv } from './backup';
+import { keysForManifest, listBackups, MIGRATIONS_DIR, migrationHashes, NO_PRIMARY_COMMITMENT, openSet, primaryCommitmentFacts, readSet, requireLinux, sameFacts, type BackupEnv } from './backup';
+import { checkManifestMac } from './backup-format';
+import { assessCommitment, databaseCommitmentEvidence, journalCommitmentEvidence } from './commitment';
 import { attachContentKeys } from './dual-write';
 import { readerFor } from './encrypted-read';
 import { catchUpKeyedHashes, encryptionState, verifyBackfill } from './encrypted-storage';
@@ -154,12 +156,14 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
     // 6. the live audit chain, checked on a copy of the evidence
     let mode: RestoreReport['mode'] = 'normal';
     let auditSource: SqliteDatabase = st;
+    let liveDb: SqliteDatabase | null = null;
     const liveCopy = scratchCopy(join(evidence, 'original.db'), scratch, 'live.db', ['-wal', '-shm'].map((s) => s));
     if (preserved.files.length === 0 || !liveCopy) mode = 'live_database_missing';
     else {
       // The evidence sides are named original.db-wal / -shm: copy them under the live copy's name.
       for (const s of SIDES) if (existsSync(join(evidence, `original.db${s}`))) copyFileSync(join(evidence, `original.db${s}`), `${liveCopy}${s}`);
       const live = track(SqliteDatabase.open(liveCopy));
+      liveDb = live;
       const audit = await verifyAuditChain(live, env.config.auditKeys).catch(() => null);
       if (audit?.status === 'verified') auditSource = live;
       else {
@@ -192,6 +196,12 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
     }
     const blocks = await validateJournalBlocks(await journal.entries(), await rebuildAudits(auditSource));
     if (!blocks.ok) throw new BackupError('deletion_evidence_unprovable', { code: blocks.code });
+    // 7b. F10.12 Stage C preparation part 2: commitment. Never restore a database older than the commitment the
+    // evidence establishes (live database, journal, every backup manifest), and never pair it with a journal that does
+    // not establish exactly its own commitment state.
+    await checkRestoreCommitment(env, { staging: st, manifest: set.manifest, liveDb, liveAuthenticated: mode === 'normal', journalEntries: await journal.entries(), recoveryKey: options.recoveryKey });
+    // (A committed staging copy needs its journal for any write through the application's sealer during replay.)
+    attachDeletionJournal(st, journal);
     env.hook?.('after_journal');
     // 8. replay
     const replay = await replayDeletions({ db: st, auditKeys: env.config.auditKeys, ownerId, auditSource }, journal, new Date(set.manifest['createdAt']));
@@ -309,6 +319,118 @@ export function installRestore(env: BackupEnv, rid: string, hint: (p: string) =>
   }
 }
 
+// ---- F10.12 Stage C preparation part 2: commitment ------------------------------------------------------------------
+
+/**
+ * The highest commitment generation recorded by any backup manifest in either backup directory that authenticates
+ * (with a configured backup key, or the recovery key). A manifest that CLAIMS a commitment but cannot be authenticated
+ * makes the evidence unverifiable (fail closed); one that claims none and cannot be authenticated is ignored, as before.
+ */
+export async function commitmentInBackups(env: BackupEnv, recoveryKey?: Uint8Array): Promise<{ generation: number; commitmentIds: string[]; unverifiable: boolean }> {
+  let generation = 0;
+  const ids = new Set<string>();
+  let unverifiable = false;
+  for (const kind of ['primary', 'journal'] as const) {
+    if (!(kind === 'primary' ? env.config.backup.dir : env.config.backup.journalDir)) continue;
+    for (const b of listBackups(env, kind)) {
+      if (!b.complete) continue;
+      const dir = join(kind === 'primary' ? env.config.backup.dir! : env.config.backup.journalDir!, b.id);
+      let raw: Record<string, any> | null = null;
+      try {
+        raw = JSON.parse(readFileSync(join(dir, 'manifest.json'), 'utf8')) as Record<string, any>;
+      } catch {
+        raw = null;
+      }
+      const facts = kind === 'primary' ? raw?.['commitment'] : raw?.['journal']?.['commitment'];
+      const claim = Number(facts?.generation ?? 0) || 0;
+      const claimsSomething = claim !== 0 || facts?.commitmentId != null || facts?.committed === true || facts?.invalid === true;
+      let authenticated = false;
+      try {
+        const set = readSet(env, kind, b.id);
+        await checkManifestMac(await keysForManifest(env, set.manifest, recoveryKey), set.manifest);
+        authenticated = true;
+      } catch {
+        authenticated = false;
+      }
+      if (!authenticated) {
+        if (claimsSomething) unverifiable = true;
+        continue;
+      }
+      if (facts?.invalid === true) unverifiable = true;
+      if (claim > 0) {
+        generation = Math.max(generation, claim);
+        if (typeof facts?.commitmentId === 'string') ids.add(facts.commitmentId);
+      }
+    }
+  }
+  return { generation, commitmentIds: [...ids], unverifiable };
+}
+
+/** Step 7b: the restore's commitment rules (codes only; nothing of the content). */
+async function checkRestoreCommitment(
+  env: BackupEnv,
+  r: { staging: SqliteDatabase; manifest: Record<string, any>; liveDb: SqliteDatabase | null; liveAuthenticated: boolean; journalEntries: Awaited<ReturnType<DeletionJournal['entries']>>; recoveryKey?: Uint8Array | undefined },
+): Promise<void> {
+  // The decrypted copy holds exactly the evidence its (authenticated) manifest records.
+  const staged = await databaseCommitmentEvidence(r.staging);
+  const stagedFacts = primaryCommitmentFacts(staged);
+  if (stagedFacts.invalid || !sameFacts(stagedFacts, r.manifest['commitment'] ?? NO_PRIMARY_COMMITMENT)) throw new BackupError('manifest_mismatch', { part: 'commitment' });
+  const claims: { generation: number; commitmentId: string | null }[] = [];
+  // The live database: its records count only when its audit chain verified; unverified, any commitment it shows is
+  // evidence that cannot be established (fail closed).
+  if (r.liveDb) {
+    const live = await databaseCommitmentEvidence(r.liveDb).catch(() => null);
+    if (!live) throw new BackupError('commitment_evidence_unverifiable', { source: 'live_database' });
+    if (!r.liveAuthenticated) {
+      if (live.committed || live.records.length > 0 || live.invalid) throw new BackupError('commitment_evidence_unverifiable', { source: 'live_database' });
+    } else {
+      if (live.invalid) throw new BackupError('commitment_evidence_invalid', { source: 'live_database' });
+      if (live.committed !== live.records.length > 0) throw new BackupError('commitment_evidence_incomplete', { source: 'live_database' });
+      if (live.records.length > 0) claims.push({ generation: live.records.length, commitmentId: live.commitmentId });
+    }
+  }
+  // The journal this restore installs with the database (its chain verified in step 7).
+  const journal = journalCommitmentEvidence(r.journalEntries);
+  if (journal.invalid) throw new BackupError('commitment_evidence_invalid', { source: 'journal' });
+  if (journal.markers.length > 0) claims.push({ generation: journal.markers.length, commitmentId: journal.markers[0]!.commitmentId });
+  // Every backup manifest.
+  const backups = await commitmentInBackups(env, r.recoveryKey);
+  if (backups.unverifiable) throw new BackupError('commitment_evidence_unverifiable', { source: 'backups' });
+  for (const id of backups.commitmentIds) claims.push({ generation: backups.generation, commitmentId: id });
+  const ids = new Set([...claims.filter((c) => c.generation > 0).map((c) => c.commitmentId), ...(stagedFacts.generation > 0 ? [stagedFacts.commitmentId] : [])]);
+  if (ids.size > 1) throw new BackupError('commitment_evidence_mismatch');
+  const established = Math.max(0, ...claims.map((c) => c.generation));
+  if (stagedFacts.generation < established) throw new BackupError(stagedFacts.generation === 0 ? 'backup_precedes_commitment' : 'backup_commitment_stale', { backupGeneration: stagedFacts.generation, establishedGeneration: established });
+  // The database and its journal establish one state: none, or this commitment at this generation.
+  const v = assessCommitment(staged, journal);
+  if (v.state !== (stagedFacts.generation > 0 ? 'committed' : 'none')) throw new BackupError(v.code ?? 'commitment_evidence_mismatch');
+}
+
+/** Crash recovery: before a prepared copy is installed, the same rules against the journal that will be live with it. */
+async function checkInstallCommitment(env: BackupEnv, stagingPath: string, rid: string): Promise<void> {
+  const jpath = env.config.deletionJournal.path!;
+  const jtemp = `${jpath}.restore-${rid}.tmp`;
+  const journalPath = existsSync(jtemp) ? jtemp : jpath;
+  if (!existsSync(journalPath)) throw new BackupError('live_journal_missing');
+  const st = SqliteDatabase.open(stagingPath, { rollbackJournal: true });
+  const jdb = SqliteDatabase.openReadOnly(journalPath);
+  try {
+    const journal = new DeletionJournal(jdb, env.config.deletionJournal.keys);
+    if ((await journal.verify()).status !== 'verified') throw new BackupError('live_journal_unverified');
+    const staged = await databaseCommitmentEvidence(st);
+    const entries = journalCommitmentEvidence(await journal.entries());
+    const backups = await commitmentInBackups(env);
+    if (staged.invalid || entries.invalid || backups.unverifiable) throw new BackupError('commitment_evidence_unverifiable');
+    const established = Math.max(entries.markers.length, backups.generation);
+    if (staged.records.length < established) throw new BackupError(staged.records.length === 0 ? 'backup_precedes_commitment' : 'backup_commitment_stale');
+    const v = assessCommitment(staged, entries);
+    if (v.state !== (staged.records.length > 0 ? 'committed' : 'none')) throw new BackupError(v.code ?? 'commitment_evidence_mismatch');
+  } finally {
+    await st.close();
+    await jdb.close();
+  }
+}
+
 async function postGate(env: BackupEnv): Promise<string | null> {
   const db = SqliteDatabase.open(env.config.databasePath);
   const jdb = SqliteDatabase.open(env.config.deletionJournal.path!);
@@ -361,6 +483,9 @@ export async function recoverRestore(env: BackupEnv): Promise<{ actions: string[
     const recorded = existsSync(join(evidence, 'original.db')) ? sha256File(join(evidence, 'original.db')) : null;
     if (existsSync(dbPath) && recorded !== null && sha256File(dbPath) !== recorded) throw new BackupError('unexpected_files', { file: 'database' });
     if (existsSync(dbPath) && recorded === null) throw new BackupError('unexpected_files', { file: 'database' });
+    // F10.12: the prepared copy is installed only if the commitment evidence still allows it (crash recovery never
+    // installs a database older than the established commitment, nor one its journal disagrees with).
+    await checkInstallCommitment(env, staging, rid);
     installRestore(env, rid, () => undefined);
     actions.push('install_resumed');
   }

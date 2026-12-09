@@ -12,7 +12,7 @@
 //   conflict   the evidence contradicts the database (an audit entry names a live record, or a tombstone is missing):
 //              the run stops
 import type { Database } from '../db/types';
-import type { JournalEntry, JournalKind } from './deletion-journal';
+import { isCommitmentMarker, type JournalEntry, type JournalKind } from './deletion-journal';
 import { classOf, type EvidenceCategory, type ManifestItem, type ReportOnlyCategory } from './rebuild-blocks';
 
 export interface Candidate extends ManifestItem {
@@ -293,6 +293,9 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
   // ---- salvaged prior-journal entries (rebuild mode): confirmed only if the database agrees ----
   const have = new Set(out.candidates.map((c) => `${c.kind}:${c.record_id}`));
   for (const e of input.salvaged ?? []) {
+    // F10.12: a salvaged commitment marker is not deletion evidence (a rebuilt journal carries no marker: the commitment
+    // gate then fails closed with commitment_marker_missing; see crypto/commitment.ts).
+    if (isCommitmentMarker(e)) continue;
     if ((e.format ?? 1) === 2) {
       out.droppedPriorRebuilt++;
       continue;
