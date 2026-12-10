@@ -139,7 +139,7 @@ What stays the same, and what doesn't:
   - `NULL` and `''` (erasure) give a `NULL` copy.
 - **Fail closed.** If keys are not configured or cannot be loaded, or a copy does not round-trip, the request is refused before anything is written (`503 encryption_unavailable`). There is never a plaintext-only write.
 
-*Database enforcement (migration `0021_dual_write_enforcement`, additive only):* one insert rule and one update rule per table, covering all 32 fields.
+*Database enforcement (migration `0021_dual_write_enforcement`, additive only):* one insert rule and one update rule per table, covering all 32 fields (migration 0027 adds the same two rules for the 33rd, `family_members.label`).
 
 - **While encryption is on:** a write that inserts a value, changes it, or changes the record version it is bound to must bring a new copy in the same statement. A value that becomes empty must clear its copy.
   - Plaintext comparisons are binary, so a case-only change to the `NOCASE` email still needs a new copy.
@@ -706,6 +706,12 @@ The "Table" column is the table, or the area for groups of tables.
 | `action_requests`, `action_approvals`, `action_executions` | statuses, ids, permission versions, idempotency keys, times | R | Structure. The idempotency key is a hash of two random ids, not of content. |
 | `operator_sandbox_items` | `title` | **E** | Synthetic stand-in data, protected like the real thing it stands for. |
 | `operator_sandbox_items` | `date`, `time` | **R** | Event date (decision 7). |
+| **Family legacy (migration 0027, docs/FAMILY.md)** | | | |
+| `family_members` | `label` | **E** | The owner's name for a family member. Dual-write, purge and commitment rules as `operator_sandbox_items.title`. |
+| `family_members` | `handle` | R | EVIE-generated and random (`family-` plus 10 characters): not personal data. |
+| `family_members` | `password_hash`, `setup_code_hash` | R | One-way hashes (PBKDF2 for the password, SHA-256 of a 100-bit code), as `users.password_hash`. |
+| `family_members` | grants, `status`, times | R | Structure. |
+| `family_sessions` | `token_hash`, ids, times | R | HMAC of the token under the session keys, in its own domain (never matches an owner session). |
 | **Other** | | | |
 | `notifications` | `title`, `body`, `reason`, `delivery_note` | R | **No personal content by construction:** fixed rules, provider labels and counts only (NOTIFICATIONS.md). Must be re-classified (to **E**) before any signal carries personal text. |
 | `audit_logs` | `metadata` | R | Designed without content. **Contains legacy unkeyed payload hashes** (section 9). |
@@ -1582,7 +1588,7 @@ The Stage B and part 1 tests now commit through the synthetic fixture. Behaviour
 11. **A post-commitment backup**, verified: the anchor that makes every older backup unrestorable (part 2).
 
 *Exact purge inventory:*
-- **The 32 encrypted fields of `FIELD_REGISTRY`** (section 8) are set to NULL wherever the plaintext is non-empty and its copy verifies. Left unchanged:
+- **The encrypted fields of `FIELD_REGISTRY`** (section 8: 32 at Stage C; 33 since the family member label, migration 0027) are set to NULL wherever the plaintext is non-empty and its copy verifies. Left unchanged:
   - erased tombstones (`''`, or `'{}'` with no copy);
   - NULLs;
   - every copy (`*_ct`), keyed hash, identifier, owner, timestamp, status and relationship.

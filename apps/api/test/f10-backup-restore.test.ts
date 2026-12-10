@@ -4,6 +4,7 @@
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { FAMILY_COOKIE } from '@assistant/shared';
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { verifyAuditChain, withAuditChain } from '../src/auth/audit';
 import { randomKeyBytes, toBase64Url } from '../src/crypto/content-crypto';
@@ -295,6 +296,37 @@ describe('F10.11 restore', () => {
     expect(readdirSync(join(w.dir, 'data')).some((f) => f.includes('.pre-restore-'))).toBe(true);
     expect(readdirSync(join(w.config.backup.dir, 'restore-evidence', r.restoreId))).toContain('original.db');
     expect(allText(w) + restored!.metadata).not.toContain(MARK);
+  });
+
+  it('family legacy: a restore never brings back family access, even for a member revoked after the backup', async () => {
+    const w = await world();
+    const family = (path: string, body: unknown, cookie?: string) =>
+      w.app.app.request(`/api/v1${path}`, { method: 'POST', headers: { 'content-type': 'application/json', ...CSRF_HEADERS, ...(cookie ? { cookie } : {}) }, body: JSON.stringify(body) });
+    const created = (await w.json('POST', '/family-members', { label: 'Synthetic restored relative', grants: { memories: true, life: true } })).body!;
+    const handle = created['member'].handle as string;
+    const setup = await family('/family/auth/setup', { handle, setupCode: created['setupCode'], password: 'synthetic family password 1' });
+    expect(setup.status).toBe(200);
+    const familyCookie = setup.headers.getSetCookie().find((c) => c.startsWith(`${FAMILY_COOKIE}=`))!.split(';')[0]!;
+    // A second member still awaiting setup at backup time.
+    const pending = (await w.json('POST', '/family-members', { label: 'Synthetic pending relative', grants: { memories: true, life: false } })).body!;
+    const b = await createBackup(w.env());
+    w.clock.advance(MIN);
+    // After the backup, the owner revokes the first member.
+    expect((await w.json('POST', `/family-members/${created['member'].id}/revoke`)).status).toBe(200);
+    await w.stop();
+    const r = await restoreBackup(w.env(), { backupId: b.primary.id });
+    expect(r.invalidated).toMatchObject({ familySessions: 1, familyAccessReset: 2 });
+    const app = await w.start();
+    // The backup still says "active", but nothing can sign in: no session, no password, no setup code.
+    expect(await app.db.all('SELECT id FROM family_sessions')).toEqual([]);
+    expect(await app.db.all("SELECT id FROM family_members WHERE password_hash IS NOT NULL OR setup_code_hash IS NOT NULL")).toEqual([]);
+    expect((await app.app.request('/api/v1/family/me', { headers: { cookie: familyCookie } })).status).toBe(401);
+    expect((await family('/family/auth/login', { handle, password: 'synthetic family password 1' })).status).toBe(401);
+    expect((await family('/family/auth/setup', { handle: pending['member'].handle, setupCode: pending['setupCode'], password: 'synthetic family password 2' })).status).toBe(401);
+    // The owner decides again (and sees why).
+    expect(await w.login()).toBe(200);
+    const members = (await w.json('GET', '/family-members')).body!['members'];
+    expect(members.map((m: { state: string }) => m.state)).toEqual(['awaiting_setup', 'awaiting_setup']);
   });
 
   it('a backup older than recorded deletions: every later deletion is replayed (no resurrection)', async () => {

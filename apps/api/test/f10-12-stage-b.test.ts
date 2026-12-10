@@ -47,6 +47,13 @@ const REPLACED = directive('replace');
 const ADDED = directive('add');
 // Objects added by later migrations (applied after 0024 in the same run): 0025's insert-time derived-value rules.
 const LATER_ADDED = ['life_entities_commitment_derived_insert', 'memories_commitment_derived_insert', 'memories_sharing_tombstone', 'life_entities_sharing_tombstone', 'memories_sharing_insert', 'life_entities_sharing_insert'];
+/** Migration 0027 (family accounts): new tables and their indexes and triggers, after the rebuild. */
+const LATER_TABLES = ['family_members', 'family_sessions'];
+const LATER_TABLE_OBJECTS = [
+  ...LATER_TABLES, 'sqlite_autoindex_family_members_1', 'sqlite_autoindex_family_members_2', 'sqlite_autoindex_family_members_3', 'idx_family_members_user', 'family_members_owner_only', 'family_members_no_delete',
+  'family_members_change', 'family_members_dual_write_insert', 'family_members_dual_write_update', 'family_members_end_sessions', 'sqlite_autoindex_family_sessions_1', 'sqlite_autoindex_family_sessions_2',
+  'idx_family_sessions_member', 'family_sessions_insert', 'family_sessions_change',
+];
 /** Rows of a rebuilt table without the columns later migrations add (0026 sharing: always 'private' on existing rows). */
 const withoutLaterColumns = (t: string, rows: unknown[]) => (SHARING_TABLES.includes(t) ? rows.map((r) => { const { sharing, ...rest } = r as Record<string, unknown>; expect(sharing).toBe('private'); return rest; }) : rows);
 const CROSS_TABLE = ['attachments_same_owner_insert', 'attachments_same_owner_update', 'sessions_same_owner_insert', 'sessions_same_owner_update', 'memory_versions_source_conversation_deleted', 'life_links_insert', 'action_executions_new'];
@@ -93,6 +100,9 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   // world is filled through that code the column exists; it is dropped again below, before anything is measured, so
   // the database is exactly the 0023 schema the rebuild is tested on.)
   for (const t of SHARING_TABLES) await pre.run(`ALTER TABLE ${t} ADD COLUMN sharing TEXT NOT NULL DEFAULT 'private'`);
+  // (Likewise the family-members table of migration 0027, which today's backfill and verification read: an empty
+  // stand-in while the world is filled, dropped again below.)
+  await pre.run('CREATE TABLE family_members (id TEXT PRIMARY KEY, user_id TEXT, label TEXT, label_ct TEXT)');
   await pre.close();
   let t = START;
   const clock = { advance: (ms: number) => void (t += ms), now: () => new Date(t) };
@@ -178,6 +188,7 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   }
   for (const t of REBUILT) expect((await app.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${t}`))!.n, t).toBeGreaterThan(0);
   for (const t of SHARING_TABLES) await app.db.run(`ALTER TABLE ${t} DROP COLUMN sharing`);
+  await app.db.run('DROP TABLE family_members');
   const stop = async () => {
     await app.db.close().catch(() => undefined);
     await (journal.db as SqliteDatabase).close().catch(() => undefined);
@@ -241,13 +252,14 @@ describe('F10.12 Stage B runner: a rebuild runs only on the guarded path', () =>
         if (t === 'exchange_requests') expect(now.map((r) => { const { request_hash_cleared_at, ...rest } = r as Record<string, unknown>; expect(request_hash_cleared_at).toBeNull(); return rest; })).toEqual(rows);
         else expect(withoutLaterColumns(t, now), t).toEqual(rows);
       }
-      expect(Object.keys(after.data).sort()).toEqual([...Object.keys(before.data), 'encryption_commitment'].sort());
+      expect(Object.keys(after.data).sort()).toEqual([...Object.keys(before.data), 'encryption_commitment', ...LATER_TABLES].sort());
+      for (const t of LATER_TABLES) expect(after.data[t], t).toEqual([]);
       expect(await db.first('SELECT id, source_message_id FROM memories WHERE source_message_id IS NOT NULL')).toEqual(memoryLink);
       if (!encrypt) expect(after.data['user_preferences']!.some((r) => (r as { __rowid: number }).__rowid === 9000)).toBe(true);
       // Schema: exactly the declared differences.
       const changed = [...before.objects.values()].filter((o) => after.objects.get(o.name)?.sql !== o.sql).map((o) => o.name).sort();
       expect(changed).toEqual([...REBUILT, ...REPLACED, 'sqlite_autoindex_users_2'].sort());
-      expect([...after.objects.keys()].filter((n) => !before.objects.has(n)).sort()).toEqual([...ADDED, ...LATER_ADDED].sort());
+      expect([...after.objects.keys()].filter((n) => !before.objects.has(n)).sort()).toEqual([...ADDED, ...LATER_ADDED, ...LATER_TABLE_OBJECTS].sort());
       for (const name of CROSS_TABLE) expect(after.objects.get(name), name).toEqual(before.objects.get(name));
       expect(REPLACED.filter((n) => CROSS_TABLE.includes(n))).toEqual([]);
       // Every trigger and index of every rebuilt table is back (same names), plus the declared new ones.
@@ -647,7 +659,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 3 }); // 0024 (guarded), 0025, 0026
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 4 }); // 0024 (guarded), 0025, 0026, 0027
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(withoutLaterColumns('memories', await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid'))).toEqual(memoriesBefore);
@@ -738,7 +750,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');

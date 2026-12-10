@@ -291,7 +291,7 @@ async function loadEntity(db: Database, userId: string, id: string): Promise<Ent
   return row;
 }
 
-async function versionsOf(db: Database, userId: string, id: string): Promise<VersionRow[]> {
+export async function versionsOf(db: Database, userId: string, id: string): Promise<VersionRow[]> {
   return (await readerFor(db, userId)).open('life_entity_versions', await db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [id, userId]));
 }
 

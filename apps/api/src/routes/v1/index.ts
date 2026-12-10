@@ -4,6 +4,7 @@ import type { Services } from '../../services';
 import { assistantRoutes } from './assistant';
 import { actionRoutes, permissionRoutes } from './control';
 import { authRoutes } from './auth';
+import { familyMemberRoutes, familyRoutes } from './family';
 import { healthRoutes } from './health';
 import { integrationRoutes } from './integrations';
 import { lifeRoutes } from './life';
@@ -25,5 +26,7 @@ export function v1Routes(services: Services) {
   routes.route('/integrations', integrationRoutes(services));
   routes.route('/notifications', notificationRoutes(services));
   routes.route('/operator', operatorRoutes(services));
+  routes.route('/family-members', familyMemberRoutes(services));
+  routes.route('/family', familyRoutes(services));
   return routes;
 }

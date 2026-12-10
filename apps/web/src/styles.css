@@ -131,6 +131,10 @@ h1 { font: 500 2rem/1.15 var(--font-display); letter-spacing: -0.01em; }
 /* ---- sign-in ---- */
 .signin { min-height: 100dvh; display: grid; place-items: center; padding: calc(env(safe-area-inset-top) + 1.5rem) 1.25rem calc(env(safe-area-inset-bottom) + 1.5rem); }
 .signin-card { width: min(100%, 26rem); display: grid; gap: 1rem; }
+/* Family legacy: the separate, read-only family view (no app shell, no owner navigation). */
+.family-page { width: min(100%, 46rem); margin: 0 auto; padding: calc(env(safe-area-inset-top) + 1.25rem) 1rem calc(env(safe-area-inset-bottom) + 1.5rem); display: grid; gap: 0.75rem; }
+.family-page section { display: grid; gap: 0.75rem; }
+.family-page [role="tab"][aria-selected="true"] { border-color: var(--black); font-weight: 600; }
 .field { display: grid; gap: 0.35rem; }
 .field label { font-size: 0.9rem; font-weight: 600; }
 .field input {

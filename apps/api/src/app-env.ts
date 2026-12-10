@@ -1,3 +1,4 @@
+import type { FamilyContext } from './family/accounts';
 import type { Logger } from './logger';
 
 export interface AuthContext {
@@ -19,5 +20,7 @@ export type AppEnv = {
     requestId: string;
     logger: Logger;
     auth?: AuthContext;
+    /** Family legacy: a FAMILY member's session (requireFamily). Never owner authority; never set with `auth`. */
+    family?: FamilyContext;
   };
 };

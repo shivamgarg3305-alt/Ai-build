@@ -84,6 +84,8 @@ export const FIELD_REGISTRY: readonly EncryptedFieldSpec[] = [
   spec('action_requests', 'purpose'),
   spec('action_requests', 'result'),
   spec('operator_sandbox_items', 'title'),
+  // Family legacy (migration 0027): the owner's label for a family member.
+  spec('family_members', 'label'),
 ];
 
 /**

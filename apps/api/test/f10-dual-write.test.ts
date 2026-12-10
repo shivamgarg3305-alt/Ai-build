@@ -165,6 +165,11 @@ async function exerciseEveryWritePath(s: S, onStep: () => Promise<void> = async 
   const approved = actionResponseSchema.parse((await s.json('POST', `/actions/${prepared.action!.id}/approve`, { payloadHash: prepared.action!.payloadHash })).body).action as ActionInfo;
   expect((await s.json('POST', `/actions/${approved.id}/execute`, { approvalId: approved.approval!.id })).status).toBe(200);
   await onStep();
+  // Family legacy (migration 0027): a family member's label. (Through the owner's route, whose response shows the owner
+  // the label, so it is not the never-shown secret text.)
+  const family = await s.json('POST', '/family-members', { label: 'Synthetic relative label', grants: { memories: true, life: false } });
+  expect(family.status, JSON.stringify(family.body)).toBe(201);
+  await onStep();
   return { conv, m1, e1 };
 }
 
@@ -252,8 +257,9 @@ describe('F10.6 version binding', () => {
     await expect(s.db.run("UPDATE users SET display_name_ct = 'enc:v1:dk1:AAAAAAAAAAAAAAAA:AAAAAAAAAAAAAAAAAAAAAAAA'")).rejects.toThrow(/dual_write_required/);
   });
 
-  it('migration 0021 has an insert and an update rule for every table, naming every registered field', () => {
-    const sql = readFileSync(join(MIGRATIONS_DIR, '0021_dual_write_enforcement.sql'), 'utf8');
+  it('migration 0021 (and 0027 for the family table added later) has an insert and an update rule for every table, naming every registered field', () => {
+    const sql0021 = readFileSync(join(MIGRATIONS_DIR, '0021_dual_write_enforcement.sql'), 'utf8');
+    const sql = `${sql0021}\n${readFileSync(join(MIGRATIONS_DIR, '0027_family_accounts.sql'), 'utf8')}`;
     for (const t of new Set(FIELD_REGISTRY.map((f) => f.table))) {
       for (const kind of ['insert', 'update']) {
         const body = new RegExp(`CREATE TRIGGER ${t}_dual_write_${kind} BEFORE ${kind.toUpperCase()} ON ${t}\\n([\\s\\S]*?)BEGIN`).exec(sql)?.[1];
@@ -267,7 +273,7 @@ describe('F10.6 version binding', () => {
         }
       }
     }
-    expect(sql.replace(/--.*$/gm, '')).not.toMatch(/\bDROP\b|\bDELETE\s+FROM\b|\bUPDATE\s+\w+\s+SET\b|\bVACUUM\b/i);
+    expect(sql0021.replace(/--.*$/gm, '')).not.toMatch(/\bDROP\b|\bDELETE\s+FROM\b|\bUPDATE\s+\w+\s+SET\b|\bVACUUM\b/i);
   });
 });
 

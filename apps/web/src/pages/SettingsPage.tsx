@@ -1,5 +1,6 @@
 import { AiStatusCard } from '../components/AiStatusCard';
 import { ConnectionsCard } from '../components/ConnectionsCard';
+import { FamilyCard } from '../components/FamilyCard';
 import { NotificationsCard } from '../components/NotificationsCard';
 import { HealthCard } from '../components/HealthCard';
 import { PendingActionsCard, PermissionsCard } from '../components/PermissionsCard';
@@ -36,6 +37,8 @@ export function SettingsPage() {
       <TrustedDevicesCard />
       <h2 className="section-title section-gap">Recovery codes</h2>
       <RecoveryCodesCard />
+      <h2 className="section-title section-gap">Family access</h2>
+      <FamilyCard />
       <h2 className="section-title section-gap">Account</h2>
       <div className="panel">
         {state.status === 'signedIn' ? <p className="hint">Signed in as {state.user.displayName} ({state.user.email}).</p> : null}

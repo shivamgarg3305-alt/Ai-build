@@ -103,6 +103,17 @@ Kill switches for capabilities that exist, or are planned and not yet built. Def
 
 It is shown in Settings → Security in the existing monochrome style.
 
+## Family accounts (a second, read-only principal)
+
+Family legacy (docs/FAMILY.md) adds the only principal besides the owner: a **read-only family member**.
+
+- **Separate credentials:** their own table, password, sessions and cookie (`__Host-pappu_family`). Owner middleware (`requireAuth`, `requireOwner`, re-authentication) reads only the owner cookie and the owner sessions table. Family middleware (`requireFamily`) reads only the family cookie and sets a different request variable (`family`, never `auth`).
+- **Separate token hashing:** session keys are reused, but family tokens are hashed in their own domain, so neither kind of token can resolve as the other.
+- **No owner capability:** family routes are GET-only views plus their own sign-in and sign-out. There is no family route to any key, recovery, audit, setting, conversation, import, action, or AI endpoint.
+- **Live authorization:** the member's status, password and grants are checked on every request. Revocation and resets end sessions in the database itself.
+- **Restore:** a restore ends all family access until the owner issues new setup codes.
+- **Throttling:** sign-in and setup use the same throttle as the owner's sign-in, under family-specific account keys. The shared global valve still applies, so family sign-in attempts count toward it like any other unknown-device traffic.
+
 ## Verification scope
 
 Everything above is tested on local SQLite (`apps/api/test/f27-security-controls.test.ts`, `apps/web/src/components/f27-ui.test.tsx`, one browser test). Cloudflare D1 behaviour (triggers, the conditional statements, the Worker environment for `EMERGENCY_DISABLE`) is **unverified**.

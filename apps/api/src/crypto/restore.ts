@@ -18,7 +18,8 @@
 //   9  encryption: in 'verified' every copy and keyed hash authenticates; in 'backfilling' none is corrupt or stale
 //   10 invalidation (D5), in one audited batch with `database.restored`: every session deleted, every trusted device
 //      revoked, every recovery-code batch superseded, every non-final action cancelled (executing ones failed and
-//      marked for reconciliation: their outcome is unknown)
+//      marked for reconciliation: their outcome is unknown); every family session deleted and every family member's
+//      password and setup code cleared (the owner issues new setup codes)
 //   11 owner isolation, foreign keys, integrity, sign-in lookup; the chain verifies again
 //   12 installation: live side files then the live database renamed aside (kept), staging renamed into place, the
 //      directory synced after each rename; a lost journal is installed from its backup the same way
@@ -64,7 +65,7 @@ export interface RestoreReport {
   migrationsApplied: number;
   replay: { selected: number; applied: number; alreadyApplied: number; notPresent: number };
   encryption: string;
-  invalidated: { sessions: number; devices: number; recoveryBatches: number; actionsCancelled: number; actionsFailed: number };
+  invalidated: { sessions: number; devices: number; recoveryBatches: number; actionsCancelled: number; actionsFailed: number; familySessions: number; familyAccessReset: number };
   keysRecoveredWithRecoveryKey: boolean;
   gate: string | null;
 }
@@ -228,10 +229,18 @@ export async function restoreBackup(env: BackupEnv, options: RestoreOptions): Pr
       recoveryBatches: await n('SELECT COUNT(*) AS n FROM recovery_batches WHERE superseded_at IS NULL'),
       actionsCancelled: await n(`SELECT COUNT(*) AS n FROM action_requests WHERE status IN (${nonFinal.map((s) => `'${s}'`).join(', ')})`),
       actionsFailed: await n("SELECT COUNT(*) AS n FROM action_requests WHERE status = 'executing'"),
+      // Family legacy: a backup may predate a revocation or a password reset, so no family access survives a restore.
+      familySessions: await n('SELECT COUNT(*) AS n FROM family_sessions'),
+      familyAccessReset: await n("SELECT COUNT(*) AS n FROM family_members WHERE status = 'active' AND (password_hash IS NOT NULL OR setup_code_hash IS NOT NULL)"),
     };
     await withAuditChain(st, env.config.auditKeys, async (link) => ({
       statements: [
         { sql: 'DELETE FROM sessions' },
+        // Family legacy: every family session ends and every active member needs a NEW setup code from the owner
+        // (password and any outstanding code cleared). A revocation made after the backup therefore cannot be undone
+        // by restoring it: nobody signs in again until the owner decides.
+        { sql: 'DELETE FROM family_sessions' },
+        { sql: "UPDATE family_members SET password_hash = NULL, setup_code_hash = NULL, setup_expires_at = NULL, updated_at = ? WHERE status = 'active' AND (password_hash IS NOT NULL OR setup_code_hash IS NOT NULL)", params: [ts] },
         { sql: "UPDATE trusted_devices SET revoked_at = ?, revoked_reason = 'recovery' WHERE revoked_at IS NULL", params: [ts] },
         { sql: 'UPDATE recovery_batches SET superseded_at = ? WHERE superseded_at IS NULL', params: [ts] },
         { sql: `UPDATE action_requests SET status = 'cancelled', error_code = 'cancelled_by_restore', revision = revision + 1, updated_at = ? WHERE status IN (${nonFinal.map(() => '?').join(', ')})`, params: [ts, ...nonFinal] },

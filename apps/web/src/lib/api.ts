@@ -1,4 +1,14 @@
 import {
+  familyHistoryResponseSchema,
+  familyLifeRecordResponseSchema,
+  familyLifeRecordsResponseSchema,
+  familyMeResponseSchema,
+  familyMemberResponseSchema,
+  familyMembersResponseSchema,
+  familyMemoriesResponseSchema,
+  familySetupIssuedResponseSchema,
+  type FamilyGrants,
+  type FamilyMemberInfo,
   API_PREFIX,
   CSRF_HEADER,
   CSRF_HEADER_VALUE,
@@ -511,3 +521,26 @@ export const cancelAction = async (id: string): Promise<ActionInfo> =>
 export const reconcileAction = async (id: string, outcome: 'completed' | 'not_completed'): Promise<ActionInfo> =>
   (await apiRequest(`/actions/${encodeURIComponent(id)}/reconcile`, { method: 'POST', body: { outcome }, schema: actionResponseSchema })).action;
 export const fetchSandbox = async (signal?: AbortSignal): Promise<SandboxItem[]> => (await apiRequest('/operator/sandbox', { schema: sandboxResponseSchema, signal })).items;
+
+// ---- family legacy (docs/FAMILY.md) --------------------------------------------------------------------------------
+// The owner's management of family accounts (owner session). Creating a member, widening access and issuing a setup
+// code may fail with reauth_required (403).
+export const fetchFamilyMembers = async (signal?: AbortSignal): Promise<FamilyMemberInfo[]> => (await apiRequest('/family-members', { schema: familyMembersResponseSchema, signal })).members;
+export const createFamilyMember = (label: string, grants: FamilyGrants) => apiRequest('/family-members', { method: 'POST', body: { label, grants }, schema: familySetupIssuedResponseSchema });
+export const setFamilyGrants = async (id: string, grants: FamilyGrants): Promise<FamilyMemberInfo> =>
+  (await apiRequest(`/family-members/${encodeURIComponent(id)}/grants`, { method: 'PUT', body: { grants }, schema: familyMemberResponseSchema })).member;
+export const reissueFamilySetup = (id: string) => apiRequest(`/family-members/${encodeURIComponent(id)}/setup-code`, { method: 'POST', schema: familySetupIssuedResponseSchema });
+export const revokeFamilyMember = async (id: string): Promise<FamilyMemberInfo> =>
+  (await apiRequest(`/family-members/${encodeURIComponent(id)}/revoke`, { method: 'POST', schema: familyMemberResponseSchema })).member;
+
+// The family member's own requests (family session cookie). auth: false: a 401 here concerns the FAMILY session and
+// must never sign the owner out of this browser.
+export const familySetup = (handle: string, setupCode: string, password: string): Promise<void> =>
+  apiRequest<void>('/family/auth/setup', { method: 'POST', body: { handle, setupCode, password }, auth: false });
+export const familySignIn = (handle: string, password: string): Promise<void> => apiRequest<void>('/family/auth/login', { method: 'POST', body: { handle, password }, auth: false });
+export const familySignOut = (): Promise<void> => apiRequest<void>('/family/auth/logout', { method: 'POST', auth: false });
+export const fetchFamilyMe = (signal?: AbortSignal) => apiRequest('/family/me', { schema: familyMeResponseSchema, signal, auth: false });
+export const fetchFamilyHistory = (signal?: AbortSignal) => apiRequest('/family/history', { schema: familyHistoryResponseSchema, signal, auth: false });
+export const fetchFamilyMemories = (signal?: AbortSignal) => apiRequest('/family/memories', { schema: familyMemoriesResponseSchema, signal, auth: false });
+export const fetchFamilyLifeRecords = (signal?: AbortSignal) => apiRequest('/family/life/entities', { schema: familyLifeRecordsResponseSchema, signal, auth: false });
+export const fetchFamilyLifeRecord = (id: string, signal?: AbortSignal) => apiRequest(`/family/life/entities/${encodeURIComponent(id)}`, { schema: familyLifeRecordResponseSchema, signal, auth: false });

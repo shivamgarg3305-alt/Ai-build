@@ -136,7 +136,14 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - EVIE **does not work offline** and has no push or background sync.
   - Tested in Chromium, plus emulated Pixel 7 and iPhone-size viewports. **Not on real devices, and not in WebKit.**
   - See [docs/CROSS_DEVICE.md](docs/CROSS_DEVICE.md) and [docs/ANDROID.md](docs/ANDROID.md) (the future Android path: installed PWA first, then a Trusted Web Activity, then native only for capabilities the web cannot provide, on the same API after a separate native device-auth design).
-- **Family legacy, slice 1 (sharing classification):** every memory and life record is private unless the owner marks it shareable with family (a recent password is needed to share; erasure makes a record private again). A classification only: **no family access exists yet**, and the rest of the phase waits for owner decisions. See [docs/FAMILY.md](docs/FAMILY.md).
+- **Family legacy (read-only family accounts; owner decisions D-F1 to D-F5):**
+  - Every memory and life record is private unless the owner marks it shareable with family (a recent password is needed to share; erasure makes a record private again).
+  - The owner gives family members **their own accounts** (Settings → Family access): an EVIE-generated sign-in name, a one-time setup code (shown once, valid 7 days) and the member's own password. Per member, the owner grants memories, life records or both.
+  - Family members use a **separate page (`/family`)**, with their own cookie and sessions. They can **only read** shared, live records of the granted kinds, decrypted on the server after their session and grant are checked. They never reach private records, conversations, imported records, settings, keys, recovery material or any owner route, and **no family route changes anything**.
+  - A **family history** with dates (approximate ones marked), provenance and visible sources. No AI, no generated text, and each record says whose words it is (an EVIE interpretation is labelled as not the owner's words).
+  - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
+  - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
+  - See [docs/FAMILY.md](docs/FAMILY.md).
 - **Life understanding (F6):**
   - A chronological timeline of the owner's life: people, places, events, experiences, projects, goals, milestones, decisions, preferences and beliefs, plus dated memories.
   - When something happened is kept separate from when it was recorded. Approximate dates stay approximate, and unknown dates are never invented.
@@ -207,6 +214,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 - Attachments and document ingestion, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
 - Background jobs, reminders, push notifications (F8 notifications are in-app only); backup tooling.
 - Recording of any kind (disabled; see docs/RECORDING.md).
+- Family legacy posthumous release (deferred by owner decision D-F3): no executor, no death or incapacity detection, no automatic release.
 - Passkeys (deferred).
 - Any deployment: the Cloudflare configuration has placeholders and has never been deployed.
 

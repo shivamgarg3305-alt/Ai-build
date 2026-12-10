@@ -104,7 +104,8 @@ describe('F10.5 migration 0020: additive schema', () => {
       for (const c of await s.db.all<{ name: string }>(`SELECT name FROM pragma_table_info('${t.name}')`)) if (c.name.endsWith('_ct')) allCt.push(`${t.name}.${c.name}`);
     }
     expect(allCt.sort()).toEqual(FIELD_REGISTRY.map((f) => `${f.table}.${f.ctColumn}`).sort());
-    expect(FIELD_REGISTRY).toHaveLength(32);
+    // 32 from F10.5; 33 with the family member label (migration 0027).
+    expect(FIELD_REGISTRY).toHaveLength(33);
     // F10.7: 6 maintained, 3 deferred; F10.12: 7 row-derived (+ action_requests.payload_mac), 2 application-maintained, none deferred.
     expect(KEYED_HASH_REGISTRY.length + APP_KEYED_HASHES.length + DEFERRED_KEYED_HASH_COLUMNS.length).toBe(9);
     expect(DEFERRED_KEYED_HASH_COLUMNS).toEqual([]);
