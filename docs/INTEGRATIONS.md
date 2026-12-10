@@ -116,6 +116,12 @@ synthetic data (`apps/api/test/r7-integrations.test.ts`); **no real service is c
 | Access history | `GET /integrations/:provider/history` (owner only, no-store): connection, credential, unavailability, import, record and permission events for that provider from the audit chain, newest first. Only ids, scopes, capabilities and counts; never imported content. Shown under "Show access history" on the card. |
 | Demonstrations | `simulate` accepts `expire`, `invalidate`, `outage` and `restore` for mock adapters only. The outage flag is in memory (per process). |
 
+## Gmail (prepared, not connected)
+
+A read-only, headers-only Gmail adapter exists on this contract, tested with synthetic responses only. It is not in the
+catalogue and cannot be used. Its OAuth and credential-storage design is a proposal awaiting the owner's approval:
+see [GMAIL.md](GMAIL.md).
+
 ## Daily briefing
 
 The Today page uses imported records under the same rules as the analysis route (`analyse` grant, switch on, never excluded or quarantined) and names every source it could not use: see [BRIEFING.md](BRIEFING.md).

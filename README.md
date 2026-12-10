@@ -155,6 +155,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revoking a permission or disconnecting stops access immediately, even during an import in progress.
   - Access history per provider from the audit chain (`GET /integrations/:provider/history`), ids and counts only.
   - Real connectors, OAuth and credential storage are **not built**. See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
+- **Gmail preparation (R7; not connected):** a read-only, headers-only adapter (`apps/api/src/integrations/gmail.ts`) on the connector contract, with pagination, duplicate, error and health mapping, tested with synthetic responses only. Not registered; no OAuth, token or real email. The credential design is a proposal awaiting approval: [docs/GMAIL.md](docs/GMAIL.md).
 - **Daily briefing (F8; local mock integrations only):**
   - The Today page (`GET /briefing`) shows one local day from stored records only: imported mock calendar and notes items, EVIE's task sandbox, and life records and memories dated that day.
   - Each item shows its source and times; actions waiting and unread notifications are counted.

@@ -14,7 +14,7 @@ import type { Database, SqlStatement } from '../db/types';
 
 export interface ProviderRecord {
   externalId: string;
-  kind: 'event' | 'note';
+  kind: 'event' | 'note' | 'email';
   title: string;
   body: string;
   /** The item's own time according to the source (an event's start), or null when it has none. */
