@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import type { ImportedRecord, IntegrationCapability, IntegrationInfo } from '@assistant/shared';
+import type { ImportedRecord, IntegrationAccessEntry, IntegrationCapability, IntegrationInfo } from '@assistant/shared';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 import {
   ApiError,
@@ -8,6 +8,7 @@ import {
   deleteImportedRecord,
   disconnectIntegration,
   fetchImportedRecords,
+  fetchIntegrationHistory,
   fetchIntegrations,
   importIntegration,
   proposeImportedRecord,
@@ -85,6 +86,11 @@ export function ConnectionsCard() {
                     {i.lastCheckedAt ? ` Last checked ${new Date(i.lastCheckedAt).toLocaleString()}.` : ''}
                   </p>
                 ) : null}
+                {i.health.state === 'unavailable' && i.health.lastFailureAt ? (
+                  <p className="notice" role="status">
+                    The service could not be reached at {new Date(i.health.lastFailureAt).toLocaleString()} ({i.health.consecutiveFailures} failed attempt{i.health.consecutiveFailures === 1 ? '' : 's'}). Nothing was changed; imported items may be out of date.
+                  </p>
+                ) : null}
                 <p className="session-meta">
                   Imported: {i.records.available} {i.records.quarantined > 0 ? `, ${i.records.quarantined} quarantined` : ''}{i.records.deleted > 0 ? `, ${i.records.deleted} deleted` : ''}.
                 </p>
@@ -98,6 +104,12 @@ export function ConnectionsCard() {
                       <button type="button" className="btn" disabled={flow.busy} onClick={() => run(`disconnect ${i.label}`, () => disconnectIntegration(i.provider), `${i.label} disconnected. Its permissions were revoked; imported items were kept.`)}>Disconnect</button>
                       {i.status === 'connected' ? (
                         <button type="button" className="btn" disabled={flow.busy} onClick={() => run('simulate an expired credential', () => simulateIntegration(i.provider, 'expire'), 'The mock service now treats the credential as expired. Check the connection to see it.')}>Simulate expiry (demo)</button>
+                      ) : null}
+                      {i.status === 'connected' ? (
+                        <button type="button" className="btn" disabled={flow.busy} onClick={() => run('simulate an outage', () => simulateIntegration(i.provider, 'outage'), 'The mock service is now down. Check the connection to see it.')}>Simulate outage (demo)</button>
+                      ) : null}
+                      {i.health.state === 'unavailable' ? (
+                        <button type="button" className="btn" disabled={flow.busy} onClick={() => run('end the simulated outage', () => simulateIntegration(i.provider, 'restore'), 'The mock service is back. Check the connection or import to clear the warning.')}>End outage (demo)</button>
                       ) : null}
                     </>
                   )}
@@ -131,7 +143,7 @@ export function ConnectionsCard() {
                               onClick={() =>
                                 void flow.start(`import ${scope.label}`, async () => {
                                   const r = await importIntegration(i.provider, scope.id);
-                                  flow.setMessage(`Imported ${r.imported} new, ${r.updated} changed, ${r.unchanged} unchanged${r.quarantined ? `, ${r.quarantined} quarantined` : ''}${r.skippedDeleted ? `, ${r.skippedDeleted} you deleted were skipped` : ''}.`);
+                                  flow.setMessage(`Imported ${r.imported} new, ${r.updated} changed, ${r.unchanged} unchanged${r.quarantined ? `, ${r.quarantined} quarantined` : ''}${r.skippedDeleted ? `, ${r.skippedDeleted} you deleted were skipped` : ''}${r.rejected ? `, ${r.rejected} not accepted (wrong type or no id)` : ''}${r.duplicates ? `, ${r.duplicates} repeated` : ''}.`);
                                   refresh();
                                 })
                               }
@@ -143,6 +155,7 @@ export function ConnectionsCard() {
                       </div>
                     ))
                   : null}
+                {i.connectionId ? <AccessHistory provider={i.provider} label={i.label} /> : null}
               </div>
             </li>
           );
@@ -183,6 +196,42 @@ export function ConnectionsCard() {
       ) : null}
       <ReauthForm flow={flow} id="connection-reauth-password" />
       {flow.message ? <p className="notice" role="status">{flow.message}</p> : null}
+    </div>
+  );
+}
+
+/** R7: what happened between EVIE and one provider, from the audit chain (ids, scopes and counts only). */
+function AccessHistory({ provider, label }: { provider: string; label: string }) {
+  const [entries, setEntries] = useState<IntegrationAccessEntry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () => {
+    setError(null);
+    fetchIntegrationHistory(provider).then(setEntries, (e: unknown) => setError(e instanceof ApiError ? e.message : 'Could not load the access history.'));
+  };
+  if (entries === null) {
+    return (
+      <div className="section-gap">
+        <button type="button" className="btn" onClick={load}>Show access history</button>
+        {error ? <p className="notice" role="alert">{error}</p> : null}
+      </div>
+    );
+  }
+  return (
+    <div className="section-gap">
+      <p className="session-meta"><strong>Access history: {label}</strong> (newest first)</p>
+      {entries.length === 0 ? (
+        <p className="session-meta">Nothing recorded yet.</p>
+      ) : (
+        <ul className="session-list" aria-label={`Access history for ${label}`}>
+          {entries.map((e, n) => (
+            <li key={`${e.at}-${n}`} className="session-meta">
+              {new Date(e.at).toLocaleString()}: {e.event}
+              {e.scope ? ` (${e.scope}${e.capability ? `, ${e.capability}` : ''})` : ''}
+              {Object.keys(e.detail).length > 0 ? ` ${Object.entries(e.detail).map(([k, v]) => `${k} ${v}`).join(', ')}` : ''}
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

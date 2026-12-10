@@ -18,12 +18,20 @@
 //                 is cleaned, bounded and screened as untrusted (screen.ts). Nothing is ever turned into a memory or a
 //                 life record automatically: the owner may propose a record as a memory CANDIDATE, which still needs
 //                 the owner's confirmation in Memory. Deleting a record erases it (tombstone) and it is not re-imported.
+//   availability  (R7) a provider that cannot be reached is not a credential problem: the connection stays connected,
+//                 its permissions are unchanged, and the failure is recorded as the connection's health (audited); the
+//                 next successful check or import clears it. The Integrations card and the Today briefing report it.
+//   declarations  (R7) each scope declares the one record kind it yields; anything else an adapter returns is rejected
+//                 and counted, never stored. Repeated external ids in one response are counted and considered once.
+//   history       (R7) the access history of a provider is read from the audit chain: ids, scopes and counts only.
 //   audit         every connection and permission change, import, record exclusion or deletion is written in one batch
 //                 with its F2.5 audit-chain entry. Audit metadata holds ids and counts, never imported content.
 import {
   INTEGRATION_CATALOGUE,
   integrationResource,
+  type IntegrationAccessEntry,
   type IntegrationAnalysis,
+  type IntegrationFailureCode,
   type IntegrationCapability,
   type IntegrationInfo,
   type IntegrationProviderId,
@@ -43,7 +51,7 @@ import { AppError } from '../errors';
 import { createMemory } from '../memory/vault';
 import { notify } from '../notifications/service';
 import { capabilityDisabled, isActive, requireActive, sqlActive } from '../security/switches';
-import { ProviderCredentialError, providerOf, simulateStatement, type IntegrationProvider } from './providers';
+import { ProviderCredentialError, ProviderUnavailableError, providerOf, simulateOutage, simulateStatement, type IntegrationProvider } from './providers';
 import { BODY_MAX, TITLE_MAX, cleanText, screenImported } from './screen';
 
 export interface IntegrationContext {
@@ -65,6 +73,9 @@ interface ConnectionRow {
   last_import_at: string | null;
   version: number;
   connected_at: string;
+  failure_code: IntegrationFailureCode | null;
+  last_failure_at: string | null;
+  consecutive_failures: number;
 }
 
 interface RecordRow {
@@ -87,7 +98,7 @@ interface RecordRow {
   memory_id: string | null;
 }
 
-const CONNECTION_COLUMNS = 'id, provider, status, credential_ref, credential_expires_at, error_code, last_checked_at, last_import_at, version, connected_at';
+const CONNECTION_COLUMNS = 'id, provider, status, credential_ref, credential_expires_at, error_code, last_checked_at, last_import_at, version, connected_at, failure_code, last_failure_at, consecutive_failures';
 const RECORD_COLUMNS = 'id, connection_id, provider, scope, kind, external_id, title, body, occurred_at, retrieved_at, content_hash, screening, screening_rule, supersedes, status, excluded, memory_id';
 
 const SWITCH: EmergencySwitchName = 'integrations';
@@ -165,6 +176,15 @@ async function revokeGrantStatements(ctx: IntegrationContext, provider: Integrat
 
 // ---- reading ----------------------------------------------------------------------------------------------------
 
+function healthOf(row: ConnectionRow | null): IntegrationInfo['health'] {
+  const failure = { failureCode: row?.failure_code ?? null, lastFailureAt: row?.last_failure_at ?? null, consecutiveFailures: row?.consecutive_failures ?? 0 };
+  if (!row) return { state: 'not_connected', ...failure };
+  if (row.status === 'expired') return { state: 'expired', ...failure };
+  if (row.status === 'error') return { state: 'rejected', ...failure };
+  if (row.failure_code) return { state: 'unavailable', ...failure };
+  return { state: row.last_checked_at || row.last_import_at ? 'ok' : 'unchecked', ...failure };
+}
+
 async function infoOf(ctx: Pick<IntegrationContext, 'db' | 'userId'>, provider: IntegrationProvider): Promise<IntegrationInfo> {
   const def = provider.definition;
   const row = await liveConnection(ctx.db, ctx.userId, def.id);
@@ -182,7 +202,7 @@ async function infoOf(ctx: Pick<IntegrationContext, 'db' | 'userId'>, provider: 
     label: def.label,
     description: def.description,
     kind: def.kind,
-    scopes: def.scopes.map((s) => ({ id: s.id, label: s.label, grantable: [...s.grantable] })),
+    scopes: def.scopes.map((s) => ({ id: s.id, label: s.label, recordKind: s.recordKind, grantable: [...s.grantable] })),
     status: row?.status ?? 'disconnected',
     credential: row?.credential_ref && row.credential_expires_at ? { fingerprint: await fingerprint(row.credential_ref), expiresAt: row.credential_expires_at } : null,
     connectionId: row?.id ?? null,
@@ -190,6 +210,7 @@ async function infoOf(ctx: Pick<IntegrationContext, 'db' | 'userId'>, provider: 
     connectedAt: row?.connected_at ?? null,
     lastCheckedAt: row?.last_checked_at ?? null,
     lastImportAt: row?.last_import_at ?? null,
+    health: healthOf(row),
     grants: grants.map((g) => ({ id: g.id, scope: g.resource.split('.')[2]!, capability: g.capability, state: g.state, version: g.version, updatedAt: g.updated_at })),
     records: { available: counts?.available ?? 0, quarantined: counts?.quarantined ?? 0, deleted: counts?.deleted ?? 0 },
   };
@@ -306,6 +327,26 @@ async function markProblem(ctx: IntegrationContext, provider: IntegrationProvide
   if (ok) await notify(ctx, { signal: state === 'expired' ? 'connection.expired' : 'connection.invalid', ref: row.id, providerLabel: provider.definition.label });
 }
 
+/**
+ * R7: records that the provider could not be reached. The status, credential and permissions are untouched; only the
+ * health fields change, with an audit entry (code and count, never a response body). Best effort: if the connection
+ * changed meanwhile, nothing is recorded.
+ */
+async function markUnavailable(ctx: IntegrationContext, provider: IntegrationProvider, row: ConnectionRow, error: unknown): Promise<IntegrationFailureCode> {
+  const code: IntegrationFailureCode = error instanceof ProviderUnavailableError ? error.code : 'unexpected';
+  const ts = ctx.now.toISOString();
+  await auditedConnection(ctx, row.id, 'integration.unavailable', { provider: provider.definition.id, failureCode: code, consecutiveFailures: row.consecutive_failures + 1 }, (claim) => [
+    {
+      sql: 'UPDATE integration_connections SET failure_code = ?, last_failure_at = ?, consecutive_failures = consecutive_failures + 1, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
+      params: [code, ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, 'connected'],
+    },
+  ]);
+  return code;
+}
+
+const unavailable = (provider: IntegrationProvider) =>
+  new AppError(503, 'integration_unavailable', `${provider.definition.label} could not be reached. Nothing was changed; try again later.`, { retryable: true });
+
 /** Asks the provider whether the connection still works. Updates the state; never throws for a provider refusal. */
 export async function checkHealth(ctx: IntegrationContext, providerId: string): Promise<IntegrationInfo> {
   const provider = providerFor(providerId);
@@ -313,9 +354,18 @@ export async function checkHealth(ctx: IntegrationContext, providerId: string): 
   const row = await liveConnection(ctx.db, ctx.userId, provider.definition.id);
   if (!row) throw new AppError(409, 'integration_not_connected', `${provider.definition.label} is not connected.`);
   if (row.status !== 'connected') return infoOf(ctx, provider); // expired or rejected stays so until reconnected
-  const state = await provider.check(ctx.db, row.credential_ref!, ctx.now);
+  let state;
+  try {
+    state = await provider.check(ctx.db, row.credential_ref!, ctx.now);
+  } catch (error) {
+    await markUnavailable(ctx, provider, row, error);
+    return infoOf(ctx, provider);
+  }
   if (state === 'ok') {
-    await ctx.db.run('UPDATE integration_connections SET last_checked_at = ?, version = version + 1, updated_at = ? WHERE id = ? AND user_id = ? AND version = ?', [ctx.now.toISOString(), ctx.now.toISOString(), row.id, ctx.userId, row.version]);
+    await ctx.db.run(
+      'UPDATE integration_connections SET last_checked_at = ?, failure_code = NULL, consecutive_failures = 0, version = version + 1, updated_at = ? WHERE id = ? AND user_id = ? AND version = ?',
+      [ctx.now.toISOString(), ctx.now.toISOString(), row.id, ctx.userId, row.version],
+    );
   } else {
     await markProblem(ctx, provider, row, state);
   }
@@ -323,9 +373,13 @@ export async function checkHealth(ctx: IntegrationContext, providerId: string): 
 }
 
 /** Demonstration only (mock providers): the mock service expires or rejects the current credential on its side. */
-export async function simulate(ctx: IntegrationContext, providerId: string, condition: 'expire' | 'invalidate'): Promise<IntegrationInfo> {
+export async function simulate(ctx: IntegrationContext, providerId: string, condition: 'expire' | 'invalidate' | 'outage' | 'restore'): Promise<IntegrationInfo> {
   const provider = providerFor(providerId);
   if (provider.definition.kind !== 'mock') throw notFound();
+  if (condition === 'outage' || condition === 'restore') {
+    simulateOutage(provider.definition.id, condition === 'outage');
+    return infoOf(ctx, provider);
+  }
   const row = await liveConnection(ctx.db, ctx.userId, provider.definition.id);
   if (!row?.credential_ref) throw new AppError(409, 'integration_not_connected', `${provider.definition.label} is not connected.`);
   await ctx.db.batch([simulateStatement(provider.definition.id, row.credential_ref, condition, ctx.now)]);
@@ -379,7 +433,13 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
   await requireActive(ctx.db, ctx.forcedOff, SWITCH);
   const row = await requireConnected(ctx, provider);
   const grant = await requireGrant(ctx, provider, scope.id, 'read');
-  const state = await provider.check(ctx.db, row.credential_ref!, ctx.now);
+  let state;
+  try {
+    state = await provider.check(ctx.db, row.credential_ref!, ctx.now);
+  } catch (error) {
+    await markUnavailable(ctx, provider, row, error);
+    throw unavailable(provider);
+  }
   if (state !== 'ok') {
     await markProblem(ctx, provider, row, state);
     throw state === 'expired'
@@ -394,18 +454,19 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
       await markProblem(ctx, provider, row, error.state);
       throw new AppError(409, error.state === 'expired' ? 'integration_expired' : 'integration_error', `${provider.definition.label} refused the request.`);
     }
-    throw new AppError(502, 'integration_unavailable', `${provider.definition.label} could not be reached.`, { retryable: true });
+    await markUnavailable(ctx, provider, row, error);
+    throw unavailable(provider);
   }
 
   const ts = ctx.now.toISOString();
-  const result: ImportResult = { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0, retrievedAt: ts };
+  const result: ImportResult = { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0, rejected: 0, duplicates: 0, retrievedAt: ts };
   const gate = sqlActive(SWITCH);
   let newlyQuarantined = 0;
   // F10.6 dual-write: every imported record is written with copies of its title, body and external id.
   const sealer = await sealerFor(ctx.db, ctx.userId);
   const reader = await readerFor(ctx.db, ctx.userId);
   const ok = await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {
-    Object.assign(result, { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0 });
+    Object.assign(result, { imported: 0, unchanged: 0, updated: 0, quarantined: 0, skippedDeleted: 0, rejected: 0, duplicates: 0 });
     newlyQuarantined = 0;
     const claim = crypto.randomUUID();
     const applied = { sql: 'EXISTS (SELECT 1 FROM integration_connections WHERE id = ? AND last_claim = ?)', params: [row.id, claim] as SqlValue[] };
@@ -413,7 +474,7 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
       {
         // Moves first: everything after it is conditional on this claim, so a revoked grant, a turned-off switch or a
         // changed connection makes the whole import a no-op.
-        sql: `UPDATE integration_connections SET last_import_at = ?, version = ?, last_claim = ?, updated_at = ?
+        sql: `UPDATE integration_connections SET last_import_at = ?, failure_code = NULL, consecutive_failures = 0, version = ?, last_claim = ?, updated_at = ?
               WHERE id = ? AND user_id = ? AND version = ? AND status = 'connected' AND ${gate.sql}
                 AND EXISTS (SELECT 1 FROM owner_permissions WHERE id = ? AND user_id = ? AND state = 'enabled' AND version = ?)`,
         params: [ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, ...gate.params, grant.id, ctx.userId, grant.version],
@@ -421,8 +482,16 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
     ];
     const seen = new Set<string>();
     for (const item of items.slice(0, 500)) {
-      const externalId = cleanText(item.externalId, 200);
-      if (!externalId || seen.has(externalId)) continue;
+      const externalId = typeof item.externalId === 'string' ? cleanText(item.externalId, 200) : '';
+      // R7: the scope's declaration is the contract; an adapter cannot widen it.
+      if (!externalId || item.kind !== scope.recordKind || typeof item.title !== 'string' || typeof item.body !== 'string') {
+        result.rejected++;
+        continue;
+      }
+      if (seen.has(externalId)) {
+        result.duplicates++;
+        continue;
+      }
       seen.add(externalId);
       const title = cleanText(item.title, TITLE_MAX) || '(untitled)';
       const body = cleanText(item.body, BODY_MAX);
@@ -486,7 +555,7 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
         event: 'integration.imported',
         entityType: 'integration',
         entityId: row.id,
-        metadata: { provider: provider.definition.id, scope: scope.id, permissionId: grant.id, permissionVersion: grant.version, imported: result.imported, updated: result.updated, unchanged: result.unchanged, quarantined: result.quarantined, skippedDeleted: result.skippedDeleted },
+        metadata: { provider: provider.definition.id, scope: scope.id, permissionId: grant.id, permissionVersion: grant.version, imported: result.imported, updated: result.updated, unchanged: result.unchanged, quarantined: result.quarantined, skippedDeleted: result.skippedDeleted, rejected: result.rejected, duplicates: result.duplicates },
       },
       ctx.now,
       { condition: applied },
@@ -705,4 +774,47 @@ export async function prepare(ctx: IntegrationContext, providerId: string, scope
     executable: false,
     reason: 'Integrations cannot execute anything in this version. A future executor would need its own permission, your approval of the exact action, and a fresh password.',
   };
+}
+
+// ---- access history (R7) --------------------------------------------------------------------------------------------
+
+const HISTORY_DETAIL_KEYS = ['imported', 'updated', 'unchanged', 'quarantined', 'skippedDeleted', 'rejected', 'duplicates', 'failureCode', 'consecutiveFailures', 'errorCode', 'from', 'deleted', 'records', 'version'] as const;
+
+/**
+ * What happened between EVIE and one provider, newest first, from the audit chain: connecting, reconnecting,
+ * disconnecting, credential problems, unavailability, imports and every permission change on its scopes. Only ids,
+ * scopes, capabilities and counts are kept in audit metadata, so imported content never appears here.
+ */
+export async function accessHistory(ctx: Pick<IntegrationContext, 'db' | 'userId'>, providerId: string, limit = 100): Promise<IntegrationAccessEntry[]> {
+  const provider = providerFor(providerId);
+  const rows = await ctx.db.all<{ event: string; metadata: string; created_at: string }>(
+    `SELECT event, metadata, created_at FROM audit_logs
+      WHERE user_id = ? AND (
+        (entity_type = 'integration' AND json_extract(metadata, '$.provider') = ?)
+        OR (entity_type = 'permission' AND json_extract(metadata, '$.resource') LIKE ?)
+        OR (event LIKE 'integration.record%' AND json_extract(metadata, '$.provider') = ?))
+      ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+    [ctx.userId, provider.definition.id, `integration.${provider.definition.id}.%`, provider.definition.id, Math.min(Math.max(limit, 1), 500)],
+  );
+  return rows.map((r) => {
+    let meta: Record<string, unknown> = {};
+    try {
+      meta = JSON.parse(r.metadata) as Record<string, unknown>;
+    } catch {
+      meta = {};
+    }
+    const resourceScope = typeof meta['resource'] === 'string' ? (meta['resource'] as string).split('.')[2] ?? null : null;
+    const detail: Record<string, number | string> = {};
+    for (const key of HISTORY_DETAIL_KEYS) {
+      const v = meta[key];
+      if (typeof v === 'number' || (typeof v === 'string' && v.length <= 64)) detail[key] = v;
+    }
+    return {
+      at: r.created_at,
+      event: r.event,
+      scope: typeof meta['scope'] === 'string' ? (meta['scope'] as string) : resourceScope,
+      capability: typeof meta['capability'] === 'string' ? (meta['capability'] as string) : null,
+      detail,
+    };
+  });
 }

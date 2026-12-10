@@ -58,7 +58,14 @@ const LATER_TABLE_OBJECTS = [
   'sqlite_autoindex_library_versions_1', 'sqlite_autoindex_library_versions_2', 'library_versions_insert', 'library_versions_no_delete', 'library_versions_append_only', 'library_versions_dual_write_insert', 'library_versions_dual_write_update',
 ];
 /** Rows of a rebuilt table without the columns later migrations add (0026 sharing: always 'private' on existing rows). */
-const withoutLaterColumns = (t: string, rows: unknown[]) => (SHARING_TABLES.includes(t) ? rows.map((r) => { const { sharing, ...rest } = r as Record<string, unknown>; expect(sharing).toBe('private'); return rest; }) : rows);
+const withoutLaterColumns = (t: string, rows: unknown[]) =>
+  SHARING_TABLES.includes(t)
+    ? rows.map((r) => { const { sharing, ...rest } = r as Record<string, unknown>; expect(sharing).toBe('private'); return rest; })
+    : t === 'integration_connections'
+      ? rows.map((r) => { const { failure_code, last_failure_at, consecutive_failures, ...rest } = r as Record<string, unknown>; expect([failure_code, last_failure_at, consecutive_failures]).toEqual([null, null, 0]); return rest; })
+      : rows;
+/** Migration 0029 (integration health): columns added to integration_connections after the rebuild. */
+const HEALTH_COLUMNS = ['failure_code TEXT', 'last_failure_at TEXT', 'consecutive_failures INTEGER NOT NULL DEFAULT 0'];
 const CROSS_TABLE = ['attachments_same_owner_insert', 'attachments_same_owner_update', 'sessions_same_owner_insert', 'sessions_same_owner_update', 'memory_versions_source_conversation_deleted', 'life_links_insert', 'action_executions_new'];
 const evidence = { kind: 'owner_stated' as const, confidence: 'high' as const, source: { type: 'owner' as const, ref: 'synthetic source' } };
 const temps: string[] = [];
@@ -109,6 +116,8 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   // (And the knowledge library of migration 0028, read by the same code: empty stand-ins, dropped below.)
   await pre.run("CREATE TABLE library_items (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, title_ct TEXT, status TEXT, erased_at TEXT)");
   await pre.run('CREATE TABLE library_versions (id TEXT PRIMARY KEY, user_id TEXT, version INTEGER, content TEXT, content_ct TEXT, source_name TEXT, source_name_ct TEXT)');
+  // (And the integration health columns of migration 0029, read by the same code; dropped below.)
+  for (const c of HEALTH_COLUMNS) await pre.run(`ALTER TABLE integration_connections ADD COLUMN ${c}`);
   await pre.close();
   let t = START;
   const clock = { advance: (ms: number) => void (t += ms), now: () => new Date(t) };
@@ -197,6 +206,7 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   await app.db.run('DROP TABLE family_members');
   await app.db.run('DROP TABLE library_items');
   await app.db.run('DROP TABLE library_versions');
+  for (const c of HEALTH_COLUMNS) await app.db.run(`ALTER TABLE integration_connections DROP COLUMN ${c.split(' ')[0]}`);
   const stop = async () => {
     await app.db.close().catch(() => undefined);
     await (journal.db as SqliteDatabase).close().catch(() => undefined);
@@ -667,7 +677,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 5 }); // 0024 (guarded), 0025, 0026, 0027, 0028
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 6 }); // 0024 (guarded), 0025, 0026, 0027, 0028, 0029
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(withoutLaterColumns('memories', await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid'))).toEqual(memoriesBefore);
@@ -758,7 +768,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql, 0029_integration_health\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');

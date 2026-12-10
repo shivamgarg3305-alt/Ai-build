@@ -28,6 +28,7 @@ import {
   setGrant,
   setRecordExcluded,
   simulate,
+  accessHistory,
   type IntegrationContext,
 } from '../../integrations/service';
 import { requireOwner } from '../../middleware/require-auth';
@@ -85,6 +86,10 @@ export function integrationRoutes(services: Services) {
   routes.post('/:provider/connect', requireRecentAuth(services), async (c) => c.json({ integration: await connect(ctx(c), provider(c)) }, 201));
   routes.post('/:provider/reconnect', requireRecentAuth(services), async (c) => c.json({ integration: await reconnect(ctx(c), provider(c)) }));
   routes.post('/:provider/disconnect', requireOwner(services), async (c) => c.json({ integration: await disconnect(ctx(c), provider(c)) }));
+  routes.get('/:provider/history', requireOwner(services), async (c) => {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ history: await accessHistory(ctx(c), provider(c)) });
+  });
   routes.post('/:provider/check', requireOwner(services), async (c) => c.json({ integration: await checkHealth(ctx(c), provider(c)) }));
   // Demonstration only: the MOCK service expires or rejects its credential, so the expired / error paths can be seen.
   routes.post('/:provider/simulate', requireOwner(services), async (c) => {

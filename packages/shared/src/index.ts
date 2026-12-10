@@ -1022,6 +1022,8 @@ export type IntegrationCapability = (typeof INTEGRATION_CAPABILITIES)[number];
 export interface IntegrationScopeDefinition {
   id: string;
   label: string;
+  /** R7 capability declaration: the only kind of record this scope may yield. Anything else from the adapter is rejected. */
+  recordKind: 'event' | 'note';
   /** Capabilities that can be granted for this scope. `execute` is never grantable in F8. */
   grantable: readonly IntegrationCapability[];
 }
@@ -1039,14 +1041,14 @@ export const INTEGRATION_CATALOGUE: readonly IntegrationProviderDefinition[] = [
     label: 'Mock calendar (synthetic)',
     description: 'A local stand-in for a calendar service. It returns synthetic events only and never contacts any network.',
     kind: 'mock',
-    scopes: [{ id: 'events', label: 'Calendar events', grantable: ['read', 'analyse', 'prepare'] }],
+    scopes: [{ id: 'events', label: 'Calendar events', recordKind: 'event', grantable: ['read', 'analyse', 'prepare'] }],
   },
   {
     id: 'mock_notes',
     label: 'Mock notes (synthetic)',
     description: 'A local stand-in for a notes service. It returns synthetic notes only and never contacts any network.',
     kind: 'mock',
-    scopes: [{ id: 'notes', label: 'Notes', grantable: ['read', 'analyse'] }],
+    scopes: [{ id: 'notes', label: 'Notes', recordKind: 'note', grantable: ['read', 'analyse'] }],
   },
 ];
 
@@ -1061,6 +1063,11 @@ export function parseIntegrationResource(resource: string): { provider: Integrat
 }
 
 export const INTEGRATION_STATUSES = ['disconnected', 'connected', 'expired', 'error'] as const;
+export const INTEGRATION_RECORD_KINDS = ['event', 'note'] as const;
+/** R7: provider reachability, reported alongside the connection status. */
+export const INTEGRATION_HEALTH_STATES = ['not_connected', 'unchecked', 'ok', 'unavailable', 'expired', 'rejected'] as const;
+export const INTEGRATION_FAILURE_CODES = ['unreachable', 'timeout', 'server_error', 'rate_limited', 'unexpected'] as const;
+export type IntegrationFailureCode = (typeof INTEGRATION_FAILURE_CODES)[number];
 export type IntegrationStatus = (typeof INTEGRATION_STATUSES)[number];
 
 export const integrationGrantSchema = z.object({
@@ -1078,8 +1085,18 @@ export const integrationSchema = z.object({
   label: z.string(),
   description: z.string(),
   kind: z.literal('mock'),
-  scopes: z.array(z.object({ id: z.string(), label: z.string(), grantable: z.array(z.enum(INTEGRATION_CAPABILITIES)) })),
+  scopes: z.array(z.object({ id: z.string(), label: z.string(), recordKind: z.enum(INTEGRATION_RECORD_KINDS), grantable: z.array(z.enum(INTEGRATION_CAPABILITIES)) })),
   status: z.enum(INTEGRATION_STATUSES),
+  /**
+   * Whether the provider can be reached, separate from the credential state. `unavailable`: the last check or import
+   * could not reach it (outage, timeout, server error); the connection and its permissions are unchanged.
+   */
+  health: z.object({
+    state: z.enum(INTEGRATION_HEALTH_STATES),
+    failureCode: z.enum(INTEGRATION_FAILURE_CODES).nullable(),
+    lastFailureAt: z.string().nullable(),
+    consecutiveFailures: z.number().int().nonnegative(),
+  }),
   /** Never the credential: an opaque reference's fingerprint, and when it expires. */
   credential: z.object({ fingerprint: z.string(), expiresAt: z.string() }).nullable(),
   connectionId: z.string().nullable(),
@@ -1111,11 +1128,32 @@ export const importResultSchema = z.object({
   updated: z.number().int().nonnegative(),
   quarantined: z.number().int().nonnegative(),
   skippedDeleted: z.number().int().nonnegative(),
+  /** Items the provider returned that do not match the scope's declared record kind or have no usable id. Not stored. */
+  rejected: z.number().int().nonnegative(),
+  /** The same external id returned more than once in one response. Only the first is considered. */
+  duplicates: z.number().int().nonnegative(),
   retrievedAt: z.string(),
 });
 export type ImportResult = z.infer<typeof importResultSchema>;
-/** Demonstration only (mock providers): make the provider expire or reject the current credential. */
-export const simulateRequestSchema = z.strictObject({ condition: z.enum(['expire', 'invalidate']) });
+/**
+ * Demonstration only (local test adapters): make the provider expire or reject the current credential, or make the
+ * whole provider unreachable (`outage`) and reachable again (`restore`).
+ */
+export const simulateRequestSchema = z.strictObject({ condition: z.enum(['expire', 'invalidate', 'outage', 'restore']) });
+
+/**
+ * R7 access history: what happened between EVIE and one provider, from the audit chain. Ids, scopes, capabilities and
+ * counts only; never imported content.
+ */
+export const integrationAccessEntrySchema = z.object({
+  at: z.string(),
+  event: z.string(),
+  scope: z.string().nullable(),
+  capability: z.string().nullable(),
+  detail: z.record(z.string(), z.union([z.number(), z.string()])),
+});
+export type IntegrationAccessEntry = z.infer<typeof integrationAccessEntrySchema>;
+export const integrationHistoryResponseSchema = z.object({ history: z.array(integrationAccessEntrySchema) });
 export const prepareRequestSchema = z.strictObject({ scope: z.string().regex(/^[a-z_]{1,32}$/), recordId: z.string().min(1).max(100) });
 
 /**

@@ -101,6 +101,21 @@ Imported text is cleaned: Unicode is normalised, and control and bidirectional-o
 
 Screening is a pattern list: defence in depth, not a guarantee. **The structural protection** is that imported text has no path to permissions, approvals, actions, memories or life records at all. No import changes any permission or creates any action (tested), and imported text never reaches an AI provider (Gemini stays disabled, and nothing in F8 sends it there).
 
+## Connector foundation (R7, local test adapters only)
+
+Provider-independent rules that any future real adapter must follow. Tested only with the local mock adapters and
+synthetic data (`apps/api/test/r7-integrations.test.ts`); **no real service is connected**.
+
+| Concern | Rule |
+|---|---|
+| Adapter contract | `IntegrationProvider` (providers.ts): `issue`, `withdraw`, `check`, `fetch`. Transport failures throw `ProviderUnavailableError` (`unreachable`, `timeout`, `server_error`, `rate_limited`); credential refusals throw `ProviderCredentialError`; anything else is treated as `unexpected` unavailability, never a server error. |
+| Capability declaration | Each scope declares its `recordKind` and its grantable capabilities in the catalogue. Records of another kind, without an id or with a non-text title or body are **rejected** (counted, never stored); an id repeated in one response is counted under `duplicates` and considered once. `execute` is never grantable. |
+| Connection state vs health | Status (`connected`, `expired`, `error`, `disconnected`) is about the credential. Health (`not_connected`, `unchecked`, `ok`, `unavailable`, `expired`, `rejected`) adds reachability: an outage records `failure_code`, `last_failure_at` and `consecutive_failures` (migration 0029), audited as `integration.unavailable`, **without** changing the status, credential or permissions. The next successful check or import clears it. |
+| Unavailable sources | The Integrations card shows the failure; an import is refused with `503 integration_unavailable` (retryable) and writes nothing; the Today briefing keeps earlier items with the caution "The service could not be reached at …". |
+| Revocation | Revoking a grant or disconnecting takes effect immediately, including during an import already talking to the provider: the import batch re-checks the connection version, the grant version and the switch inside the database, so nothing is stored (tested). |
+| Access history | `GET /integrations/:provider/history` (owner only, no-store): connection, credential, unavailability, import, record and permission events for that provider from the audit chain, newest first. Only ids, scopes, capabilities and counts; never imported content. Shown under "Show access history" on the card. |
+| Demonstrations | `simulate` accepts `expire`, `invalidate`, `outage` and `restore` for mock adapters only. The outage flag is in memory (per process). |
+
 ## Daily briefing
 
 The Today page uses imported records under the same rules as the analysis route (`analyse` grant, switch on, never excluded or quarantined) and names every source it could not use: see [BRIEFING.md](BRIEFING.md).
@@ -140,7 +155,7 @@ Owner session (cookie + CSRF) on every route; every response is `no-store`.
 
 ## Limitations
 
-- **Mock providers only.** No real service, credential flow (for example OAuth), token refresh, rate limits, pagination or network failure has been exercised. Real credentials need encryption at rest, which is not designed (ENCRYPTION.md).
+- **Mock providers only.** No real service, credential flow (for example OAuth), token refresh, rate limits or pagination has been exercised. Network failure is exercised only through local test adapters (R7), not a real network. Real credentials need encryption at rest, which is not designed (ENCRYPTION.md).
 - **Imports run when the owner asks.** There is no background sync or schedule.
 - **Proposing a memory is two steps.** The candidate is created first, then linked to the record. If the second step fails, an unlinked candidate remains; the owner can still reject it.
 - **Health checks run on request.** Nothing checks connections periodically.

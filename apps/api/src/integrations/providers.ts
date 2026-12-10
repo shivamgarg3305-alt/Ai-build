@@ -9,7 +9,7 @@
 // provider "issues" a random reference and records, on its own side (integration_mock_credentials, standing in for the
 // remote service), when it expires and whether it still honours it. That lets the demonstrations exercise expired and
 // rejected credentials without any real service.
-import { INTEGRATION_CATALOGUE, type IntegrationProviderDefinition, type IntegrationProviderId } from '@assistant/shared';
+import { INTEGRATION_CATALOGUE, type IntegrationFailureCode, type IntegrationProviderDefinition, type IntegrationProviderId } from '@assistant/shared';
 import type { Database, SqlStatement } from '../db/types';
 
 export interface ProviderRecord {
@@ -34,6 +34,17 @@ export interface IntegrationProvider {
   check(db: Database, ref: string, now: Date): Promise<CredentialState>;
   /** The provider's records for one scope. Callers check the credential first; a mock also refuses a bad one. */
   fetch(db: Database, ref: string, scope: string, now: Date): Promise<ProviderRecord[]>;
+}
+
+/**
+ * R7: the provider could not be reached or did not answer properly (outage, timeout, server error, rate limit). Not a
+ * credential problem: the connection and its permissions stay as they are, the failure is recorded as the connection's
+ * health, and the request can be retried. An adapter throws this for every transport-level failure.
+ */
+export class ProviderUnavailableError extends Error {
+  constructor(readonly code: IntegrationFailureCode) {
+    super(`provider unavailable: ${code}`);
+  }
 }
 
 export class ProviderCredentialError extends Error {
@@ -77,6 +88,8 @@ function notesRecords(): ProviderRecord[] {
 class MockProvider implements IntegrationProvider {
   readonly credentialTtlMs = 30 * DAY;
   readonly definition: IntegrationProviderDefinition;
+  /** Demonstration only: the stand-in service is down (in memory, per process). */
+  outage = false;
 
   constructor(
     id: IntegrationProviderId,
@@ -97,6 +110,7 @@ class MockProvider implements IntegrationProvider {
   }
 
   async check(db: Database, ref: string, now: Date): Promise<CredentialState> {
+    if (this.outage) throw new ProviderUnavailableError('unreachable');
     const row = await db.first<{ expires_at: string; invalidated_at: string | null }>('SELECT expires_at, invalidated_at FROM integration_mock_credentials WHERE ref = ? AND provider = ?', [ref, this.definition.id]);
     if (!row || row.invalidated_at) return 'invalid';
     return Date.parse(row.expires_at) <= now.getTime() ? 'expired' : 'ok';
@@ -110,7 +124,7 @@ class MockProvider implements IntegrationProvider {
   }
 }
 
-const PROVIDERS: ReadonlyMap<IntegrationProviderId, IntegrationProvider> = new Map<IntegrationProviderId, IntegrationProvider>([
+const PROVIDERS: ReadonlyMap<IntegrationProviderId, MockProvider> = new Map<IntegrationProviderId, MockProvider>([
   ['mock_calendar', new MockProvider('mock_calendar', (_scope, now) => calendarRecords(now))],
   ['mock_notes', new MockProvider('mock_notes', () => notesRecords())],
 ]);
@@ -127,4 +141,10 @@ export function simulateStatement(provider: IntegrationProviderId, ref: string, 
   return condition === 'expire'
     ? { sql: 'UPDATE integration_mock_credentials SET expires_at = ? WHERE ref = ? AND provider = ?', params: [now.toISOString(), ref, provider] }
     : { sql: 'UPDATE integration_mock_credentials SET invalidated_at = COALESCE(invalidated_at, ?) WHERE ref = ? AND provider = ?', params: [now.toISOString(), ref, provider] };
+}
+
+/** Demonstration only: the stand-in service goes down or comes back. Real providers have no such switch. */
+export function simulateOutage(provider: IntegrationProviderId, down: boolean): void {
+  const p = PROVIDERS.get(provider);
+  if (p) p.outage = down;
 }

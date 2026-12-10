@@ -79,8 +79,8 @@ export async function buildBriefing(ctx: BriefingContext, options: { date?: stri
 
   // ---- imported records, per provider and scope ----
   for (const def of INTEGRATION_CATALOGUE) {
-    const conn = await db.first<{ status: 'connected' | 'expired' | 'error'; last_import_at: string | null }>(
-      "SELECT status, last_import_at FROM integration_connections WHERE user_id = ? AND provider = ? AND status <> 'disconnected' ORDER BY created_at DESC LIMIT 1",
+    const conn = await db.first<{ status: 'connected' | 'expired' | 'error'; last_import_at: string | null; failure_code: string | null; last_failure_at: string | null }>(
+      "SELECT status, last_import_at, failure_code, last_failure_at FROM integration_connections WHERE user_id = ? AND provider = ? AND status <> 'disconnected' ORDER BY created_at DESC LIMIT 1",
       [userId, def.id],
     );
     const status = conn?.status ?? 'disconnected';
@@ -99,6 +99,8 @@ export async function buildBriefing(ctx: BriefingContext, options: { date?: stri
       if (included) {
         if (status === 'expired') caution = 'The connection has expired: this may be out of date.';
         else if (status === 'error') caution = 'The service rejected the connection: this may be out of date.';
+        // R7: the provider could not be reached at the last attempt; what is shown is what was imported before.
+        else if (conn?.failure_code && conn.last_failure_at) caution = `The service could not be reached at ${conn.last_failure_at.slice(0, 16).replace('T', ' ')} UTC: this may be out of date.`;
         else if (!conn?.last_import_at) caution = 'Nothing has been imported from this source yet.';
         else if (now.getTime() - Date.parse(conn.last_import_at) > STALE_MS) caution = `Not imported since ${conn.last_import_at.slice(0, 16).replace('T', ' ')} UTC: this may be out of date.`;
       }

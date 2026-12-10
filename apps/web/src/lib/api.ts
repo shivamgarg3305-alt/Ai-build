@@ -65,6 +65,8 @@ import {
   notificationPreferencesResponseSchema,
   notificationsResponseSchema,
   type ImportResult,
+  type IntegrationAccessEntry,
+  integrationHistoryResponseSchema,
   type ImportedRecord,
   type IntegrationCapability,
   type IntegrationInfo,
@@ -511,7 +513,9 @@ export const connectIntegration = (id: string) => integrationCall(id, 'connect')
 export const reconnectIntegration = (id: string) => integrationCall(id, 'reconnect');
 export const disconnectIntegration = (id: string) => integrationCall(id, 'disconnect');
 export const checkIntegration = (id: string) => integrationCall(id, 'check');
-export const simulateIntegration = (id: string, condition: 'expire' | 'invalidate') => integrationCall(id, 'simulate', { condition });
+export const simulateIntegration = (id: string, condition: 'expire' | 'invalidate' | 'outage' | 'restore') => integrationCall(id, 'simulate', { condition });
+export const fetchIntegrationHistory = async (id: string, signal?: AbortSignal): Promise<IntegrationAccessEntry[]> =>
+  (await apiRequest(`/integrations/${provider(id)}/history`, { schema: integrationHistoryResponseSchema, signal })).history;
 export const setIntegrationGrant = (id: string, scope: string, capability: IntegrationCapability, state: 'enabled' | 'disabled'): Promise<void> =>
   apiRequest<void>(`/integrations/${provider(id)}/permissions`, { method: 'PUT', body: { scope, capability, state } });
 export const importIntegration = (id: string, scope: string): Promise<ImportResult> =>

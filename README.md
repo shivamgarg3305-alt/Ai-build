@@ -149,6 +149,12 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Requests no permissions (microphone, camera, notifications, call log, contacts and location removed explicitly); no backup or device transfer; never falls back to a WebView; release builds require an https origin.
   - Monochrome colours matching the web manifest; the launcher icon is the existing placeholder (D9).
   - Static guards in `scripts/check-android.test.mjs`. See [docs/ANDROID.md](docs/ANDROID.md).
+- **Connector foundation (R7; local test adapters only, no real account):**
+  - Each scope declares the record kind it yields; anything else an adapter returns is rejected and counted, repeats are counted once.
+  - Provider health is separate from credential state: an outage is recorded (migration 0029, audited), shown on the card and in the Today briefing, refuses imports with a retryable 503 and changes nothing else; the next success clears it.
+  - Revoking a permission or disconnecting stops access immediately, even during an import in progress.
+  - Access history per provider from the audit chain (`GET /integrations/:provider/history`), ids and counts only.
+  - Real connectors, OAuth and credential storage are **not built**. See [docs/INTEGRATIONS.md](docs/INTEGRATIONS.md).
 - **Daily briefing (F8; local mock integrations only):**
   - The Today page (`GET /briefing`) shows one local day from stored records only: imported mock calendar and notes items, EVIE's task sandbox, and life records and memories dated that day.
   - Each item shows its source and times; actions waiting and unread notifications are counted.
