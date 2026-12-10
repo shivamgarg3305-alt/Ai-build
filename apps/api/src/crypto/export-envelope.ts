@@ -1,6 +1,6 @@
 // F10.9: the encrypted export (docs/ENCRYPTION.md section 11, decision 9). The approved envelope:
 //
-//   { format: "evie-encrypted-export", formatVersion: 1, content: "evie-memory-export" | "evie-life-export",
+//   { format: "evie-encrypted-export", formatVersion: 1, content: "evie-memory-export" | "evie-life-export" | "evie-archive" (R4),
 //     kdf: "PBKDF2-SHA256", iterations: >= 600000, salt, nonce, ciphertext }      (salt, nonce, ciphertext: base64url)
 //
 // AES-256-GCM, its key derived from an EXPORT PASSPHRASE the owner chooses at export time with PBKDF2-SHA256 over a fresh
@@ -22,7 +22,9 @@ export const EXPORT_KDF = 'PBKDF2-SHA256';
 export const EXPORT_MIN_ITERATIONS = 600_000;
 /** An opener refuses more than this, so a crafted file cannot make it run for hours. */
 export const EXPORT_MAX_ITERATIONS = 10_000_000;
-export type ExportContent = 'evie-memory-export' | 'evie-life-export';
+export type ExportContent = 'evie-memory-export' | 'evie-life-export' | 'evie-archive';
+/** R4 (continuity): the whole archive (docs/ARCHIVE.md) travels in the same envelope as the memory and life exports. */
+export const EXPORT_CONTENTS: readonly ExportContent[] = ['evie-memory-export', 'evie-life-export', 'evie-archive'];
 
 export interface EncryptedExport {
   format: typeof EXPORT_FORMAT;
@@ -55,17 +57,31 @@ async function deriveKey(passphrase: string, salt: Uint8Array, iterations: numbe
 const sha256Hex = async (text: string) => Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text))), (b) => b.toString(16).padStart(2, '0')).join('');
 
 /** The text the inner checksum covers, exactly as the exporter computes it (memory/vault.ts, life/graph.ts). */
-const checksummed = (content: ExportContent, archive: Record<string, unknown>) =>
-  content === 'evie-memory-export' ? JSON.stringify(archive['memories']) : JSON.stringify({ entities: archive['entities'], links: archive['links'] });
+export const checksummed = (content: ExportContent, archive: Record<string, unknown>) =>
+  content === 'evie-memory-export'
+    ? JSON.stringify(archive['memories'])
+    : content === 'evie-life-export'
+      ? JSON.stringify({ entities: archive['entities'], links: archive['links'] })
+      : JSON.stringify({
+          memory: (archive['memory'] as Record<string, unknown> | undefined)?.['sha256'] ?? null,
+          life: (archive['life'] as Record<string, unknown> | undefined)?.['sha256'] ?? null,
+          conversations: archive['conversations'],
+          preferences: archive['preferences'],
+        });
 
 /** Verifies an inner archive: its type, its required parts and its SHA-256 over them. */
 export async function verifyArchive(content: ExportContent, archive: unknown): Promise<void> {
   if (!archive || typeof archive !== 'object') throw new ExportError('export_incomplete');
   const a = archive as Record<string, unknown>;
   if (a['format'] !== content || a['formatVersion'] !== 1) throw new ExportError('export_content_mismatch');
-  const parts = content === 'evie-memory-export' ? ['memories'] : ['entities', 'links'];
+  const parts = content === 'evie-memory-export' ? ['memories'] : content === 'evie-life-export' ? ['entities', 'links'] : ['conversations', 'preferences'];
   if (typeof a['ownerId'] !== 'string' || typeof a['exportedAt'] !== 'string' || typeof a['sha256'] !== 'string' || parts.some((p) => !Array.isArray(a[p]))) {
     throw new ExportError('export_incomplete');
+  }
+  // The whole archive holds the memory and life exports unchanged: each verifies on its own, then the outer checksum.
+  if (content === 'evie-archive') {
+    await verifyArchive('evie-memory-export', a['memory']);
+    await verifyArchive('evie-life-export', a['life']);
   }
   if ((await sha256Hex(checksummed(content, a))) !== a['sha256']) throw new ExportError('export_checksum_mismatch');
 }
@@ -92,7 +108,7 @@ export async function openExport(file: string | unknown, passphrase: string): Pr
   }
   if (!e || typeof e !== 'object') throw new ExportError('malformed_export');
   if (e['format'] !== EXPORT_FORMAT) throw new ExportError(typeof e['format'] === 'string' ? 'unsupported_export' : 'malformed_export');
-  if (e['formatVersion'] !== EXPORT_FORMAT_VERSION || e['kdf'] !== EXPORT_KDF || (e['content'] !== 'evie-memory-export' && e['content'] !== 'evie-life-export')) throw new ExportError('unsupported_export');
+  if (e['formatVersion'] !== EXPORT_FORMAT_VERSION || e['kdf'] !== EXPORT_KDF || !EXPORT_CONTENTS.includes(e['content'] as ExportContent)) throw new ExportError('unsupported_export');
   const iterations = e['iterations'];
   if (typeof iterations !== 'number' || !Number.isInteger(iterations) || iterations < EXPORT_MIN_ITERATIONS || iterations > EXPORT_MAX_ITERATIONS) throw new ExportError('weak_export_parameters');
   const salt = typeof e['salt'] === 'string' ? fromBase64Url(e['salt']) : null;
@@ -127,6 +143,15 @@ export function summarizeArchive(content: ExportContent, archive: Record<string,
     counts:
       content === 'evie-memory-export'
         ? { memories: list('memories').length, versions: versions('memories') }
-        : { entities: list('entities').length, versions: versions('entities'), links: list('links').length },
+        : content === 'evie-life-export'
+          ? { entities: list('entities').length, versions: versions('entities'), links: list('links').length }
+          : {
+              memories: ((archive['memory'] as { memories?: unknown[] } | undefined)?.memories ?? []).length,
+              lifeRecords: ((archive['life'] as { entities?: unknown[] } | undefined)?.entities ?? []).length,
+              links: ((archive['life'] as { links?: unknown[] } | undefined)?.links ?? []).length,
+              conversations: list('conversations').length,
+              messages: list('conversations').reduce((n, c) => n + (Array.isArray((c as { messages?: unknown[] }).messages) ? (c as { messages: unknown[] }).messages.length : 0), 0),
+              preferences: list('preferences').length,
+            },
   };
 }

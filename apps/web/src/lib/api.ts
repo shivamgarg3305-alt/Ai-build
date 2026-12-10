@@ -1,4 +1,7 @@
 import {
+  continuityStatusSchema,
+  type ContinuityStatus,
+  evieArchiveSchema,
   familyHistoryResponseSchema,
   familyLifeRecordResponseSchema,
   familyLifeRecordsResponseSchema,
@@ -117,6 +120,14 @@ export class ApiError extends Error {
 
 interface Parser<T> {
   safeParse(input: unknown): { success: true; data: T } | { success: false };
+}
+
+/**
+ * R4: validates a readable export but returns the server's document EXACTLY as received. Its SHA-256 checksums cover
+ * the JSON with the server's key order (docs/ARCHIVE.md), which a parsed copy (reordered, unknown keys dropped) breaks.
+ */
+function exactly<T>(schema: Parser<T>): Parser<T> {
+  return { safeParse: (input) => (schema.safeParse(input).success ? { success: true, data: input as T } : { success: false }) };
 }
 
 interface RequestOptions<T> {
@@ -418,7 +429,7 @@ export const exportMemories = async (passphrase: string): Promise<string> =>
   JSON.stringify(await apiRequest('/memories/export', { method: 'POST', body: { passphrase }, schema: encryptedExportSchema }), null, 2);
 /** F10.9: the readable export, only through the separate confirmed control. */
 export const exportMemoriesPlaintext = async (): Promise<string> =>
-  JSON.stringify(await apiRequest('/memories/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: memoryExportSchema }), null, 2);
+  JSON.stringify(await apiRequest('/memories/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: exactly(memoryExportSchema) }), null, 2);
 
 // ---- life: timeline and knowledge graph (F6) ---------------------------------------------------------------------
 const lifeId = (id: string) => encodeURIComponent(id);
@@ -476,7 +487,13 @@ export const deleteLifeLink = (id: string): Promise<void> => apiRequest<void>(`/
 export const exportLife = async (passphrase: string): Promise<string> =>
   JSON.stringify(await apiRequest('/life/export', { method: 'POST', body: { passphrase }, schema: encryptedExportSchema }), null, 2);
 export const exportLifePlaintext = async (): Promise<string> =>
-  JSON.stringify(await apiRequest('/life/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: lifeExportSchema }), null, 2);
+  JSON.stringify(await apiRequest('/life/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: exactly(lifeExportSchema) }), null, 2);
+
+// R4 (docs/ARCHIVE.md): the whole archive, encrypted by default; readable only with the typed confirmation.
+export const exportArchive = async (passphrase: string): Promise<string> =>
+  JSON.stringify(await apiRequest('/archive/export', { method: 'POST', body: { passphrase }, schema: encryptedExportSchema }), null, 2);
+export const exportArchivePlaintext = async (): Promise<string> =>
+  JSON.stringify(await apiRequest('/archive/export/plaintext', { method: 'POST', body: { confirmation: PLAINTEXT_EXPORT_CONFIRMATION }, schema: exactly(evieArchiveSchema) }), null, 2);
 
 // ---- integrations (F8: local mock providers only) ----------------------------------------------------------------
 const provider = (id: string) => encodeURIComponent(id);
@@ -544,3 +561,6 @@ export const fetchFamilyHistory = (signal?: AbortSignal) => apiRequest('/family/
 export const fetchFamilyMemories = (signal?: AbortSignal) => apiRequest('/family/memories', { schema: familyMemoriesResponseSchema, signal, auth: false });
 export const fetchFamilyLifeRecords = (signal?: AbortSignal) => apiRequest('/family/life/entities', { schema: familyLifeRecordsResponseSchema, signal, auth: false });
 export const fetchFamilyLifeRecord = (id: string, signal?: AbortSignal) => apiRequest(`/family/life/entities/${encodeURIComponent(id)}`, { schema: familyLifeRecordResponseSchema, signal, auth: false });
+
+// ---- R4 continuity and costs (owner) ----------------------------------------------------------------------------------
+export const fetchContinuityStatus = (signal?: AbortSignal): Promise<ContinuityStatus> => apiRequest('/continuity/status', { schema: continuityStatusSchema, signal });

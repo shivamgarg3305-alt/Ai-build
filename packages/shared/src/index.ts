@@ -981,7 +981,7 @@ export const plaintextExportRequestSchema = z.strictObject({ confirmation: z.lit
 export const encryptedExportSchema = z.object({
   format: z.literal('evie-encrypted-export'),
   formatVersion: z.literal(1),
-  content: z.enum(['evie-memory-export', 'evie-life-export']),
+  content: z.enum(['evie-memory-export', 'evie-life-export', 'evie-archive']),
   kdf: z.literal('PBKDF2-SHA256'),
   iterations: z.number().int().min(600_000),
   salt: z.string(),
@@ -1303,3 +1303,70 @@ export const familyMemberResponseSchema = z.object({ member: familyMemberSchema 
 export const familyMemoriesResponseSchema = z.object({ notice: z.string(), memories: z.array(familyMemorySchema) });
 export const familyLifeRecordsResponseSchema = z.object({ notice: z.string(), records: z.array(familyLifeRecordSchema) });
 export const familyLifeRecordResponseSchema = z.object({ notice: z.string(), record: familyLifeDetailSchema });
+
+// ---- Reliability and continuity: the whole-archive export (docs/ARCHIVE.md) -------------------------------------------
+/**
+ * evie-archive v1: everything the owner's lifetime archive holds, in one file, readable without EVIE: the memory export
+ * and the life export (each unchanged, with its own checksum), every conversation with its messages in order, and the
+ * owner's standing preferences. sha256 covers the two inner checksums plus conversations and preferences.
+ */
+export const archiveMessageSchema = z.object({
+  id: z.string(),
+  seq: z.number().int().positive(),
+  role: z.enum(['user', 'assistant', 'system', 'tool']),
+  content: z.string(),
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+});
+export const archiveConversationSchema = z.object({
+  id: z.string(),
+  title: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  archivedAt: z.string().nullable(),
+  messages: z.array(archiveMessageSchema),
+});
+export const archivePreferenceSchema = z.object({ id: z.string(), text: z.string(), createdAt: z.string() });
+export const evieArchiveSchema = z.object({
+  format: z.literal('evie-archive'),
+  formatVersion: z.literal(1),
+  exportedAt: z.string(),
+  ownerId: z.string(),
+  memory: memoryExportSchema,
+  life: lifeExportSchema,
+  conversations: z.array(archiveConversationSchema),
+  preferences: z.array(archivePreferenceSchema),
+  sha256: z.string(),
+});
+export type EvieArchive = z.infer<typeof evieArchiveSchema>;
+
+/** R4 (docs/CONTINUITY.md): what the owner needs to see about continuity and running costs. Counts, sizes and dates only. */
+export const continuityStatusSchema = z.object({
+  checkedAt: z.string(),
+  storage: z.object({
+    /** The database itself (pages in use), measured by the database. */
+    databaseBytes: z.number().int().nonnegative(),
+    /** Files on the host (database files including the write-ahead log, stored files, backups); null where not measurable. */
+    host: z.object({ databaseFilesBytes: z.number().int().nonnegative(), fileStorageBytes: z.number().int().nonnegative(), backupBytes: z.number().int().nonnegative() }).nullable(),
+    /** The free-tier storage figure the plan budgets against, and how much of it the database uses. */
+    budgetBytes: z.number().int().positive(),
+    usedPercent: z.number().nonnegative(),
+  }),
+  ai: z.object({
+    enabled: z.boolean(),
+    providerConfigured: z.boolean(),
+    today: z.object({ requests: z.number().int().nonnegative(), tokens: z.number().int().nonnegative() }),
+    last30Days: z.object({ requests: z.number().int().nonnegative(), tokens: z.number().int().nonnegative() }),
+    limits: z.object({ requestsPerDay: z.number().int().nonnegative(), tokensPerDay: z.number().int().nonnegative() }),
+  }),
+  /** No paid service is configured anywhere in EVIE: what is reported is usage against free limits, never a price. */
+  paidServices: z.array(z.string()),
+  backups: z.object({
+    configured: z.boolean(),
+    complete: z.number().int().nonnegative(),
+    lastBackupAt: z.string().nullable(),
+  }),
+  archive: z.object({ lastExportAt: z.string().nullable(), lastImportAt: z.string().nullable(), lastRestoreAt: z.string().nullable() }),
+  warnings: z.array(z.object({ code: z.string(), message: z.string() })),
+});
+export type ContinuityStatus = z.infer<typeof continuityStatusSchema>;

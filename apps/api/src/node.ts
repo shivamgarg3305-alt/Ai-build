@@ -17,6 +17,7 @@ import { createLogger } from './logger';
 import type { Services } from './services';
 import { nodeStaticAssets } from './static/node-assets';
 import { LocalFsStorage } from './storage/local';
+import { hostUsageProbe } from './continuity/host-usage';
 
 loadDotEnv();
 
@@ -103,6 +104,7 @@ const services: Services = {
   logger,
   db,
   storage: new LocalFsStorage(config.storageDir),
+  hostUsage: hostUsageProbe(config),
   ai: aiRegistry,
   jobs,
   // The socket address reported by Node, never a client-supplied forwarding header.

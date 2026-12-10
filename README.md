@@ -2,7 +2,7 @@
 
 PAPPU is a long-term, professional personal AI assistant: one permanent identity, one lifelong conversation, and (eventually) memory, voice, an avatar and carefully permissioned actions, all running at ₹0 on free and open-source infrastructure where practical.
 
-**Status: early foundation.** This repository contains the technical foundation: a web app, a versioned API, a database layer, single-owner authentication, the assistant's six-layer identity and instruction system, and an AI provider integration that is **switched off**. Most PAPPU capabilities are planned, not built. See [Implemented vs planned](#implemented-vs-planned) before relying on anything.
+**Status: early foundation.** This repository contains the technical foundation: a web app, a versioned API, a database layer, single-owner authentication, the assistant's six-layer identity and instruction system, and an AI provider integration that is **switched off**. Everything is tested locally with synthetic data only; live AI, hosting and real integrations remain blocked on owner decisions. See [Implemented vs planned](#implemented-vs-planned) and the phase status in [docs/MAIN_PLAN.md](docs/MAIN_PLAN.md) before relying on anything.
 
 > Naming: the product is PAPPU. Internal package names (`@assistant/api`, `@assistant/web`, `@assistant/shared`) and some code identifiers still say "assistant"; renaming them is deliberately out of scope for the current stage. The assistant's identity text does not yet contain the name PAPPU; that is a planned, versioned identity change (see docs/IDENTITY.md for how such changes are made).
 
@@ -144,6 +144,17 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
   - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
   - See [docs/FAMILY.md](docs/FAMILY.md).
+- **Reliability and continuity (R4, Main Plan F11; synthetic data only):**
+  - **Whole-archive export** (Settings → Whole archive): memories, life records and links, conversations and preferences in one passphrase-encrypted file, readable without EVIE ([docs/ARCHIVE.md](docs/ARCHIVE.md), `scripts/read-evie-archive.mjs`).
+  - **Restore onto a new host from the export alone** (`npm run continuity:archive -w @assistant/api -- import`): atomic, through the database's own rules, encrypted under the new host's keys. Export, import, export gives identical records.
+  - **Drills, recorded** (`npm run continuity:drills -w @assistant/api`, `docs/drills/`):
+    - a new host from the backup sets alone, with the recovery key;
+    - a new host from the export alone;
+    - the AI provider swapped, then removed, with the archive intact.
+  - **Continuity and costs** (Settings): storage against the free-tier budget, AI use against its limits, the last backup, export, import and restore, and warnings. No paid service is used.
+  - **Emergency recovery runbook** (RUNBOOKS.md runbook 9).
+  - **Not done:** a restore onto a different hosting provider (gate H), or a swap to a real different AI provider (gate G-AI).
+  - See [docs/CONTINUITY.md](docs/CONTINUITY.md).
 - **Life understanding (F6):**
   - A chronological timeline of the owner's life: people, places, events, experiences, projects, goals, milestones, decisions, preferences and beliefs, plus dated memories.
   - When something happened is kept separate from when it was recorded. Approximate dates stay approximate, and unknown dates are never invented.
@@ -166,7 +177,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Devices pull exactly what is new (`?after=<seq>`); the web client syncs on focus and every 30 s and shows its sync state.
   - Duplicate-safe retries: a request id makes a retried send replay the stored reply instead of storing it twice, and an interrupted request is recovered.
   - Deletion needs re-authentication.
-  - No cloud sync service; encryption at rest is designed but not implemented (decisions needed).
+  - No cloud sync service. Encryption at rest is built (F10; exercised on synthetic data only, production key storage undecided).
   - See [docs/CONVERSATIONS.md](docs/CONVERSATIONS.md) and [docs/ENCRYPTION.md](docs/ENCRYPTION.md).
 - **Digital operator and controlled actions (F9, local synthetic executors only):**
   - Tasks: EVIE understands a request (deterministically; no AI), states the outcome, breaks it into separate retrieve, analyse, prepare, approve and execute steps, names the permissions each needs, and prepares a structured action with an explanation: what, why, where, exactly what changes, whether it is reversible, and the risks.
@@ -207,12 +218,10 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 
 ### Not implemented (planned; do not rely on these)
 
-- **Saved conversations:** the conversation lives in the browser and is lost on reload. The lifelong archive is planned.
-- Long-term memory and personal understanding; the Memory and Tasks screens are empty states.
 - Live AI use (blocked until the provider's terms, age/access requirements and privacy implications are resolved), streaming replies.
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
 - Attachments and document ingestion, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
-- Background jobs, reminders, push notifications (F8 notifications are in-app only); backup tooling.
+- Background jobs, reminders, push notifications (F8 notifications are in-app only).
 - Recording of any kind (disabled; see docs/RECORDING.md).
 - Family legacy posthumous release (deferred by owner decision D-F3): no executor, no death or incapacity detection, no automatic release.
 - Passkeys (deferred).
@@ -231,7 +240,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 4. **Owner bootstrap needs the setup token:** registration requires `BOOTSTRAP_TOKEN` and binds the single owner permanently (`owner_binding`); losing the token before registering means setting a new one on the server.
 5. **Expired or idle sessions** are deleted when presented and hidden from the device list, but there is no scheduled cleanup yet; jobs are not durable; only local file storage exists. Device labels are self-reported by the browser and are for recognition only.
 6. **The UI follows the strict black-and-white design rule** (docs/DESIGN.md), except the coloured placeholder `apps/web/public/icon.svg`: the approved PAPPU logo is not in the repository yet.
-7. **PWA is partial** (no service worker, no PNG icons), and the UI has not been verified on real devices.
+7. **The PWA has no offline reading** (by design nothing private is cached on a device), and the UI has not been verified on real devices.
 8. **`node:sqlite` is experimental** in Node 22.
 9. **Re-authentication is a password re-entry** for sensitive operations (10-minute window). There is no second factor until passkeys (deferred). A dead session cookie is left in the browser (it authenticates nothing) until the next sign-in replaces it. The web app has no password-change screen yet; password change is available through the API only.
 10. **The secret scanner** checks the current files Git would commit, not past Git history, and only catches the credential formats it knows.

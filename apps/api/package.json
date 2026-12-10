@@ -20,7 +20,9 @@
     "security:backup": "tsx src/security/backup-cli.ts",
     "security:schema-migrate": "tsx src/security/schema-migrate-cli.ts",
     "security:preflight": "tsx src/security/preflight-cli.ts",
-    "security:commit": "tsx src/security/commit-cli.ts"
+    "security:commit": "tsx src/security/commit-cli.ts",
+    "continuity:archive": "tsx src/continuity/archive-cli.ts",
+    "continuity:drills": "node scripts/continuity-drills.mjs"
   },
   "dependencies": {
     "@assistant/shared": "*",

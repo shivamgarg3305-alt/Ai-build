@@ -139,7 +139,8 @@ Tasks shows "Needs your check" when EVIE cannot tell whether an action happened 
 
   It asks for the passphrase (hidden) and confirms the file opens, is complete and unaltered (counts only, no content). It needs no EVIE server or key.
 - **Readable export:** "Export without encryption" produces a readable `…-PLAINTEXT.json`. Anyone with that file can read everything in it. Use it only deliberately, and delete it when done.
-- **Restoring:** importing an export back into EVIE is **not built yet**. An export is a verified, readable-with-the-passphrase archive, not yet a restore path.
+- **Whole archive (R4):** Settings → "Whole archive" exports everything in one file: memories, life records, conversations and preferences ([ARCHIVE.md](ARCHIVE.md)).
+- **Restoring an export:** onto a **new** installation only, with `npm run continuity:archive -w @assistant/api -- import <file>` (runbook 9, path B). It cannot merge into an installation that already holds data.
 
 1. Stop the server. Copy the current database aside (evidence) before replacing anything.
 2. Restore the backup file to `DATABASE_PATH`. Keep the **same key configuration** (every audit key version that signed the backup must be listed). Run `npm run db:migrate` (it applies only missing migrations, never rewrites).
@@ -219,4 +220,76 @@ Setup (once): set `BACKUP_KEYS=b1:<base64url of 32 random bytes>` (its own secre
 - **Audit log failing:** only with `--audit-failure-recovery` and `RESTORE DESPITE AUDIT FAILURE`; the failing database is kept as evidence and the restore is recorded as such.
 - **Server wrapping key or backup key lost:** add `--with-recovery-key` and type the offline recovery key (hidden).
 - **Interrupted:** `-- restore-recover` (type `RECOVER INTERRUPTED RESTORE`); the server cannot start until it succeeds.
+- **Family access:** every family session ends, and every family member needs a new setup code from you (Settings → Family access). A revocation made after the backup therefore stays in force.
 
+
+## 9. Emergency recovery: the host is lost, or must be replaced [host; synthetic data only until hosting is decided]
+
+Use this when the machine, its disk or the hosting account is gone or untrustworthy, or you are moving EVIE to another host. Each path is drilled end to end on synthetic data (`npm run continuity:drills -w @assistant/api`, records in `docs/drills/`).
+
+**What to keep OFF the host, always, so that this runbook is possible:**
+
+- **The offline recovery key (paper).** It alone recovers every content key and opens every backup.
+- **Copies of the backup directories** (`BACKUP_DIR` and `JOURNAL_BACKUP_DIR`) on offline media, refreshed after every backup.
+- **An encrypted whole-archive export** (Settings → Whole archive) and **its passphrase**, kept apart from each other.
+- **The secret configuration:** `AUDIT_KEYS` and `DELETION_JOURNAL_KEYS` (every version that signed a backup). Also keep `BACKUP_KEYS` and `CONTENT_WRAP_KEYS`; if those are lost, the recovery key replaces them.
+- **Your password as it was at the time of the backup** (path A signs in with it).
+
+**First, choose the path:**
+
+| You have | Use | You get back | You lose |
+| --- | --- | --- | --- |
+| A backup set (and its journal set) | **A. Restore from backup** | Everything as at the backup: account, settings, audit history, every record; deletions after the backup are re-applied | Everything written after the backup. Sessions, devices and family access must be set up again. |
+| Only an archive export and its passphrase | **B. Import the archive** | Every live memory, life record (with history), link, conversation and preference, as at the export | The account settings, audit history, integrations, actions and family accounts (set them up again); everything after the export |
+| Neither | Nothing can be recovered. | | |
+
+**A. A new host from the backup sets alone**
+
+1. Install EVIE on the new host (README, "Setup from a fresh clone"). Do **not** register an owner.
+2. Configure it: `AUDIT_KEYS` and `DELETION_JOURNAL_KEYS` as before; `BACKUP_DIR` and `JOURNAL_BACKUP_DIR` pointing at the copied backup directories; a new `CONTENT_WRAP_KEYS`; and `BACKUP_KEYS` if you still have it.
+3. `npm run security:backup -w @assistant/api -- list` and pick the newest complete set, then `-- verify <id>` (and `--journal`).
+4. `-- restore <id> --journal-backup <journal id> --with-recovery-key` (type the recovery key, then `RESTORE DATABASE FROM BACKUP`). Add `--journal-gap` only if the journal set is older than the database set.
+5. Start the server and sign in with the password from the time of the backup. Then:
+   - generate new recovery codes;
+   - issue family setup codes again if needed;
+   - set up `security:backup -- key-setup` for the new `BACKUP_KEYS`, and take a fresh backup.
+6. Check Settings → Security (audit log verified) and Settings → Continuity and costs.
+
+**B. A new host from an archive export alone**
+
+1. Install EVIE on the new host and **register the owner** (any password; this is a new account).
+2. Optionally set up encryption at rest first (runbook 8c). The import encrypts under whatever this host uses.
+3. Stop the server. Check the file:
+
+   ```bash
+   npm run continuity:archive -w @assistant/api -- verify <file>
+   ```
+
+   It asks for the export passphrase and shows counts only.
+4. Import it:
+
+   ```bash
+   npm run continuity:archive -w @assistant/api -- import <file>
+   ```
+
+   - It asks for the owner password, then `IMPORT ARCHIVE INTO THIS NEW HOST`.
+   - It is refused if the host already holds any memory, life record, link, conversation or preference.
+   - It is one atomic step: refused or interrupted, nothing is written. Run it again.
+5. Start the server, sign in, and check Memory, Life and the conversations. Then set up backups (runbook 8d), recovery codes and family access again.
+6. Deleted records are not in the archive; nothing to re-apply.
+
+**C. The AI provider is unavailable, or is being replaced**
+
+- **Nothing in the archive depends on the AI provider.** Conversations, memories and life records stay readable, searchable and exportable with AI off. A send is refused with a clear message, and nothing is stored for it. This is drilled: `apps/api/test/r4-drills.test.ts`.
+- **To switch provider:** a different provider needs its own adapter behind the provider interface (`apps/api/src/ai/types.ts`) and an approved provider decision (gate G-AI). Restart with the new provider; the next reply uses the stored history as context.
+- **To turn AI off:** set `AI_ENABLED=false` and restart, or use the emergency switch (runbook 6).
+
+**D. Costs**
+
+- EVIE uses no paid service.
+- Settings → Continuity and costs shows:
+  - the database size against the 500 MB free-tier planning figure;
+  - AI requests and tokens against the configured daily limits;
+  - the latest backup, export, import and restore;
+  - warnings, from 80% of a budget and when the last backup is older than 7 days.
+- If storage nears the budget, export the archive and back up before anything else.

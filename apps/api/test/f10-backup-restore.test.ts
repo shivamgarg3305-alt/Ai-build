@@ -1,7 +1,7 @@
 // F10.11: encrypted backup and restore. Synthetic data only; Linux file operations in temporary directories; no
 // network. Synthetic content carries ZQXSECRET so the no-content scans can prove nothing personal reaches manifests,
 // inventories, key files, command output or audit entries.
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FAMILY_COOKIE } from '@assistant/shared';
@@ -453,6 +453,42 @@ describe('F10.11 restore', () => {
     const restored = await app.db.first<{ metadata: string }>("SELECT metadata FROM audit_logs WHERE event = 'database.restored'");
     expect(JSON.parse(restored!.metadata)).toMatchObject({ keyedHashesCaughtUp: 1 });
     expect((await verifyAuditChain(app.db, app.services.config.auditKeys)).status).toBe('verified');
+  });
+
+  it('R4 drill: the whole host is lost; a NEW host is restored from the backup sets alone with the offline recovery key', async () => {
+    const w = await world({ encrypt: true });
+    const kept = await w.memory('kept through the host loss');
+    const b = await createBackup(w.env());
+    await w.stop();
+    // The new host: an empty machine. Only the two backup sets are copied over; the database, the journal, the server
+    // wrapping key and the backup key are all gone. What remains is the offline recovery key and the audit and journal
+    // key configuration (secrets kept off-host, RUNBOOKS.md runbook 9).
+    const root = mkdtempSync(join(tmpdir(), 'evie-new-host-'));
+    temps.push(root);
+    const nb = { dir: join(root, 'backups', 'db'), journalDir: join(root, 'backups', 'journal') };
+    for (const [from, to] of [[w.config.backup.dir!, nb.dir], [w.config.backup.journalDir!, nb.journalDir]] as const) cpSync(from, to, { recursive: true });
+    const ndb = join(root, 'data', 'primary.db');
+    const njp = join(root, 'journal', 'deletion-journal.db');
+    mkdirSync(join(root, 'data'), { recursive: true });
+    mkdirSync(join(root, 'journal'), { recursive: true });
+    const newWrap = [{ id: 'w2', secret: b64() }];
+    const fresh = { config: { databasePath: ndb, storageDir: join(root, 'storage'), contentWrapKeys: newWrap, deletionJournal: { keys: [J1], path: njp }, backup: { keys: [], dir: nb.dir, journalDir: nb.journalDir } } };
+    mkdirSync(join(root, 'storage'), { recursive: true });
+    await refusedWith(restoreBackup(w.env(fresh), { backupId: b.primary.id }), 'backup_key_missing');
+    const r = await restoreBackup(w.env(fresh), { backupId: b.primary.id, journalBackupId: b.journal.id, recoveryKey: w.rk });
+    expect(r).toMatchObject({ mode: 'live_database_missing', journalSource: 'backup', keysRecoveredWithRecoveryKey: true, encryption: 'verified', gate: null });
+    expect(existsSync(ndb) && existsSync(njp)).toBe(true);
+    // The new host runs: sign in with the backup-time password; encrypted records read under the NEW wrapping key.
+    const journal = (await openNodeJournal({ deletionJournal: { keys: [J1], path: njp } }))!;
+    const app = createTestApp({ dbPath: ndb, migrate: false, env: { CONTENT_WRAP_KEYS: newWrap.map((k) => `${k.id}:${k.secret}`).join(',') }, overrides: { now: w.clock.now, deletionJournal: journal } });
+    const res = await app.app.request('/api/v1/auth/login', { method: 'POST', headers: { 'content-type': 'application/json', ...CSRF_HEADERS }, body: JSON.stringify({ email: 'owner@example.test', password: PASSWORD }) });
+    expect(res.status).toBe(200);
+    const memories = await (await client(app.app, sessionTokenOf(res)!)('GET', '/memories')).json() as { memories: { id: string; content: string }[] };
+    expect(memories.memories.map((m) => m.id)).toContain(kept);
+    expect(JSON.stringify(memories)).toContain('kept through the host loss');
+    expect((await verifyAuditChain(app.db, app.services.config.auditKeys)).status).toBe('verified');
+    await app.db.close();
+    await (journal.db as SqliteDatabase).close();
   });
 
   it('a lost backup key: refused; the recovery key opens the backup and the restore completes', async () => {

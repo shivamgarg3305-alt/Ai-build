@@ -4,7 +4,8 @@
 // content type, the export time and counts only: never any content. It writes nothing.
 //
 // The passphrase is typed hidden, so this must run in an interactive terminal (it refuses redirected input).
-// This is a verification, not a restore: importing an archive back into EVIE is a later stage (ENCRYPTION.md section 14).
+// This is a verification, not a restore. A whole archive (evie-archive) is restored onto a NEW host with
+// `npm run continuity:archive -w @assistant/api -- import <file>` (docs/CONTINUITY.md, RUNBOOKS.md runbook 9).
 import { readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { ExportError, openExport, summarizeArchive } from '../crypto/export-envelope';

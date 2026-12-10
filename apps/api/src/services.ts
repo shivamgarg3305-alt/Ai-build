@@ -30,6 +30,8 @@ export interface Services {
   staticAssets?: (request: Request) => Promise<Response>;
   /** The deletion journal (docs/ENCRYPTION.md section 12). Absent or null: unavailable, so deletion is refused. */
   deletionJournal?: DeletionJournal | null;
+  /** R4: the host's probe for continuity status (Node: file sizes and backup sets). Absent: not measurable here. */
+  hostUsage?: () => Promise<import('./continuity/status').HostUsage>;
   /** Clock for authentication decisions (tests substitute it to move time). Defaults to the system clock. */
   now?: () => Date;
 }

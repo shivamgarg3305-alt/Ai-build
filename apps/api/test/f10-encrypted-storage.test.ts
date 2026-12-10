@@ -585,7 +585,8 @@ describe('F10.5 plaintext safety, rollback and leakage', () => {
     // F10.7: the keyed lookup hashes are written by exactly the three paths that maintain them (never selected or returned:
     // see the F10.7 leakage tests); the deferred ones by none.
     // F10.12: plus the deletion-journal evidence, which groups tombstones by the keyed external id (never returned).
-    expect(grep('email_lookup|(subject|attribute|content|external_id)_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/auth/users.ts', 'src/integrations/service.ts', 'src/journal/evidence.ts', 'src/memory/vault.ts']);
+    // R4: plus the archive import, which writes the memory hashes through the sealer exactly as vault.ts does (never reads them).
+    expect(grep('email_lookup|(subject|attribute|content|external_id)_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/auth/users.ts', 'src/continuity/archive.ts', 'src/integrations/service.ts', 'src/journal/evidence.ts', 'src/memory/vault.ts']);
     // F10.12: the approval binding and the idempotency hash, each by its one maintaining path (never returned).
     expect(grep('payload_mac|request_mac').filter((f) => !f.startsWith('src/crypto/')).sort()).toEqual(['src/assistant/exchange-requests.ts', 'src/control/actions.ts']);
     expect(grep('decryptField|readEncryptedField').filter((f) => !f.startsWith('src/crypto/'))).toEqual([]);
