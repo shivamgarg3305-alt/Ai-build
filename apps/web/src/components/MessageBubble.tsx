@@ -9,6 +9,7 @@ export function sourcesText(s: ReplySources | undefined): string | null {
     s.memories.length ? plural(s.memories.length, 'memory', 'memories') : null,
     s.lifeRecords.length ? plural(s.lifeRecords.length, 'life record', 'life records') : null,
     s.conversations.length ? plural(s.conversations.length, 'message from an earlier conversation', 'messages from earlier conversations') : null,
+    s.library?.length ? plural(s.library.length, 'library excerpt', 'library excerpts') : null,
   ].filter(Boolean);
   return parts.length ? `Drew on ${parts.join(', ')}. EVIE can still be wrong about them.` : null;
 }

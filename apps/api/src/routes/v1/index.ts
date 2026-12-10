@@ -9,6 +9,7 @@ import { authRoutes } from './auth';
 import { familyMemberRoutes, familyRoutes } from './family';
 import { healthRoutes } from './health';
 import { integrationRoutes } from './integrations';
+import { libraryRoutes } from './library';
 import { lifeRoutes } from './life';
 import { memoryRoutes } from './memory';
 import { notificationRoutes } from './notifications';
@@ -25,6 +26,7 @@ export function v1Routes(services: Services) {
   routes.route('/security', securityRoutes(services));
   routes.route('/memories', memoryRoutes(services));
   routes.route('/life', lifeRoutes(services));
+  routes.route('/library', libraryRoutes(services));
   routes.route('/integrations', integrationRoutes(services));
   routes.route('/notifications', notificationRoutes(services));
   routes.route('/operator', operatorRoutes(services));

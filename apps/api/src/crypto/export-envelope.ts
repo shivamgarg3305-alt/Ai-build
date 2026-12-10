@@ -67,6 +67,8 @@ export const checksummed = (content: ExportContent, archive: Record<string, unkn
           life: (archive['life'] as Record<string, unknown> | undefined)?.['sha256'] ?? null,
           conversations: archive['conversations'],
           preferences: archive['preferences'],
+          // F6: the library is covered when present (archives from before F6 have none and verify unchanged).
+          ...(archive['library'] !== undefined ? { library: archive['library'] } : {}),
         });
 
 /** Verifies an inner archive: its type, its required parts and its SHA-256 over them. */
@@ -152,6 +154,7 @@ export function summarizeArchive(content: ExportContent, archive: Record<string,
               conversations: list('conversations').length,
               messages: list('conversations').reduce((n, c) => n + (Array.isArray((c as { messages?: unknown[] }).messages) ? (c as { messages: unknown[] }).messages.length : 0), 0),
               preferences: list('preferences').length,
+              libraryItems: list('library').length,
             },
   };
 }

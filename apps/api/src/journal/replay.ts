@@ -17,6 +17,7 @@ import { deleteConversation } from '../assistant/conversations';
 import { removePreference } from '../assistant/store';
 import { deleteProviderRecords, deleteRecord } from '../integrations/service';
 import { deleteEntity, deleteLink } from '../life/graph';
+import { deleteItem } from '../library/library';
 import { deleteMemory, rejectCandidate } from '../memory/vault';
 import { verifyAuditChain } from '../auth/audit';
 import { isCommitmentMarker, journalIntegrityFailed, replayHandle, type DeletionJournal, type JournalEntry, type JournalFailureCode } from './deletion-journal';
@@ -130,6 +131,13 @@ async function applyOne(target: ReplayTarget, db: Database, e: JournalEntry): Pr
       return (await deleteConversation(db, e.owner_id, e.record_id, now)) ? 'applied' : 'not_present';
     case 'preference':
       return (await removePreference(db, e.owner_id, e.record_id, now)) ? 'applied' : 'not_present';
+    case 'library_item': {
+      const status = await statusOf(db, 'library_items', e.record_id, e.owner_id);
+      if (status === undefined) return 'not_present';
+      if (status === 'deleted') return 'already_applied';
+      await deleteItem(ctx, e.record_id);
+      return 'applied';
+    }
     default:
       throw Object.assign(new Error('not a deletion'), { code: 'not_a_deletion' });
   }

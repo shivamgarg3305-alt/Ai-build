@@ -332,6 +332,8 @@ export const replySourcesSchema = z.object({
   memories: z.array(z.string()),
   lifeRecords: z.array(z.string()),
   conversations: z.array(z.object({ conversationId: z.string(), messageId: z.string(), seq: z.number().int().positive() })),
+  /** F6: knowledge-library parts (item, version, part). Absent on replies stored before F6. */
+  library: z.array(z.object({ itemId: z.string(), version: z.number().int().positive(), part: z.number().int().positive() })).optional(),
 });
 export type ReplySources = z.infer<typeof replySourcesSchema>;
 
@@ -1352,6 +1354,8 @@ export const evieArchiveSchema = z.object({
   life: lifeExportSchema,
   conversations: z.array(archiveConversationSchema),
   preferences: z.array(archivePreferenceSchema),
+  /** F6: the knowledge library (notes and documents with every version). Optional: archives made before F6 have none. */
+  library: z.array(z.lazy(() => archiveLibraryItemSchema)).optional(),
   sha256: z.string(),
 });
 export type EvieArchive = z.infer<typeof evieArchiveSchema>;
@@ -1403,3 +1407,56 @@ export const messageSearchResponseSchema = z.object({
   limited: z.boolean(),
 });
 export type MessageSearchResponse = z.infer<typeof messageSearchResponseSchema>;
+
+// ---- F6: the knowledge library (docs/LIBRARY.md) ----------------------------------------------------------------------
+export const LIBRARY_KINDS = ['note', 'document'] as const;
+export const libraryItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(LIBRARY_KINDS),
+  title: z.string(),
+  mediaType: z.enum(['text/plain', 'text/markdown']),
+  version: z.number().int().positive(),
+  sizeBytes: z.number().int().nonnegative(),
+  /** How many parts the current text has (every excerpt cites one). */
+  parts: z.number().int().nonnegative(),
+  /** For an imported document: the original file name. */
+  sourceName: z.string().nullable(),
+  excludedFromRetrieval: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type LibraryItemInfo = z.infer<typeof libraryItemSchema>;
+export const libraryItemDetailSchema = libraryItemSchema.extend({
+  content: z.string(),
+  partList: z.array(z.object({ n: z.number().int().positive(), startLine: z.number().int().positive(), endLine: z.number().int().positive(), chars: z.number().int().nonnegative() })),
+  versions: z.array(z.object({ version: z.number().int().positive(), change: z.enum(['created', 'imported', 'corrected']), sizeBytes: z.number().int().nonnegative(), recordedAt: z.string() })),
+});
+export type LibraryItemDetail = z.infer<typeof libraryItemDetailSchema>;
+export const librarySearchHitSchema = z.object({
+  itemId: z.string(),
+  kind: z.enum(LIBRARY_KINDS),
+  title: z.string(),
+  version: z.number().int().positive(),
+  part: z.number().int().positive(),
+  startLine: z.number().int().positive(),
+  endLine: z.number().int().positive(),
+  snippet: z.string(),
+});
+export type LibrarySearchHit = z.infer<typeof librarySearchHitSchema>;
+export const libraryListResponseSchema = z.object({ items: z.array(libraryItemSchema), hits: z.array(librarySearchHitSchema).optional(), limited: z.boolean().optional() });
+export const libraryItemResponseSchema = z.object({ item: libraryItemDetailSchema });
+export const createNoteRequestSchema = z.strictObject({ title: z.string().trim().min(1).max(200), content: z.string().min(1).max(1_100_000) });
+export const importDocumentRequestSchema = z.strictObject({ fileName: z.string().trim().min(1).max(200), content: z.string().min(1).max(1_100_000), title: z.string().trim().min(1).max(200).optional() });
+export const renameLibraryItemRequestSchema = z.strictObject({ title: z.string().trim().min(1).max(200) });
+export const correctLibraryItemRequestSchema = z.strictObject({ content: z.string().min(1).max(1_100_000), expectedVersion: z.number().int().positive().optional() });
+export const proposeFromLibraryRequestSchema = z.strictObject({ part: z.number().int().positive(), excerpt: z.string().trim().min(1).max(2000), category: z.enum(MEMORY_CATEGORIES) });
+export const archiveLibraryItemSchema = z.object({
+  id: z.string(),
+  kind: z.enum(LIBRARY_KINDS),
+  title: z.string(),
+  mediaType: z.enum(['text/plain', 'text/markdown']),
+  excludedFromRetrieval: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  versions: z.array(z.object({ version: z.number().int().positive(), change: z.enum(['created', 'imported', 'corrected']), content: z.string(), sourceName: z.string().nullable(), sizeBytes: z.number().int().nonnegative(), recordedAt: z.string() })),
+});

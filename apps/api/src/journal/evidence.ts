@@ -137,6 +137,15 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
     out.conflicts.push({ kind: 'life_entity', code: (await db.first('SELECT id FROM life_entities WHERE id = ?', [a.entity_id])) ? 'audit_names_live_record' : 'tombstone_missing' });
   }
 
+  // ---- F6 knowledge-library items (tombstones) ----
+  const libraryItems = await db.all<{ id: string; erased_at: string }>("SELECT id, erased_at FROM library_items WHERE user_id = ? AND status = 'deleted'", [ownerId]).catch(() => []);
+  const libraryTomb = new Set(libraryItems.map((i) => i.id));
+  for (const i of libraryItems) classifyTombstone('library_item', i.id, i.erased_at, 'library.item_deleted', 'library_item');
+  for (const a of audits.filter((x) => x.event === 'library.item_deleted')) {
+    if (libraryTomb.has(a.entity_id ?? '')) continue;
+    out.conflicts.push({ kind: 'library_item', code: (await db.first('SELECT id FROM library_items WHERE id = ?', [a.entity_id]).catch(() => null)) ? 'audit_names_live_record' : 'tombstone_missing' });
+  }
+
   // ---- life links (direct, or erased with a deleted entity or memory: same time as the parent's audit entry) ----
   const links = await db.all<{ id: string; from_kind: string; from_id: string; to_kind: string; to_id: string; updated_at: string }>(
     "SELECT id, from_kind, from_id, to_kind, to_id, updated_at FROM life_links WHERE user_id = ? AND status = 'deleted'",
@@ -360,5 +369,7 @@ async function priorAgrees(db: Database, kind: JournalKind, e: JournalEntry): Pr
       return (await db.first('SELECT id FROM conversations WHERE id = ?', [e.record_id])) ? 'conflict' : 'ok';
     case 'preference':
       return (await db.first('SELECT id FROM user_preferences WHERE id = ?', [e.record_id])) ? 'conflict' : 'ok';
+    case 'library_item':
+      return (await status('library_items')) === 'deleted' ? 'ok' : 'conflict';
   }
 }

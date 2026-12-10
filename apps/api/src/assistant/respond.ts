@@ -19,6 +19,8 @@ import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, requ
 import { screenInstruction } from './guard';
 import { captureFromMessage, retrieveForMessage } from '../memory/capture';
 import { CONVERSATION_NOTE, recallConversations } from './conversation-recall';
+import { LIBRARY_NOTE, recallLibrary } from '../library/library';
+import { ownWords, tokens } from '../memory/capture';
 import { buildAiRequest } from './pipeline';
 import { loadAssembly } from './service';
 
@@ -231,7 +233,18 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
     if (notes[0] === NO_MEMORY_NOTE) notes[0] = MEMORY_NOTE;
     notes.push(CONVERSATION_NOTE, ...earlier.lines);
   }
-  const sources = { memories: [...memory.memoryIds, ...memory.historyIds], lifeRecords: memory.lifeIds, conversations: earlier.sources.map(({ conversationId: c, messageId, seq }) => ({ conversationId: c, messageId, seq })) };
+  // F6: knowledge-library excerpts (notes and imported documents), only with the owner's 'read' permission on 'files'.
+  const library = await recallLibrary(db, userId, tokens(ownWords(input.message)));
+  if (library.lines.length > 0) {
+    if (notes[0] === NO_MEMORY_NOTE) notes[0] = MEMORY_NOTE;
+    notes.push(LIBRARY_NOTE, ...library.lines);
+  }
+  const sources = {
+    memories: [...memory.memoryIds, ...memory.historyIds],
+    lifeRecords: memory.lifeIds,
+    conversations: earlier.sources.map(({ conversationId: c, messageId, seq }) => ({ conversationId: c, messageId, seq })),
+    library: library.sources,
+  };
 
   // 2. The Phase 2 instruction: identity, constitution, personality, preferences, session, task.
   const assembly = await loadAssembly(db, userId, {

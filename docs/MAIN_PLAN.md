@@ -10,7 +10,7 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 | **F3 Identity and intelligence** | Built (identity, evidence labelling, evaluation suite with a fake provider) | **Gate G-AI** (D0/D1): no live AI until a provider and privacy decision. The approved logo (D9) has not been supplied. |
 | **F4 Permanent conversation and sync** | Built (stored conversations, sequence sync, idempotent retries; search and context from earlier conversations added in R5) | **Streaming** not built (needs a provider, gate G-AI). **Gate H** (host choice and cloud feasibility test) before real data. |
 | **F5 Lifetime memory vault and data rights** | Built (provenance, corrections, export, deletion journal, encrypted backup and restore) | |
-| **F6 Ingestion, learning and knowledge** | Life graph, timeline, goals and decisions built; retrieval precision 0.888 on 50 labelled questions (R5; required 0.8) | Document ingestion needs real integrations. |
+| **F6 Ingestion, learning and knowledge** | **Built:** life graph, timeline, goals and decisions; the **knowledge library** (notes and text/Markdown document ingestion, original kept, a source for every part, search, permission-gated labelled excerpts, proposals as unconfirmed candidates; [LIBRARY.md](LIBRARY.md)); retrieval precision 0.888 on 50 labelled questions (R5) | Only plain text and Markdown (no PDF, Word or OCR). Documents from real integrations need F8's connectors. Semantic search deferred (D7). |
 | **F7 Android, PWA and UX** | PWA built | No native Android shell, voice or avatar. No offline reading (by design). Not tested on real devices. |
 | **F8 Integrations, notifications and recording** | Framework with **local mock providers** and in-app notifications | No real integrations or accounts. No recording. Native notification access needs F7's native shell. |
 | **F9 Digital operator** | Built (local synthetic executors only) | |
@@ -31,7 +31,6 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 ## Approved work still open before F12
 
 - **F4:** streaming (gate G-AI).
-- **F6:** document and notes ingestion with a source for every chunk; a knowledge library.
 - **F7:** the native Android shell, voice (the microphone policy change must be approved), the optional avatar (needs D9), and offline reading (would reverse the decision that no private data is cached on a device).
 - **F8:**
   - real integrations (OAuth connectors, health monitor, revoke, access history);

@@ -48,11 +48,14 @@ const ADDED = directive('add');
 // Objects added by later migrations (applied after 0024 in the same run): 0025's insert-time derived-value rules.
 const LATER_ADDED = ['life_entities_commitment_derived_insert', 'memories_commitment_derived_insert', 'memories_sharing_tombstone', 'life_entities_sharing_tombstone', 'memories_sharing_insert', 'life_entities_sharing_insert'];
 /** Migration 0027 (family accounts): new tables and their indexes and triggers, after the rebuild. */
-const LATER_TABLES = ['family_members', 'family_sessions'];
+const LATER_TABLES = ['family_members', 'family_sessions', 'library_items', 'library_versions'];
 const LATER_TABLE_OBJECTS = [
   ...LATER_TABLES, 'sqlite_autoindex_family_members_1', 'sqlite_autoindex_family_members_2', 'sqlite_autoindex_family_members_3', 'idx_family_members_user', 'family_members_owner_only', 'family_members_no_delete',
   'family_members_change', 'family_members_dual_write_insert', 'family_members_dual_write_update', 'family_members_end_sessions', 'sqlite_autoindex_family_sessions_1', 'sqlite_autoindex_family_sessions_2',
   'idx_family_sessions_member', 'family_sessions_insert', 'family_sessions_change',
+  // Migration 0028 (knowledge library).
+  'sqlite_autoindex_library_items_1', 'idx_library_items_user', 'library_items_owner_only', 'library_items_no_delete', 'library_items_change', 'library_items_dual_write_insert', 'library_items_dual_write_update',
+  'sqlite_autoindex_library_versions_1', 'sqlite_autoindex_library_versions_2', 'library_versions_insert', 'library_versions_no_delete', 'library_versions_append_only', 'library_versions_dual_write_insert', 'library_versions_dual_write_update',
 ];
 /** Rows of a rebuilt table without the columns later migrations add (0026 sharing: always 'private' on existing rows). */
 const withoutLaterColumns = (t: string, rows: unknown[]) => (SHARING_TABLES.includes(t) ? rows.map((r) => { const { sharing, ...rest } = r as Record<string, unknown>; expect(sharing).toBe('private'); return rest; }) : rows);
@@ -103,6 +106,9 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   // (Likewise the family-members table of migration 0027, which today's backfill and verification read: an empty
   // stand-in while the world is filled, dropped again below.)
   await pre.run('CREATE TABLE family_members (id TEXT PRIMARY KEY, user_id TEXT, label TEXT, label_ct TEXT)');
+  // (And the knowledge library of migration 0028, read by the same code: empty stand-ins, dropped below.)
+  await pre.run("CREATE TABLE library_items (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, title_ct TEXT, status TEXT, erased_at TEXT)");
+  await pre.run('CREATE TABLE library_versions (id TEXT PRIMARY KEY, user_id TEXT, version INTEGER, content TEXT, content_ct TEXT, source_name TEXT, source_name_ct TEXT)');
   await pre.close();
   let t = START;
   const clock = { advance: (ms: number) => void (t += ms), now: () => new Date(t) };
@@ -189,6 +195,8 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   for (const t of REBUILT) expect((await app.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${t}`))!.n, t).toBeGreaterThan(0);
   for (const t of SHARING_TABLES) await app.db.run(`ALTER TABLE ${t} DROP COLUMN sharing`);
   await app.db.run('DROP TABLE family_members');
+  await app.db.run('DROP TABLE library_items');
+  await app.db.run('DROP TABLE library_versions');
   const stop = async () => {
     await app.db.close().catch(() => undefined);
     await (journal.db as SqliteDatabase).close().catch(() => undefined);
@@ -659,7 +667,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 4 }); // 0024 (guarded), 0025, 0026, 0027
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 5 }); // 0024 (guarded), 0025, 0026, 0027, 0028
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(withoutLaterColumns('memories', await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid'))).toEqual(memoriesBefore);
@@ -750,7 +758,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');

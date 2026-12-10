@@ -169,7 +169,7 @@ test('every route loads without a CSP violation, including the loading skeletons
     await new Promise((resolve) => setTimeout(resolve, 400));
     await route.continue().catch(() => undefined); // the navigation may have cancelled this request meanwhile
   });
-  for (const [path, heading] of [['/', 'Conversation'], ['/memory', 'Memory'], ['/life', 'Life'], ['/tasks', 'Tasks'], ['/settings', 'Settings'], ['/no-such-page', 'Page not found']] as const) {
+  for (const [path, heading] of [['/', 'Conversation'], ['/memory', 'Memory'], ['/life', 'Life'], ['/library', 'Library'], ['/tasks', 'Tasks'], ['/settings', 'Settings'], ['/no-such-page', 'Page not found']] as const) {
     const res = await page.goto(path);
     expect(res!.status(), path).toBe(200);
     expect(res!.headers()['content-security-policy'], path).toBe(HTML_CSP);

@@ -6,7 +6,7 @@ EVIE Main Plan, Reliability and continuity (R4): *a documented independent archi
 
 | File | `content` | What it holds |
 | --- | --- | --- |
-| `evie-archive-<date>.encrypted.json` | `evie-archive` | **The whole archive:** memories, life records and links, every conversation and message, standing preferences |
+| `evie-archive-<date>.encrypted.json` | `evie-archive` | **The whole archive:** memories, life records and links, every conversation and message, standing preferences, and (F6) the knowledge library with every version |
 | `evie-memories-<date>.encrypted.json` | `evie-memory-export` | Memories only (F5) |
 | `evie-life-<date>.encrypted.json` | `evie-life-export` | Life records and links only (F6) |
 | `…-PLAINTEXT.json` | (no envelope) | The same JSON as inside the envelope, readable. Only made by a deliberate owner action (typed confirmation). |
@@ -40,6 +40,8 @@ The passphrase is chosen by the owner at export time. It is not the account pass
   conversations: [ { id, title (or null), createdAt, updatedAt, archivedAt (or null),
                      messages: [ { id, seq, role, content, metadata, createdAt } ] } ]
   preferences:   [ { id, text, createdAt } ]
+  library:       [ { id, kind, title, mediaType, excludedFromRetrieval, createdAt, updatedAt,
+                     versions: [ { version, change, content, sourceName, sizeBytes, recordedAt } ] } ]   (F6; optional)
   sha256 }
 ```
 
@@ -100,7 +102,7 @@ Each checksum is a lowercase hex SHA-256 over the UTF-8 bytes of `JSON.stringify
 | --- | --- |
 | memory export | `memories` |
 | life export | `{"entities": entities, "links": links}` |
-| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}` |
+| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}`, plus `"library": library` at the end when the archive has one (F6; archives made before F6 have none) |
 
 A reader checks all three. EVIE's import refuses an archive whose checksum does not match.
 

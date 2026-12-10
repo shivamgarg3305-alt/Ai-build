@@ -86,6 +86,10 @@ export const FIELD_REGISTRY: readonly EncryptedFieldSpec[] = [
   spec('operator_sandbox_items', 'title'),
   // Family legacy (migration 0027): the owner's label for a family member.
   spec('family_members', 'label'),
+  // F6 knowledge library (migration 0028): the item title; each version's text and original file name.
+  spec('library_items', 'title'),
+  spec('library_versions', 'content', { version: 'version' }),
+  spec('library_versions', 'source_name', { version: 'version' }),
 ];
 
 /**

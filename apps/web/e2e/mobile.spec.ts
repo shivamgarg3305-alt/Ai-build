@@ -6,7 +6,7 @@ import { APP_ORIGIN } from '../playwright.config';
 // iPhone not Safari's WebKit engine. It shows the layout holds at phone sizes; it does not replace a real-device check.
 
 const OWNER = { email: 'owner@example.test', password: 'e2e synthetic passphrase 1' };
-const ROUTES = [['/', 'Conversation'], ['/memory', 'Memory'], ['/life', 'Life'], ['/tasks', 'Tasks'], ['/settings', 'Settings']] as const;
+const ROUTES = [['/', 'Conversation'], ['/memory', 'Memory'], ['/life', 'Life'], ['/library', 'Library'], ['/tasks', 'Tasks'], ['/settings', 'Settings']] as const;
 
 let context: BrowserContext;
 let page: Page;

@@ -137,6 +137,9 @@ describe('deletion journal: creation and verification', () => {
     expect((await s.json('DELETE', `/assistant/conversations/${conv}`)).status).toBe(204);
     expect((await s.json('DELETE', `/integrations/records/${r1}`)).status).toBe(204);
     expect((await s.json('DELETE', '/integrations/mock_calendar/records')).status).toBe(200);
+    // F6: a knowledge-library item.
+    const item = ((await s.json('POST', '/library/notes', { title: 'Synthetic note', content: 'Synthetic note to delete' })).body as { item: { id: string } }).item;
+    expect((await s.json('DELETE', `/library/${item.id}`)).status).toBe(204);
     const committed = (await s.journal!.entries()).filter((e) => e.phase === 'committed');
     expect(new Set(committed.map((e) => e.kind))).toEqual(new Set(JOURNAL_KINDS));
     expect(committed.find((e) => e.kind === 'integration_records_provider')!.record_id).toBe('mock_calendar');

@@ -270,7 +270,7 @@ describe('R4: the archive is independent of EVIE (docs/ARCHIVE.md)', () => {
         }
       };
       const ok = run(PASSPHRASE);
-      expect(ok.text).toMatch(/Read: evie-archive exported .*: 5 memories, 4 life records, 4 links, 2 conversations, 6 messages, 1 preferences\. Checksums verified/);
+      expect(ok.text).toMatch(/Read: evie-archive exported .*: 5 memories, 4 life records, 4 links, 2 conversations, 6 messages, 1 preferences, 0 library items\. Checksums verified/);
       expect(JSON.parse(readFileSync(join(dir, 'out.json'), 'utf8'))).toEqual(await (async () => (await openExport(sealed, PASSPHRASE)).archive)());
       expect(run(PASSPHRASE).text).toMatch(/already exists/); // never overwrites
       expect(run('wrong passphrase', 'in.json', 'out2.json')).toMatchObject({ code: 1 });

@@ -1,4 +1,7 @@
 import {
+  libraryItemResponseSchema,
+  libraryListResponseSchema,
+  type LibraryItemDetail,
   messageSearchResponseSchema,
   type MessageSearchResponse,
   continuityStatusSchema,
@@ -570,3 +573,28 @@ export const fetchContinuityStatus = (signal?: AbortSignal): Promise<ContinuityS
 // ---- R5: the owner's conversation search ---------------------------------------------------------------------------
 export const searchConversations = (q: string, signal?: AbortSignal): Promise<MessageSearchResponse> =>
   apiRequest(`/assistant/search?q=${encodeURIComponent(q)}`, { schema: messageSearchResponseSchema, signal });
+
+// ---- F6: the knowledge library (docs/LIBRARY.md) ----------------------------------------------------------------------
+export const fetchLibrary = (options: { kind?: 'note' | 'document' | undefined; q?: string | undefined } = {}, signal?: AbortSignal) => {
+  const params = new URLSearchParams();
+  if (options.kind) params.set('kind', options.kind);
+  if (options.q) params.set('q', options.q);
+  const qs = params.toString();
+  return apiRequest(`/library${qs ? `?${qs}` : ''}`, { schema: libraryListResponseSchema, signal });
+};
+const libraryItem = async (path: string, method: 'GET' | 'POST' | 'PUT', body?: unknown): Promise<LibraryItemDetail> =>
+  (await apiRequest(path, { method, ...(body !== undefined ? { body } : {}), schema: libraryItemResponseSchema })).item;
+export const fetchLibraryItem = (id: string) => libraryItem(`/library/${encodeURIComponent(id)}`, 'GET');
+export const createLibraryNote = (title: string, content: string) => libraryItem('/library/notes', 'POST', { title, content });
+export const importLibraryDocument = (fileName: string, content: string) => libraryItem('/library/documents', 'POST', { fileName, content });
+export const renameLibraryItem = (id: string, title: string) => libraryItem(`/library/${encodeURIComponent(id)}/title`, 'PUT', { title });
+export const correctLibraryItem = (id: string, content: string, expectedVersion: number) => libraryItem(`/library/${encodeURIComponent(id)}/corrections`, 'POST', { content, expectedVersion });
+export const setLibraryExcluded = (id: string, excluded: boolean) => libraryItem(`/library/${encodeURIComponent(id)}/retrieval`, 'PUT', { excluded });
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteLibraryItem = (id: string): Promise<void> => apiRequest<void>(`/library/${encodeURIComponent(id)}`, { method: 'DELETE' });
+export const fetchLibraryVersion = async (id: string, version: number): Promise<string> => {
+  const r = await apiRequest(`/library/${encodeURIComponent(id)}/versions/${version}`, { schema: { safeParse: (x: unknown) => (x && typeof (x as { content?: unknown }).content === 'string' ? { success: true as const, data: x as { content: string } } : { success: false as const }) } });
+  return r!.content;
+};
+export const proposeFromLibrary = (id: string, part: number, excerpt: string, category: MemoryCategory): Promise<void> =>
+  apiRequest<void>(`/library/${encodeURIComponent(id)}/memories`, { method: 'POST', body: { part, excerpt, category } });

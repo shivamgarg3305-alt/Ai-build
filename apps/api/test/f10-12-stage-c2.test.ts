@@ -180,7 +180,7 @@ describe('F10.12 Stage C prep part 2: verification of purged records', () => {
     migrateSqlite(db, dir);
     const required: string[] = [];
     // (Tables added after 0024, which were created purge-ready, are not part of this question.)
-    const LATER_TABLES = new Set(['family_members']);
+    const LATER_TABLES = new Set(['family_members', 'library_items', 'library_versions']);
     for (const f of FIELD_REGISTRY.filter((x) => !LATER_TABLES.has(x.table))) if ((await db.all<{ name: string; notnull: number }>(`PRAGMA table_info(${f.table})`)).find((c) => c.name === f.column)!.notnull) required.push(`${f.table}.${f.column}`);
     expect(required.sort()).toEqual([...PURGE_REQUIRED].sort());
     await db.close();

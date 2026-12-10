@@ -712,6 +712,10 @@ The "Table" column is the table, or the area for groups of tables.
 | `family_members` | `password_hash`, `setup_code_hash` | R | One-way hashes (PBKDF2 for the password, SHA-256 of a 100-bit code), as `users.password_hash`. |
 | `family_members` | grants, `status`, times | R | Structure. |
 | `family_sessions` | `token_hash`, ids, times | R | HMAC of the token under the session keys, in its own domain (never matches an owner session). |
+| **Knowledge library (F6, migration 0028, docs/LIBRARY.md)** | | | |
+| `library_items` | `title` | **E** | Rules as `conversations.title`. |
+| `library_versions` | `content`, `source_name` | **E** | The original text and file name; rules as `memory_versions`. Erased: **T**. |
+| `library_items`, `library_versions` | kind, media type, version, sizes, status, times | R | Structure. |
 | **Other** | | | |
 | `notifications` | `title`, `body`, `reason`, `delivery_note` | R | **No personal content by construction:** fixed rules, provider labels and counts only (NOTIFICATIONS.md). Must be re-classified (to **E**) before any signal carries personal text. |
 | `audit_logs` | `metadata` | R | Designed without content. **Contains legacy unkeyed payload hashes** (section 9). |

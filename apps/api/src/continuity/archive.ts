@@ -28,6 +28,7 @@ import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { SessionKey } from '../env';
 import { exportLife } from '../life/graph';
 import { exportMemories } from '../memory/vault';
+import { exportLibrary, importLibraryStatements, type ArchivedLibraryItem } from '../library/library';
 
 export interface ArchiveContext {
   db: Database;
@@ -84,7 +85,8 @@ export async function exportArchive(ctx: ArchiveContext): Promise<EvieArchive> {
     'SELECT id, text, created_at FROM user_preferences WHERE user_id = ? ORDER BY created_at, id',
     [ctx.userId],
   ))).map((p) => ({ id: p.id, text: p.text, createdAt: p.created_at }));
-  const body = { format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences };
+  const library = await exportLibrary(ctx);
+  const body = { format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences, library };
   return { ...body, sha256: await sha256Hex(checksummed('evie-archive', body)) };
 }
 
@@ -97,6 +99,7 @@ export interface ImportReport {
   conversations: number;
   messages: number;
   preferences: number;
+  libraryItems: number;
   /** Not imported (tombstones carry no content), and supersession links to a record that was not imported. */
   skipped: { deletedMemories: number; deletedLifeRecords: number; deletedLinks: number; linksWithoutEnds: number; supersedesTrimmed: number };
 }
@@ -129,7 +132,7 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
   if (!bound || bound.user_id !== ctx.userId) throw new ArchiveImportError('no_owner');
   const existing = await ctx.db.first<{ n: number }>(
     `SELECT (SELECT COUNT(*) FROM memories WHERE user_id = ?1) + (SELECT COUNT(*) FROM life_entities WHERE user_id = ?1) + (SELECT COUNT(*) FROM life_links WHERE user_id = ?1)
-          + (SELECT COUNT(*) FROM conversations WHERE user_id = ?1) + (SELECT COUNT(*) FROM user_preferences WHERE user_id = ?1) AS n`,
+          + (SELECT COUNT(*) FROM conversations WHERE user_id = ?1) + (SELECT COUNT(*) FROM user_preferences WHERE user_id = ?1) + (SELECT COUNT(*) FROM library_items WHERE user_id = ?1) AS n`,
     [ctx.userId],
   );
   if ((existing?.n ?? 0) > 0) throw new ArchiveImportError('target_not_empty');
@@ -138,7 +141,7 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
   const uid = ctx.userId;
   const s: SqlStatement[] = [];
   const report: ImportReport = {
-    memories: 0, memoryVersions: 0, lifeRecords: 0, lifeVersions: 0, links: 0, conversations: 0, messages: 0, preferences: 0,
+    memories: 0, memoryVersions: 0, lifeRecords: 0, lifeVersions: 0, links: 0, conversations: 0, messages: 0, preferences: 0, libraryItems: 0,
     skipped: { deletedMemories: 0, deletedLifeRecords: 0, deletedLinks: 0, linksWithoutEnds: 0, supersedesTrimmed: 0 },
   };
 
@@ -218,6 +221,14 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
     imported.add(l.id);
     report.links++;
   }
+
+  // 5b. F6: the knowledge library (every version, the original first).
+  try {
+    s.push(...(await importLibraryStatements(ctx.db, uid, (a.library ?? []) as ArchivedLibraryItem[])));
+  } catch (error) {
+    throw new ArchiveImportError('unsupported_record', error instanceof Error ? error.message : 'library');
+  }
+  report.libraryItems = (a.library ?? []).length;
 
   // 6. One atomic batch with its audit entry (counts only: no content, no content hash).
   await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {

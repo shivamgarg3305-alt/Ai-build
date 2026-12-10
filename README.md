@@ -144,6 +144,15 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
   - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
   - See [docs/FAMILY.md](docs/FAMILY.md).
+- **Knowledge library (F6; synthetic data only):**
+  - Notes, and imported plain-text and Markdown documents (up to 1 MB; other formats refused).
+  - The original is kept byte for byte as version 1; corrections add versions.
+  - Every part (with its line range) is cited by item, version and part.
+  - Library page: search, history, rename, correct, exclude, delete (journaled; password needed).
+  - EVIE sees labelled excerpts only with `read` on `files`. Imported text is data and never obeyed; a part that reads like an instruction is never shown.
+  - An excerpt becomes a memory only as a candidate the owner confirms (provenance kept; duplicates refused; contradictions flagged).
+  - Encrypted like every other personal field, and included in the whole-archive export.
+  - See [docs/LIBRARY.md](docs/LIBRARY.md).
 - **AI intelligence and reasoning (R5; provider-independent; no AI provider enabled):**
   - **What EVIE puts in front of a model is labelled:** earlier values of corrected memories, outdated and disputed memories, related earlier decisions with their recorded outcomes (never as proof of cause), and messages from the owner's other conversations (only with `read` on `conversations`; the owner's past statements versus EVIE's earlier replies, which are not evidence).
   - **Sources per reply:** every reply records which records it drew on, and the conversation screen shows it.
@@ -227,7 +236,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 
 - Live AI use (blocked until the provider's terms, age/access requirements and privacy implications are resolved), streaming replies.
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
-- Attachments and document ingestion, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
+- Attachments in conversations, PDF/Word/image ingestion and OCR, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
 - Background jobs, reminders, push notifications (F8 notifications are in-app only).
 - Recording of any kind (disabled; see docs/RECORDING.md).
 - Family legacy posthumous release (deferred by owner decision D-F3): no executor, no death or incapacity detection, no automatic release.
