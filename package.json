@@ -13,7 +13,7 @@
     "db:migrate": "npm run db:migrate -w @assistant/api",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present && npm run test:scripts",
-    "test:scripts": "node --test scripts/check-secrets.test.mjs apps/web/scripts/check-dist.test.mjs",
+    "test:scripts": "node --test scripts/check-secrets.test.mjs scripts/check-android.test.mjs apps/web/scripts/check-dist.test.mjs",
     "test:browser": "npm run build && npm run test:browser -w @assistant/web",
     "secrets:scan": "node scripts/check-secrets.mjs",
     "build": "npm run build --workspaces --if-present",

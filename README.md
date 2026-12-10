@@ -144,6 +144,11 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
   - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
   - See [docs/FAMILY.md](docs/FAMILY.md).
+- **Android shell (F7; source only, not yet built or device-tested):**
+  - `apps/android`: a Trusted Web Activity that opens the same EVIE web app in Chrome, with the same owner cookie session, CSP and CSRF checks. No second sign-in, account, token store or app logic.
+  - Requests no permissions (microphone, camera, notifications, call log, contacts and location removed explicitly); no backup or device transfer; never falls back to a WebView; release builds require an https origin.
+  - Monochrome colours matching the web manifest; the launcher icon is the existing placeholder (D9).
+  - Static guards in `scripts/check-android.test.mjs`. See [docs/ANDROID.md](docs/ANDROID.md).
 - **Daily briefing (F8; local mock integrations only):**
   - The Today page (`GET /briefing`) shows one local day from stored records only: imported mock calendar and notes items, EVIE's task sandbox, and life records and memories dated that day.
   - Each item shows its source and times; actions waiting and unread notifications are counted.

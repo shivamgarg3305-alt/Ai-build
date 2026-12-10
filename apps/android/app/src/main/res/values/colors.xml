@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Monochrome, matching manifest.webmanifest (background_color and theme_color). -->
+    <color name="evie_paper">#FFFFFF</color>
+    <color name="evie_ink">#000000</color>
+</resources>

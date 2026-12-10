@@ -11,7 +11,7 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 | **F4 Permanent conversation and sync** | Built (stored conversations, sequence sync, idempotent retries; search and context from earlier conversations added in R5) | **Streaming** not built (needs a provider, gate G-AI). **Gate H** (host choice and cloud feasibility test) before real data. |
 | **F5 Lifetime memory vault and data rights** | Built (provenance, corrections, export, deletion journal, encrypted backup and restore) | |
 | **F6 Ingestion, learning and knowledge** | **Built:** life graph, timeline, goals and decisions; the **knowledge library** (notes and text/Markdown document ingestion, original kept, a source for every part, search, permission-gated labelled excerpts, proposals as unconfirmed candidates; [LIBRARY.md](LIBRARY.md)); retrieval precision 0.888 on 50 labelled questions (R5) | Only plain text and Markdown (no PDF, Word or OCR). Documents from real integrations need F8's connectors. Semantic search deferred (D7). |
-| **F7 Android, PWA and UX** | PWA built | No native Android shell, voice or avatar. No offline reading (by design). Not tested on real devices. |
+| **F7 Android, PWA and UX** | PWA built; **Android shell source** (Trusted Web Activity over the same PWA and session; no permissions; [ANDROID.md](ANDROID.md)) | The shell is **not yet compiled or run on any device**: the Android SDK licence must be accepted by the owner. No voice. No avatar: no approved avatar asset exists (D9). No offline reading (by design). Not tested on real devices. |
 | **F8 Integrations, notifications and recording** | Framework with **local mock providers** and in-app notifications; the **daily briefing** (Today page: stored items with sources and times, unavailable sources named; [BRIEFING.md](BRIEFING.md)) | No real integrations or accounts. No recording. Native notification access needs F7's native shell. The briefing is not pushed or scheduled (no background jobs). |
 | **F9 Digital operator** | Built (local synthetic executors only) | |
 | **"F10" Encryption at rest** (owner-run) | Built, including the synthetic commitment and plaintext purge | **Production key storage** (decision 2) is undecided, so real data must wait. |
@@ -31,7 +31,7 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 ## Approved work still open before F12
 
 - **F4:** streaming (gate G-AI).
-- **F7:** the native Android shell, voice (the microphone policy change must be approved), the optional avatar (needs D9), and offline reading (would reverse the decision that no private data is cached on a device).
+- **F7:** building and device-testing the Android shell (owner must accept the Android SDK licence; full verification also needs an origin and signing key), a native client for capabilities the web cannot provide (needs the native authentication design approved first), voice (the microphone policy change must be approved), the optional avatar (needs D9), and offline reading (would reverse the decision that no private data is cached on a device).
 - **F8:**
   - real integrations (OAuth connectors, health monitor, revoke, access history);
   - Android notification and call-log access (native);
