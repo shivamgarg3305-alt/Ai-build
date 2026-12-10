@@ -18,6 +18,7 @@ import { renderEvidence, type Resolution } from './evidence';
 import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, requestInput, type ClaimedRequest } from './exchange-requests';
 import { screenInstruction } from './guard';
 import { captureFromMessage, retrieveForMessage } from '../memory/capture';
+import { CONVERSATION_NOTE, recallConversations } from './conversation-recall';
 import { buildAiRequest } from './pipeline';
 import { loadAssembly } from './service';
 
@@ -222,6 +223,15 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
     if (memory.lifeIds.length > 0) notes.push(LIFE_NOTE);
     notes.push(...memory.lines);
   }
+  // R5 (F4 "context built from history"): relevant messages of the owner's OTHER conversations, labelled by who said
+  // them and when (only with the owner's 'read' permission on conversations; never a message that reads like an attempt
+  // to change the rules).
+  const earlier = await recallConversations(db, userId, input.message, create ? null : conversationId);
+  if (earlier.lines.length > 0) {
+    if (notes[0] === NO_MEMORY_NOTE) notes[0] = MEMORY_NOTE;
+    notes.push(CONVERSATION_NOTE, ...earlier.lines);
+  }
+  const sources = { memories: [...memory.memoryIds, ...memory.historyIds], lifeRecords: memory.lifeIds, conversations: earlier.sources.map(({ conversationId: c, messageId, seq }) => ({ conversationId: c, messageId, seq })) };
 
   // 2. The Phase 2 instruction: identity, constitution, personality, preferences, session, task.
   const assembly = await loadAssembly(db, userId, {
@@ -322,7 +332,7 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
         conversationId,
         create,
         userMessage: input.message,
-        reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace } },
+        reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace, sources } },
         ...(claimed ? { request: { ...claimed, context: { received, sent: fitted.messages.length, dropped } } } : {}),
       },
       clock(),
@@ -350,6 +360,7 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
       complete: finishReason === 'stop',
       finishReason,
       trace,
+      sources,
       context: { received, sent: fitted.messages.length, dropped, truncated: dropped > 0 },
     });
   }

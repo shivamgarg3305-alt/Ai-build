@@ -13,6 +13,7 @@
 //   untrusted     owner-entered text is screened by the F3 instruction guard: a record that reads like an instruction
 //                 is left out entirely, and every value is JSON-quoted inside a line the assembler quotes again.
 import { screenInstruction } from '../assistant/guard';
+import { keepStrong, wordScore } from '../memory/capture';
 import { likeContains, readerFor, scan } from '../crypto/encrypted-read';
 import { lifeSearchText } from '../crypto/search-text';
 import type { Database } from '../db/types';
@@ -22,6 +23,7 @@ import {
   parseDetails as parseDetailsOf,
   LINK_COLUMNS,
   RELATION_LABEL,
+  relatedDecisions,
   statesOf,
   VERSION_COLUMNS,
   type EntityRow,
@@ -66,9 +68,7 @@ export async function recallLife(db: Database, userId: string, words: readonly s
       [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
     );
   }
-  const ranked = rows
-    .map((r) => ({ row: r, score: words.filter((w) => r.search_text.includes(w)).length }))
-    .filter((s) => s.score > 0)
+  const ranked = keepStrong(rows.map((r) => ({ row: r, score: wordScore(r.search_text, words) })))
     .sort((a, b) => b.score - a.score || (a.row.updated_at < b.row.updated_at ? 1 : -1));
 
   const lines: string[] = [];
@@ -107,6 +107,33 @@ export async function recallLife(db: Database, userId: string, words: readonly s
       ),
     );
     ids.push(row.id);
+  }
+
+  // R5 decision analysis: for a recalled decision, the related earlier decisions (linked, sharing a linked record, or
+  // sharing words: graph.ts relatedDecisions) with what was recorded as following them. Never a causal claim.
+  for (const id of [...ids]) {
+    if (lines.length >= MAX_LINES) break;
+    const row = ranked.find((r) => r.row.id === id)?.row;
+    if (!row || row.type !== 'decision') continue;
+    const own = await db.all<LinkRow>(`SELECT ${LINK_COLUMNS} FROM life_links WHERE user_id = ? AND ((from_kind = 'entity' AND from_id = ?) OR (to_kind = 'entity' AND to_id = ?))`, [userId, id, id]);
+    const related = (await relatedDecisions({ db, userId }, row, own)).filter((r) => !ids.includes(r.id)).slice(-2);
+    for (const r of related) {
+      if (lines.length >= MAX_LINES) break;
+      const states = statesOf(await reader.open('life_entity_versions', await db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM life_entity_versions WHERE entity_id = ? AND user_id = ? ORDER BY version`, [r.id, userId])));
+      const current = states.at(-1);
+      if (!current || !safe(current.title, current.details.actualOutcome, current.details.lessons, current.details.chosen)) continue;
+      const d = current.details;
+      lines.push(
+        cap(
+          `RELATED EARLIER DECISION: ${q(current.title)} (${r.effectiveTime ?? 'unknown date'}; ${r.reason.replace(/\.$/, '')})` +
+            (d.chosen ? `; chosen ${q(d.chosen)}` : '') +
+            (d.actualOutcome ? `; recorded outcome ${q(d.actualOutcome)}` : '; no outcome recorded') +
+            (d.lessons ? `; lessons ${q(d.lessons)}` : '') +
+            '. A record of what followed an earlier decision, not proof of cause; the situations may differ.',
+        ),
+      );
+      ids.push(r.id);
+    }
   }
 
   // Relationships of the recalled records, both ends retrievable, with evidence and contradictions.

@@ -1,4 +1,17 @@
+import type { ReplySources } from '@assistant/shared';
 import type { ChatMessage } from '../hooks/useConversation';
+
+const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+/** R5: what a reply drew on, in words (null when it drew on nothing beyond this conversation). */
+export function sourcesText(s: ReplySources | undefined): string | null {
+  if (!s) return null;
+  const parts = [
+    s.memories.length ? plural(s.memories.length, 'memory', 'memories') : null,
+    s.lifeRecords.length ? plural(s.lifeRecords.length, 'life record', 'life records') : null,
+    s.conversations.length ? plural(s.conversations.length, 'message from an earlier conversation', 'messages from earlier conversations') : null,
+  ].filter(Boolean);
+  return parts.length ? `Drew on ${parts.join(', ')}. EVIE can still be wrong about them.` : null;
+}
 
 interface Props {
   message: ChatMessage;
@@ -13,7 +26,8 @@ function waitHint(seconds: number | undefined): string {
 }
 
 export function MessageBubble({ message, canAct, onRetry, onDiscard }: Props) {
-  const { role, content, status, error, incomplete, trace, droppedContext } = message;
+  const { role, content, status, error, incomplete, trace, droppedContext, sources } = message;
+  const drew = role === 'assistant' ? sourcesText(sources) : null;
   const classes = ['bubble', role === 'user' ? 'is-user' : 'is-assistant', status === 'failed' ? 'is-failed' : ''].join(' ').trim();
   return (
     <li className={classes} aria-busy={status === 'pending'}>
@@ -37,6 +51,8 @@ export function MessageBubble({ message, canAct, onRetry, onDiscard }: Props) {
 
       {incomplete ? <p className="msg-note">This reply was cut off before it finished. It may be missing the end.</p> : null}
       {droppedContext ? <p className="msg-note">{droppedContext} earlier message{droppedContext === 1 ? ' was' : 's were'} left out to fit the model&apos;s limits, so the assistant could not see {droppedContext === 1 ? 'it' : 'them'}.</p> : null}
+
+      {drew ? <p className="msg-note">{drew}</p> : null}
 
       {trace ? (
         <details className="msg-details">

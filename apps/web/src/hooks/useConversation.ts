@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ConversationSummary, ResponseTrace, StoredMessage } from '@assistant/shared';
+import type { ConversationSummary, ReplySources, ResponseTrace, StoredMessage } from '@assistant/shared';
 import { ApiError, deleteConversation, fetchConversations, fetchMessagesAfter, renameConversation, sendMessage } from '../lib/api';
 
 export interface MessageError {
@@ -24,6 +24,8 @@ export interface ChatMessage {
   seq?: number;
   /** F4: the id this message is sent with, reused by every retry, so a retry can never store it twice. */
   requestId?: string;
+  /** R5: for a reply, the records it drew on (ids only). */
+  sources?: ReplySources | undefined;
 }
 
 /** F4: where this device stands relative to the server's copy. */
@@ -43,6 +45,7 @@ const fromStored = (m: StoredMessage): ChatMessage => ({
   status: 'sent',
   seq: m.seq,
   ...(m.role === 'assistant' && !m.complete ? { incomplete: true } : {}),
+  ...(m.sources ? { sources: m.sources } : {}),
 });
 
 /** Stored messages merged into the thread: each server message once (by id), in server order, local pending/failed last. */
@@ -208,6 +211,7 @@ export function useConversation() {
             seq: reply.seq.reply,
             incomplete: !reply.complete,
             trace: reply.trace,
+            ...(reply.sources ? { sources: reply.sources } : {}),
             ...(reply.context.truncated ? { droppedContext: reply.context.dropped } : {}),
           },
         ]);

@@ -233,9 +233,10 @@ describe('F5 retrieval for conversations', () => {
     await ctx.call('PUT', `/memories/${tea.id}/retrieval`, { excluded: true });
     expect((await ctx.respond('Do I like masala chai?')).memory!.recalled).toBe(0);
     await ctx.call('PUT', `/memories/${tea.id}/retrieval`, { excluded: false });
-    // Outdated memories are not recalled either.
+    // Outdated memories are not recalled as current either. R5: they are shown only as labelled history.
     await ctx.call('POST', `/memories/${tea.id}/status`, { status: 'outdated' });
     expect((await ctx.respond('Do I like masala chai?')).memory!.recalled).toBe(0);
+    expect(ctx.requests.at(-1)!.messages[0]!.content).toContain('NO LONGER CURRENT: \\"Prefers masala chai over coffee\\"');
   });
 
   it('shows contradictions as contradictions, and screens out a memory that reads like an instruction', async () => {

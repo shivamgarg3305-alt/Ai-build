@@ -14,6 +14,7 @@ import {
   type AssistantIdentityResponse,
   type InstructionPreviewResponse,
   type PersonalityResponse,
+  type MessageSearchResponse,
 } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { recordAudit } from '../../auth/audit';
@@ -36,6 +37,7 @@ import {
   savePersonalitySettings,
 } from '../../assistant/store';
 import { AppError } from '../../errors';
+import { searchMessages, searchWords } from '../../assistant/conversation-recall';
 import { requireOwner } from '../../middleware/require-auth';
 import { requireRecentAuth } from '../../middleware/reauth';
 import { requireActive } from '../../security/switches';
@@ -180,6 +182,21 @@ export function assistantRoutes(services: Services) {
   });
 
   // F4: the owner's conversations, most recently active first, with each one's latest sequence number (sync state).
+  // R5 (F4 search): the owner's own search across every live conversation. Words of 3+ letters; no AI involved.
+  routes.get('/search', async (c) => {
+    const q = (c.req.query('q') ?? '').trim();
+    if (q.length < 3 || q.length > 200) throw AppError.validation([{ path: 'q', message: 'Search for 3 to 200 characters.' }]);
+    const limitRaw = Number(c.req.query('limit') ?? 20);
+    const limit = Number.isInteger(limitRaw) && limitRaw >= 1 && limitRaw <= 50 ? limitRaw : 20;
+    const { hits, limited } = await searchMessages(db, userIdOf(c), searchWords(q), { limit });
+    c.header('cache-control', 'no-store');
+    const body: MessageSearchResponse = {
+      hits: hits.map((h) => ({ conversationId: h.conversationId, conversationTitle: h.conversationTitle, messageId: h.messageId, seq: h.seq, role: h.role, snippet: h.content.length > 500 ? `${h.content.slice(0, 500)}…` : h.content, createdAt: h.createdAt })),
+      limited,
+    };
+    return c.json(body);
+  });
+
   routes.get('/conversations', async (c) => {
     const body: ConversationsResponse = { conversations: await listConversations(db, userIdOf(c), 200) };
     c.header('cache-control', 'no-store');

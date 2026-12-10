@@ -126,8 +126,33 @@ export async function captureFromMessage(ctx: VaultContext, source: { message: s
 }
 
 const STOPWORDS = new Set(
-  'the a an and or but if then so of to in on at for from with about as by is are was were be been being do does did have has had i me my mine you your yours we our it its this that these those what which who whom when where why how can could should would will shall may might must not no yes please tell me know remember'.split(' '),
+  'the a an and or but if then so of to in on at for from with about as by is are was were be been being do does did have has had i me my mine you your yours we our it its this that these those what which who whom when where why how can could should would will shall may might must not no yes please tell me know remember still any kind going coming along take use used get got like also just again ever thing things'.split(' '),
 );
+const SUFFIXES = /^(s|es|ed|d|ing|er|ers|'s)$/;
+/**
+ * R5 (retrieval precision): whether `text` contains `token` as a WORD (or the same word with a plural or tense ending),
+ * never as part of another word: "run" matches "runs" and "running", not "Bruno"; "day" matches "days", not "Thursday".
+ */
+export function hasWord(text: string, token: string): boolean {
+  for (const w of normalise(text).split(/[^a-z0-9']+/)) {
+    if (!w) continue;
+    if (w === token) return true;
+    if (w.startsWith(token) && SUFFIXES.test(w.slice(token.length))) return true;
+    if (token.startsWith(w) && w.length >= 3 && SUFFIXES.test(token.slice(w.length))) return true;
+  }
+  return false;
+}
+/** How many of the words a text contains, as words. */
+export const wordScore = (text: string, words: readonly string[]) => words.filter((w) => hasWord(text, w)).length;
+/**
+ * R5: drop weak partial matches when much stronger ones exist: keep only what scores at least half of the best score
+ * (with one or two words in common nothing is dropped). Order is kept.
+ */
+export function keepStrong<T extends { score: number }>(scored: T[]): T[] {
+  const best = scored.reduce((m, x) => Math.max(m, x.score), 0);
+  return scored.filter((x) => x.score > 0 && x.score >= Math.ceil(best / 2));
+}
+
 export const tokens = (text: string) => [...new Set(normalise(text).split(/[^a-z0-9']+/).filter((t) => t.length >= 3 && !STOPWORDS.has(t)))].slice(0, 12);
 
 interface ActiveRow {
@@ -158,10 +183,10 @@ interface CurrentVersionRow {
  * when the owner has not granted EVIE 'read' on 'memories'. At most `limit` matching memories, plus every memory that
  * contradicts one of them.
  */
-export async function retrieveForMessage(db: Database, userId: string, message: string, limit = 6): Promise<{ permitted: boolean; lines: string[]; memoryIds: string[]; lifeIds: string[] }> {
-  if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [], lifeIds: [] };
+export async function retrieveForMessage(db: Database, userId: string, message: string, limit = 6): Promise<{ permitted: boolean; lines: string[]; memoryIds: string[]; historyIds: string[]; lifeIds: string[] }> {
+  if (!(await findEnabledPermission(db, userId, 'read', 'memories'))) return { permitted: false, lines: [], memoryIds: [], historyIds: [], lifeIds: [] };
   const words = tokens(ownWords(message));
-  if (words.length === 0) return { permitted: true, lines: [], memoryIds: [], lifeIds: [] };
+  if (words.length === 0) return { permitted: true, lines: [], memoryIds: [], historyIds: [], lifeIds: [] };
   const reader = await readerFor(db, userId);
   const columns = 'id, kind, content, subject, attribute, search_text, updated_at, version';
   let rows: ActiveRow[];
@@ -183,9 +208,7 @@ export async function retrieveForMessage(db: Database, userId: string, message: 
       [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
     );
   }
-  const scored = rows
-    .map((r) => ({ row: r, score: words.filter((w) => r.search_text.includes(w)).length }))
-    .filter((s) => s.score > 0)
+  const scored = keepStrong(rows.map((r) => ({ row: r, score: wordScore(r.search_text, words) })))
     .sort((a, b) => b.score - a.score || (a.row.updated_at < b.row.updated_at ? 1 : -1))
     .slice(0, limit)
     .map((s) => s.row);
@@ -240,7 +263,62 @@ export async function retrieveForMessage(db: Database, userId: string, message: 
     seen.add(key);
     resolutions.push(resolve(claims, c.subject, c.attribute));
   }
+  // R5: how these memories changed over time, and what is no longer current or is disputed.
+  const history = await memoryHistory(db, userId, words, all);
   // F6: the life records (timeline and graph) relevant to the same words, under the same permission.
   const life = await recallLife(db, userId, words);
-  return { permitted: true, lines: [...renderEvidence(resolutions), ...life.lines], memoryIds: claims.map((c) => c.id), lifeIds: life.entityIds };
+  // memoryIds: the CURRENT memories recalled; historyIds: outdated or disputed ones shown only as labelled history.
+  return { permitted: true, lines: [...renderEvidence(resolutions), ...history.lines, ...life.lines], memoryIds: claims.map((c) => c.id), historyIds: history.ids, lifeIds: life.entityIds };
+}
+
+const quoteMemory = (text: string) => JSON.stringify(text.length > 200 ? `${text.slice(0, 200)}…` : text);
+
+/**
+ * R5 (history and changes over time): for the recalled memories that were corrected, their earlier values (at most two
+ * each), and the matching memories the owner marked OUTDATED or DISPUTED (at most three). Each line says plainly that it
+ * is history or disputed, never current fact. A record that reads like an attempt to change the rules is never shown.
+ */
+async function memoryHistory(db: Database, userId: string, words: readonly string[], recalled: readonly ActiveRow[]): Promise<{ lines: string[]; ids: string[] }> {
+  const reader = await readerFor(db, userId);
+  const lines: string[] = [];
+  const ids: string[] = [];
+  for (const r of recalled.filter((m) => m.version > 1)) {
+    const earlier = await reader.open('memory_versions', await db.all<{ id: string; version: number; content: string; recorded_at: string }>(
+      'SELECT id, version, content, recorded_at FROM memory_versions WHERE memory_id = ? AND user_id = ? AND version < ? AND erased_at IS NULL ORDER BY version DESC LIMIT 2',
+      [r.id, userId, r.version],
+    ));
+    const label = r.subject && r.attribute ? `${r.subject} / ${r.attribute}` : 'a memory';
+    for (const v of earlier) {
+      if (!screenInstruction(v.content).ok) continue;
+      lines.push(`EARLIER, CORRECTED: ${label} was recorded as ${quoteMemory(v.content)} on ${v.recorded_at.slice(0, 10)}; the owner later corrected it (the current record is shown above). History, not current fact.`);
+    }
+  }
+  const columns = 'id, kind, content, subject, attribute, search_text, updated_at, version, status';
+  type Row = ActiveRow & { status: 'outdated' | 'disputed' };
+  let rows: Row[];
+  if (reader.encrypted) {
+    rows = (await scan(
+      (offset, n) => db.all<Row>(`SELECT ${columns} FROM memories WHERE user_id = ? AND status IN ('outdated', 'disputed') AND excluded = 0 ORDER BY updated_at DESC LIMIT ? OFFSET ?`, [userId, n, offset]),
+      async (batch) => (await reader.open('memories', batch)).map((m) => ({ ...m, search_text: normalise(m.content) })).filter((m) => words.some((w) => likeContains(m.search_text, w))),
+      50,
+    )).rows;
+  } else {
+    rows = await db.all<Row>(
+      `SELECT ${columns} FROM memories WHERE user_id = ? AND status IN ('outdated', 'disputed') AND excluded = 0 AND (${words.map(() => "search_text LIKE ? ESCAPE '\\'").join(' OR ')}) ORDER BY updated_at DESC LIMIT 50`,
+      [userId, ...words.map((w) => `%${w.replace(/[\\%_]/g, (c) => `\\${c}`)}%`)],
+    );
+  }
+  const best = keepStrong(rows.map((m) => ({ m, score: wordScore(m.search_text, words) })))
+    .filter((x) => screenInstruction(x.m.content).ok)
+    .sort((a, b) => b.score - a.score || (a.m.updated_at < b.m.updated_at ? 1 : -1))
+    .slice(0, 3);
+  for (const { m } of best) {
+    lines.push(
+      m.status === 'outdated'
+        ? `NO LONGER CURRENT: ${quoteMemory(m.content)} (the owner marked this memory outdated on ${m.updated_at.slice(0, 10)}). It was true once; do not present it as current.`
+        : `DISPUTED: ${quoteMemory(m.content)} (the owner marked this memory disputed on ${m.updated_at.slice(0, 10)}). Do not rely on it; say that it is disputed.`,
+    );
+    ids.push(m.id);
+  }
+  return { lines, ids };
 }

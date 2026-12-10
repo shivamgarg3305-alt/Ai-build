@@ -29,6 +29,12 @@ Tests:
 
 Another owner's conversation, a missing one and a malformed id all get the same 404 with no data.
 
+## Search and earlier conversations as context (R5)
+
+- **Search:** `GET /assistant/search?q=` searches every live conversation (owner session). With encrypted storage it covers the newest messages within the search limits (`limited`).
+- **EVIE's use of earlier conversations:** only with the owner's `read` permission on `conversations`, at most four labelled lines per reply. The owner's past statements may have changed; EVIE's earlier replies are not evidence.
+- Details: [REASONING.md](REASONING.md).
+
 ## Ordering
 
 Every message has a **server-assigned, per-conversation sequence number** `seq` (1, 2, 3, …). It is the authoritative order and the sync cursor. The database enforces it:

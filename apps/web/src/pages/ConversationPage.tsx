@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import { ApiError } from '../lib/api';
 import { ChatIcon } from '../components/icons';
 import { MessageBubble } from '../components/MessageBubble';
+import { ConversationSearch } from '../components/ConversationSearch';
 import { StatePanel } from '../components/StatePanel';
 import { useAiStatus, type AiState } from '../hooks/useAiStatus';
 import { useConversation, type SyncStatus } from '../hooks/useConversation';
@@ -105,6 +106,7 @@ export function ConversationPage() {
           {syncStatus === 'offline' ? <> <button type="button" className="btn-link" onClick={() => void sync()}>Retry now</button></> : null}
         </span>
       </div>
+      <ConversationSearch disabled={thinking} onOpen={(id) => { setConfirming(false); setRenaming(null); void open(id); }} />
       {renaming !== null && currentId ? (
         <form
           className="notice rename-form"

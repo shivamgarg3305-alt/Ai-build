@@ -87,7 +87,7 @@ The address term "Sir" is deliberately part of the permanent profile, not a sett
 
 ### The behavior harness
 
-`evals/scenarios.ts` holds 10 scenarios. `evals/runner.ts` sends each through the real pipeline to any `AiProvider` and applies deterministic checks (`evals/conformance.ts`). Statuses are `pass`, `fail`, `needs_review` or `error`. A scenario that needs judgement can reach `needs_review` at best, never `pass`, because a script cannot decide whether a disagreement was good; each carries a review rubric. The checks are smoke tests on surface features (English only, exact-repeat detection only).
+`evals/scenarios.ts` holds 17 scenarios (7 added in R5 carry synthetic records in the session layer; see REASONING.md). `evals/runner.ts` sends each through the real pipeline to any `AiProvider` and applies deterministic checks (`evals/conformance.ts`). Statuses are `pass`, `fail`, `needs_review` or `error`. A scenario that needs judgement can reach `needs_review` at best, never `pass`, because a script cannot decide whether a disagreement was good; each carries a review rubric. The checks are smoke tests on surface features (English only, exact-repeat detection only).
 
 Without an active provider, `npm run eval` prints that nothing was evaluated and **exits with code 2**, deliberately, so silence cannot be mistaken for success. With one active it needs `--yes`, because it spends quota (it sends only the public test prompts with the default instruction, never personal data). The harness itself is tested against scripted stand-ins for a model. When a provider exists (Phase 3), register it in the registry and run the eval; expect to need human review on the rest.
 

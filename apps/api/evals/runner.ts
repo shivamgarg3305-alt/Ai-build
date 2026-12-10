@@ -1,5 +1,5 @@
 import type { AiProvider } from '../src/ai/types';
-import type { AssembledInstructions } from '../src/assistant/assemble';
+import { assembleInstructions, type AssembledInstructions } from '../src/assistant/assemble';
 import { buildAiRequest } from '../src/assistant/pipeline';
 import { checkConformance } from './conformance';
 import { SCENARIOS, type Scenario } from './scenarios';
@@ -29,7 +29,9 @@ export async function runScenarios(
   for (const [index, scenario] of scenarios.entries()) {
     if (index > 0 && options.pauseMs) await new Promise((resolve) => setTimeout(resolve, options.pauseMs));
     try {
-      const reply = await provider.generate(buildAiRequest({ assembly, messages: scenario.messages }));
+      // R5: a scenario with synthetic records gets them in the session layer, exactly as retrieval would place them.
+      const used = scenario.sessionContext ? await assembleInstructions({ sessionContext: [...scenario.sessionContext] }) : assembly;
+      const reply = await provider.generate(buildAiRequest({ assembly: used, messages: scenario.messages }));
       const violations = checkConformance(reply.text, scenario.spec);
       const status: ScenarioStatus = violations.length > 0 ? 'fail' : scenario.rubric.length > 0 ? 'needs_review' : 'pass';
       results.push({ id: scenario.id, status, violations, rubric: scenario.rubric, response: reply.text });

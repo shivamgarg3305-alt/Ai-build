@@ -9,7 +9,7 @@
 // F4: every message has a server-assigned, per-conversation sequence number (`seq`, migration 0013). It is the
 // authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
 // numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
-import type { StoredMessage } from '@assistant/shared';
+import { replySourcesSchema, type StoredMessage } from '@assistant/shared';
 import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
@@ -93,7 +93,20 @@ interface MessageRow {
   metadata: string;
 }
 
-const toStored = ({ metadata, ...m }: MessageRow): StoredMessage => ({ ...m, complete: completeOf(metadata) });
+/** R5: the sources recorded with a reply (ids only), when they are well formed. */
+function sourcesOf(metadata: string): StoredMessage['sources'] {
+  try {
+    const parsed = replySourcesSchema.safeParse((JSON.parse(metadata) as { sources?: unknown }).sources);
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const toStored = ({ metadata, ...m }: MessageRow): StoredMessage => {
+  const sources = m.role === 'assistant' ? sourcesOf(metadata) : undefined;
+  return { ...m, complete: completeOf(metadata), ...(sources ? { sources } : {}) };
+};
 
 /** The last `limit` user/assistant messages of the owner's conversation, in sequence order. */
 export async function listMessages(db: Database, userId: string, conversationId: string, limit: number): Promise<StoredMessage[]> {

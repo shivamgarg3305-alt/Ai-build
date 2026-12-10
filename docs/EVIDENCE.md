@@ -5,7 +5,7 @@ How EVIE classifies, attributes, times, corrects and communicates what it knows.
 - **The constitution (2.0.0)** tells the model how to reason: `EVIDENCE_RULES` in `apps/api/src/assistant/constitution.ts`.
 - **The evidence model** (`apps/api/src/assistant/evidence.ts`) enforces the same rules on structured knowledge, and renders known items to a model as labelled **data**.
 
-This is the foundation for the memory and knowledge stages. **Nothing here stores knowledge yet**: the evidence model is pure functions over an append-only list of claims, and nothing calls a provider.
+This is the foundation for the memory and knowledge stages: the evidence model is pure functions over an append-only list of claims, and nothing calls a provider. The memory vault (F5), the life graph (F6) and R5 (history, outdated and disputed records, related decisions, earlier conversations, sources per reply) build on it: see [REASONING.md](REASONING.md).
 
 ## Knowledge classes
 

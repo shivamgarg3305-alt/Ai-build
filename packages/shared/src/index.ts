@@ -324,6 +324,17 @@ export const responseTraceSchema = z.object({
 });
 export type ResponseTrace = z.infer<typeof responseTraceSchema>;
 
+/**
+ * R5: what a reply drew on: the ids of the memories, life records and earlier-conversation messages that were in EVIE's
+ * context for it (ids only, never content). A source shown to the model is not proof the reply used it correctly.
+ */
+export const replySourcesSchema = z.object({
+  memories: z.array(z.string()),
+  lifeRecords: z.array(z.string()),
+  conversations: z.array(z.object({ conversationId: z.string(), messageId: z.string(), seq: z.number().int().positive() })),
+});
+export type ReplySources = z.infer<typeof replySourcesSchema>;
+
 export const respondResponseSchema = z.object({
   /** The conversation the exchange was stored in (new when the request named none). */
   conversationId: z.string(),
@@ -338,6 +349,8 @@ export const respondResponseSchema = z.object({
   complete: z.boolean(),
   finishReason: z.enum(['stop', 'length', 'other']),
   trace: responseTraceSchema,
+  /** R5: what this reply drew on (ids only). */
+  sources: replySourcesSchema.optional(),
   context: z.object({
     received: z.number().int().nonnegative(),
     sent: z.number().int().nonnegative(),
@@ -346,6 +359,7 @@ export const respondResponseSchema = z.object({
   }),
 });
 export type RespondResponse = z.infer<typeof respondResponseSchema>;
+
 
 /** A stored message as the owner sees it. Only user and assistant messages are ever returned. */
 export const storedMessageSchema = z.object({
@@ -357,6 +371,8 @@ export const storedMessageSchema = z.object({
   createdAt: z.string(),
   /** false for an assistant reply that was cut off (never shown as finished). */
   complete: z.boolean(),
+  /** R5: for an assistant reply, what it drew on (absent for replies stored before R5). */
+  sources: replySourcesSchema.optional(),
 });
 export type StoredMessage = z.infer<typeof storedMessageSchema>;
 
@@ -1370,3 +1386,20 @@ export const continuityStatusSchema = z.object({
   warnings: z.array(z.object({ code: z.string(), message: z.string() })),
 });
 export type ContinuityStatus = z.infer<typeof continuityStatusSchema>;
+
+/** R5 (F4 search): the owner's search across their conversations. */
+export const messageSearchResponseSchema = z.object({
+  hits: z.array(z.object({
+    conversationId: z.string(),
+    conversationTitle: z.string().nullable(),
+    messageId: z.string(),
+    seq: z.number().int().positive(),
+    role: z.enum(['user', 'assistant']),
+    /** The message, shortened to 500 characters around the start. */
+    snippet: z.string(),
+    createdAt: z.string(),
+  })),
+  /** Encrypted storage: the search stopped at its limits before examining every message (newest were searched first). */
+  limited: z.boolean(),
+});
+export type MessageSearchResponse = z.infer<typeof messageSearchResponseSchema>;

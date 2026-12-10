@@ -1,4 +1,6 @@
 import {
+  messageSearchResponseSchema,
+  type MessageSearchResponse,
   continuityStatusSchema,
   type ContinuityStatus,
   evieArchiveSchema,
@@ -564,3 +566,7 @@ export const fetchFamilyLifeRecord = (id: string, signal?: AbortSignal) => apiRe
 
 // ---- R4 continuity and costs (owner) ----------------------------------------------------------------------------------
 export const fetchContinuityStatus = (signal?: AbortSignal): Promise<ContinuityStatus> => apiRequest('/continuity/status', { schema: continuityStatusSchema, signal });
+
+// ---- R5: the owner's conversation search ---------------------------------------------------------------------------
+export const searchConversations = (q: string, signal?: AbortSignal): Promise<MessageSearchResponse> =>
+  apiRequest(`/assistant/search?q=${encodeURIComponent(q)}`, { schema: messageSearchResponseSchema, signal });

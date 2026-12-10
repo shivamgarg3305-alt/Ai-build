@@ -144,6 +144,13 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
   - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
   - See [docs/FAMILY.md](docs/FAMILY.md).
+- **AI intelligence and reasoning (R5; provider-independent; no AI provider enabled):**
+  - **What EVIE puts in front of a model is labelled:** earlier values of corrected memories, outdated and disputed memories, related earlier decisions with their recorded outcomes (never as proof of cause), and messages from the owner's other conversations (only with `read` on `conversations`; the owner's past statements versus EVIE's earlier replies, which are not evidence).
+  - **Sources per reply:** every reply records which records it drew on, and the conversation screen shows it.
+  - **Conversation search** on the conversation screen (`GET /assistant/search`).
+  - **Retrieval evaluation** (F6 acceptance): precision 0.888 on 50 labelled questions (required 0.8). Run it with `npm run eval:retrieval -w @assistant/api`.
+  - **7 new reasoning scenarios** in the behaviour harness.
+  - **Not done (gate G-AI):** real-model behaviour, streaming, and sending any personal record to a provider. See [docs/REASONING.md](docs/REASONING.md).
 - **Reliability and continuity (R4, Main Plan F11; synthetic data only):**
   - **Whole-archive export** (Settings → Whole archive): memories, life records and links, conversations and preferences in one passphrase-encrypted file, readable without EVIE ([docs/ARCHIVE.md](docs/ARCHIVE.md), `scripts/read-evie-archive.mjs`).
   - **Restore onto a new host from the export alone** (`npm run continuity:archive -w @assistant/api -- import`): atomic, through the database's own rules, encrypted under the new host's keys. Export, import, export gives identical records.

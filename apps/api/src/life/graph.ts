@@ -948,7 +948,7 @@ const wordsOf = (text: string) => new Set(normalise(text).split(/[^a-z0-9']+/).f
  * Other decisions related to this one: linked directly, linked to the same record, or sharing at least two words.
  * The reason says only what they share: it never claims that one decision caused another or caused an outcome.
  */
-async function relatedDecisions(ctx: Reader, row: EntityRow, links: readonly LinkRow[]): Promise<LifeEntityDetail['relatedDecisions']> {
+export async function relatedDecisions(ctx: Reader, row: EntityRow, links: readonly LinkRow[]): Promise<LifeEntityDetail['relatedDecisions']> {
   const others = await (await readerFor(ctx.db, ctx.userId)).open('life_entities', await ctx.db.all<EntityRow>(`SELECT ${ENTITY_COLUMNS} FROM life_entities WHERE user_id = ? AND type = 'decision' AND id <> ? AND status IN ('active', 'outdated', 'disputed')`, [ctx.userId, row.id]));
   const live = links.filter((l) => LIVE_LINK.includes(l.status));
   const neighbours = (ls: readonly LinkRow[], self: string) => new Set(ls.flatMap((l) => [l.from_id, l.to_id]).filter((x) => x !== self));
