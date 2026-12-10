@@ -1,4 +1,6 @@
 import {
+  briefingSchema,
+  type Briefing,
   libraryItemResponseSchema,
   libraryListResponseSchema,
   type LibraryItemDetail,
@@ -598,3 +600,10 @@ export const fetchLibraryVersion = async (id: string, version: number): Promise<
 };
 export const proposeFromLibrary = (id: string, part: number, excerpt: string, category: MemoryCategory): Promise<void> =>
   apiRequest<void>(`/library/${encodeURIComponent(id)}/memories`, { method: 'POST', body: { part, excerpt, category } });
+
+// ---- F8: the daily briefing (docs/BRIEFING.md) ------------------------------------------------------------------------
+export const fetchBriefing = (date: string | undefined, timeZone: string, signal?: AbortSignal): Promise<Briefing> => {
+  const params = new URLSearchParams({ tz: timeZone });
+  if (date) params.set('date', date);
+  return apiRequest(`/briefing?${params.toString()}`, { schema: briefingSchema, signal });
+};

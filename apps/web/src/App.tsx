@@ -4,6 +4,7 @@ import { AuthGate } from './components/AuthGate';
 import { ConversationPage } from './pages/ConversationPage';
 import { FamilyPage } from './pages/FamilyPage';
 import { LibraryPage } from './pages/LibraryPage';
+import { TodayPage } from './pages/TodayPage';
 import { LifePage } from './pages/LifePage';
 import { MemoryPage } from './pages/MemoryPage';
 import { NotFoundPage } from './pages/NotFoundPage';
@@ -20,6 +21,7 @@ export function App() {
     <Routes>
       <Route element={<AppShell />}>
         <Route index element={<ConversationPage />} />
+        <Route path="today" element={<TodayPage />} />
         <Route path="memory" element={<MemoryPage />} />
         <Route path="life" element={<LifePage />} />
         <Route path="library" element={<LibraryPage />} />

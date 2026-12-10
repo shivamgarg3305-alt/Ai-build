@@ -1460,3 +1460,50 @@ export const archiveLibraryItemSchema = z.object({
   updatedAt: z.string(),
   versions: z.array(z.object({ version: z.number().int().positive(), change: z.enum(['created', 'imported', 'corrected']), content: z.string(), sourceName: z.string().nullable(), sizeBytes: z.number().int().nonnegative(), recordedAt: z.string() })),
 });
+
+// ---- F8: the daily briefing (docs/BRIEFING.md) ------------------------------------------------------------------------
+/** Built only from records already stored in EVIE: never generated, never guessed. */
+export const BRIEFING_NOTICE =
+  'Built only from what is stored in EVIE, with the source and time of each item. Nothing here is generated or guessed: if a source is not available, it says so instead.';
+export const briefingSourceSchema = z.object({
+  /** For example "mock_calendar.events". */
+  id: z.string(),
+  label: z.string(),
+  status: z.enum(['connected', 'expired', 'error', 'disconnected']),
+  /** Whether its items are in this briefing. */
+  included: z.boolean(),
+  /** Why not, or why they may be out of date (null when included and current). */
+  reason: z.string().nullable(),
+  lastImportAt: z.string().nullable(),
+});
+export const briefingItemSchema = z.object({
+  key: z.string(),
+  section: z.enum(['imported', 'tasks', 'life', 'memory']),
+  title: z.string(),
+  /** A timed item (its instant and the local time it shows as) or an all-day item. */
+  time: z.discriminatedUnion('kind', [
+    z.object({ kind: z.literal('at'), at: z.string(), local: z.string() }),
+    /** A time entered without a time zone (EVIE's task sandbox): shown exactly as entered, never converted. */
+    z.object({ kind: z.literal('local_time'), local: z.string() }),
+    z.object({ kind: z.literal('all_day') }),
+  ]),
+  /** Where it comes from, in words, and when EVIE got it. */
+  source: z.object({ label: z.string(), retrievedAt: z.string().nullable(), recordedAt: z.string().nullable() }),
+  /** Set when its source is not current (expired, rejected or not refreshed recently). */
+  caution: z.string().nullable(),
+});
+export type BriefingItem = z.infer<typeof briefingItemSchema>;
+export const briefingSchema = z.object({
+  date: z.string(),
+  timeZone: z.string(),
+  generatedAt: z.string(),
+  notice: z.string(),
+  items: z.array(briefingItemSchema),
+  sources: z.array(briefingSourceSchema),
+  /** Sources whose items are NOT in this briefing, with the reason (the plan: "names disconnected services"). */
+  unavailable: z.array(z.object({ label: z.string(), reason: z.string() })),
+  /** Items left out, by reason (never shown, only counted). */
+  leftOut: z.object({ excluded: z.number().int().nonnegative(), quarantined: z.number().int().nonnegative(), unreadableDate: z.number().int().nonnegative() }),
+  waiting: z.object({ approvals: z.number().int().nonnegative(), unreadNotifications: z.number().int().nonnegative() }),
+});
+export type Briefing = z.infer<typeof briefingSchema>;

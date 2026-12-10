@@ -17,6 +17,9 @@ export const MemoryIcon = () => (
 export const LifeIcon = () => (
   <Icon><path d="M4 12h16" /><circle cx="7" cy="12" r="2" /><circle cx="17" cy="12" r="2" /><path d="M12 5v14" /></Icon>
 );
+export const TodayIcon = () => (
+  <Icon><rect x="4" y="5" width="16" height="15" rx="3" /><path d="M4 10h16M9 3.5v3M15 3.5v3" /></Icon>
+);
 export const LibraryIcon = () => (
   <Icon><path d="M5 4.5h4v15H5zM10.5 4.5h4v15h-4z" /><path d="m16 5.2 3.6-.9 2.9 14.5-3.6.9z" /></Icon>
 );

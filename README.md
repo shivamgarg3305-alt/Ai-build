@@ -144,6 +144,13 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Revocation is immediate and final; un-sharing or narrowing a grant applies on the next request. A restore ends all family access until the owner issues new setup codes.
   - **Not built (deferred by D-F3):** posthumous release, executors, death or incapacity detection.
   - See [docs/FAMILY.md](docs/FAMILY.md).
+- **Daily briefing (F8; local mock integrations only):**
+  - The Today page (`GET /briefing`) shows one local day from stored records only: imported mock calendar and notes items, EVIE's task sandbox, and life records and memories dated that day.
+  - Each item shows its source and times; actions waiting and unread notifications are counted.
+  - Every source not included is named with the reason (switched off, not connected, no `analyse` permission), and expired or stale sources carry a caution.
+  - Excluded and quarantined items are only counted; superseded items never appear; unreadable dates are counted, never guessed.
+  - No AI. Built when opened, not pushed.
+  - See [docs/BRIEFING.md](docs/BRIEFING.md).
 - **Knowledge library (F6; synthetic data only):**
   - Notes, and imported plain-text and Markdown documents (up to 1 MB; other formats refused).
   - The original is kept byte for byte as version 1; corrections add versions.

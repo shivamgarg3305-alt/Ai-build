@@ -3,6 +3,7 @@ import type { AppEnv } from '../../app-env';
 import type { Services } from '../../services';
 import { archiveRoutes } from './archive';
 import { assistantRoutes } from './assistant';
+import { briefingRoutes } from './briefing';
 import { continuityRoutes } from './continuity';
 import { actionRoutes, permissionRoutes } from './control';
 import { authRoutes } from './auth';
@@ -31,6 +32,7 @@ export function v1Routes(services: Services) {
   routes.route('/notifications', notificationRoutes(services));
   routes.route('/operator', operatorRoutes(services));
   routes.route('/archive', archiveRoutes(services));
+  routes.route('/briefing', briefingRoutes(services));
   routes.route('/continuity', continuityRoutes(services));
   routes.route('/family-members', familyMemberRoutes(services));
   routes.route('/family', familyRoutes(services));

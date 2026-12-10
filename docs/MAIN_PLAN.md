@@ -12,7 +12,7 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 | **F5 Lifetime memory vault and data rights** | Built (provenance, corrections, export, deletion journal, encrypted backup and restore) | |
 | **F6 Ingestion, learning and knowledge** | **Built:** life graph, timeline, goals and decisions; the **knowledge library** (notes and text/Markdown document ingestion, original kept, a source for every part, search, permission-gated labelled excerpts, proposals as unconfirmed candidates; [LIBRARY.md](LIBRARY.md)); retrieval precision 0.888 on 50 labelled questions (R5) | Only plain text and Markdown (no PDF, Word or OCR). Documents from real integrations need F8's connectors. Semantic search deferred (D7). |
 | **F7 Android, PWA and UX** | PWA built | No native Android shell, voice or avatar. No offline reading (by design). Not tested on real devices. |
-| **F8 Integrations, notifications and recording** | Framework with **local mock providers** and in-app notifications | No real integrations or accounts. No recording. Native notification access needs F7's native shell. |
+| **F8 Integrations, notifications and recording** | Framework with **local mock providers** and in-app notifications; the **daily briefing** (Today page: stored items with sources and times, unavailable sources named; [BRIEFING.md](BRIEFING.md)) | No real integrations or accounts. No recording. Native notification access needs F7's native shell. The briefing is not pushed or scheduled (no background jobs). |
 | **F9 Digital operator** | Built (local synthetic executors only) | |
 | **"F10" Encryption at rest** (owner-run) | Built, including the synthetic commitment and plaintext purge | **Production key storage** (decision 2) is undecided, so real data must wait. |
 | **F10 Family legacy** | Built: sharing classification, read-only family accounts, family history view (D-F1, D-F2, D-F4, D-F5) | **Posthumous release deferred** by the owner (D-F3). |
@@ -34,7 +34,6 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
 - **F7:** the native Android shell, voice (the microphone policy change must be approved), the optional avatar (needs D9), and offline reading (would reverse the decision that no private data is cached on a device).
 - **F8:**
   - real integrations (OAuth connectors, health monitor, revoke, access history);
-  - the **daily briefing** that names disconnected services;
   - Android notification and call-log access (native);
   - recording (switch, indicator, consent rules).
 - **F10:** posthumous release (D-F3, deferred).

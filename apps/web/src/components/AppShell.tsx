@@ -1,11 +1,12 @@
 import type { ReactNode } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { ChatIcon, LibraryIcon, LifeIcon, MemoryIcon, SettingsIcon, TasksIcon } from './icons';
+import { ChatIcon, LibraryIcon, TodayIcon, LifeIcon, MemoryIcon, SettingsIcon, TasksIcon } from './icons';
 import { RecoveryNotice } from './RecoveryNotice';
 import { StatusBanner } from './StatusBanner';
 
 const items: { to: string; label: string; icon: ReactNode; end?: boolean }[] = [
   { to: '/', label: 'Conversation', icon: <ChatIcon />, end: true },
+  { to: '/today', label: 'Today', icon: <TodayIcon /> },
   { to: '/memory', label: 'Memory', icon: <MemoryIcon /> },
   { to: '/life', label: 'Life', icon: <LifeIcon /> },
   { to: '/library', label: 'Library', icon: <LibraryIcon /> },

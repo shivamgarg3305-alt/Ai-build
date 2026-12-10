@@ -101,6 +101,10 @@ Imported text is cleaned: Unicode is normalised, and control and bidirectional-o
 
 Screening is a pattern list: defence in depth, not a guarantee. **The structural protection** is that imported text has no path to permissions, approvals, actions, memories or life records at all. No import changes any permission or creates any action (tested), and imported text never reaches an AI provider (Gemini stays disabled, and nothing in F8 sends it there).
 
+## Daily briefing
+
+The Today page uses imported records under the same rules as the analysis route (`analyse` grant, switch on, never excluded or quarantined) and names every source it could not use: see [BRIEFING.md](BRIEFING.md).
+
 ## Audit
 
 Every connection change, import, record exclusion, deletion and proposal is written in **one batch with its F2.5 audit-chain entry**:
