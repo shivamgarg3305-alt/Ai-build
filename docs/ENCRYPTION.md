@@ -714,6 +714,7 @@ The "Table" column is the table, or the area for groups of tables.
 | `family_sessions` | `token_hash`, ids, times | R | HMAC of the token under the session keys, in its own domain (never matches an owner session). |
 | **Knowledge library (F6, migration 0028, docs/LIBRARY.md)** | | | |
 | `library_items` | `title` | **E** | Rules as `conversations.title`. |
+| `goal_reviews` | `observations` (migration 0031) | **E** | The owner's notes in a recorded goal review; append-only; erased (NULL) on deletion. Kind, period, time zone and the snapshot of goal ids are R. |
 | `library_versions` | `content`, `source_name` | **E** | The original text and file name; rules as `memory_versions`. Erased: **T**. |
 | `library_versions` | `original` (migration 0030) | **E** | The original PDF or Word file of an imported document (base64, version 1 only, at most 768 KiB so the value stays within the 1 MiB limit of section 4). Erased with the item. `original_type` is R (structure). |
 | `library_items`, `library_versions` | kind, media type, version, sizes, status, times | R | Structure. |

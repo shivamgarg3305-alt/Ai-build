@@ -16,6 +16,7 @@ import {
   type TimelineResponse,
 } from '@assistant/shared';
 import { EvolutionPanel } from '../components/EvolutionPanel';
+import { GoalReviewPanel } from '../components/GoalReviewPanel';
 import { ExportPanel } from '../components/ExportPanel';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
 import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
@@ -54,6 +55,9 @@ const CHANGES_FOR: Record<LifeEntityType, LifeChangeInput['change'][]> = {
   person: ['evolved'], place: ['evolved'], event: [], experience: ['evolved'], project: ['evolved', 'progress'],
   goal: ['evolved', 'progress', 'state'], milestone: ['evolved', 'state'], decision: ['outcome', 'state'], preference: ['evolved'], belief: ['evolved'],
 };
+/** Principle 16: daily, monthly and lifelong goals; short, medium and long keep their earlier wording. */
+const horizonLabel = (h: string | undefined) => (h === 'daily' ? 'daily' : h === 'monthly' ? 'monthly' : h === 'lifelong' ? 'lifelong' : `${h ?? ''} term`);
+
 const VIEWS = [
   { id: 'timeline', label: 'Timeline', types: [] as LifeEntityType[] },
   { id: 'goals', label: 'Goals', types: ['goal', 'milestone'] as LifeEntityType[] },
@@ -71,7 +75,7 @@ const when = (t: { value: string; precision: string; end?: string | null } | nul
 function summary(e: LifeEntityInfo): string {
   const d = e.current?.details ?? {};
   const parts: string[] = [TYPE_LABEL[e.type]];
-  if (e.type === 'goal') parts.push(`${d.goalState ?? 'active'}`, `${d.horizon ?? ''} term`, d.targetDate ? `target ${d.targetDate}` : 'no target date', d.progress != null ? `${d.progress}% (your report)` : 'progress not recorded');
+  if (e.type === 'goal') parts.push(`${d.goalState ?? 'active'}`, horizonLabel(d.horizon), d.targetDate ? `${d.horizon === 'daily' ? 'for' : d.horizon === 'monthly' ? 'for' : 'target'} ${d.targetDate}` : d.horizon === 'lifelong' ? 'no end date' : 'no target date', d.progress != null ? `${d.progress}% (your report)` : 'progress not recorded');
   if (e.type === 'milestone') parts.push(d.milestoneState ?? 'pending');
   if (e.type === 'decision') parts.push(d.decisionState ?? 'decided');
   if (e.status !== 'active') parts.push(e.status);
@@ -100,7 +104,7 @@ export function LifePage() {
   const [open, setOpen] = useState<LifeEntityDetail | null>(null);
   const [asOf, setAsOf] = useState('');
   const [deleting, setDeleting] = useState<{ kind: 'entity' | 'link'; id: string } | null>(null);
-  const [draft, setDraft] = useState({ type: 'event' as LifeEntityType, title: '', date: '', precision: 'day', note: '', horizon: 'medium', options: '', chosen: '', reasoning: '', expected: '' });
+  const [draft, setDraft] = useState({ type: 'event' as LifeEntityType, title: '', date: '', precision: 'day', note: '', horizon: 'medium', period: '', options: '', chosen: '', reasoning: '', expected: '' });
   const [change, setChange] = useState<{ change: LifeChangeInput['change']; title: string; date: string; precision: string; note: string; progress: string; state: string; outcome: string; lessons: string } | null>(null);
   const [linkDraft, setLinkDraft] = useState({ relation: 'relates_to' as LifeRelation, target: '', reverse: false, note: '' });
 
@@ -148,7 +152,11 @@ export function LifePage() {
     event.preventDefault();
     if (!draft.title.trim()) return;
     const details: LifeDetails = {};
-    if (draft.type === 'goal') details.horizon = draft.horizon as LifeDetails['horizon'];
+    if (draft.type === 'goal') {
+      details.horizon = draft.horizon as LifeDetails['horizon'];
+      // Principle 16: a daily goal names its day, a monthly goal its month (the server checks the format).
+      if ((draft.horizon === 'daily' || draft.horizon === 'monthly') && draft.period.trim()) details.targetDate = draft.period.trim();
+    }
     if (draft.type === 'decision') {
       const options = draft.options.split(',').map((o) => o.trim()).filter(Boolean);
       if (options.length) details.options = options;
@@ -246,8 +254,14 @@ export function LifePage() {
           <>
             <label htmlFor="life-horizon" className="visually-hidden">Horizon</label>
             <select id="life-horizon" value={draft.horizon} onChange={(e) => setDraft({ ...draft, horizon: e.target.value })}>
-              {GOAL_HORIZONS.map((h) => <option key={h} value={h}>{h} term</option>)}
+              {GOAL_HORIZONS.map((h) => <option key={h} value={h}>{horizonLabel(h)}</option>)}
             </select>
+            {draft.horizon === 'daily' || draft.horizon === 'monthly' ? (
+              <>
+                <label htmlFor="life-goal-period">{draft.horizon === 'daily' ? 'Day (YYYY-MM-DD)' : 'Month (YYYY-MM)'}</label>
+                <input id="life-goal-period" type={draft.horizon === 'daily' ? 'date' : 'month'} value={draft.period} onChange={(e) => setDraft({ ...draft, period: e.target.value })} />
+              </>
+            ) : null}
           </>
         ) : null}
         {draft.type === 'decision' ? (
@@ -493,6 +507,7 @@ export function LifePage() {
         <LoadingPanel label="Loading your records" />
       ) : (
         <div className="panel">
+          {view === 'goals' ? <GoalReviewPanel /> : null}
           {entities.length === 0 ? <StatePanel title="Nothing recorded yet" description="Use the form above to record something." /> : (
             <ul className="session-list" aria-label={VIEWS.find((v) => v.id === view)!.label}>
               {entities.map((e) => (

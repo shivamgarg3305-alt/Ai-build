@@ -1,6 +1,11 @@
 import {
   briefingSchema,
   evolutionSchema,
+  goalReviewSchema,
+  goalReviewsResponseSchema,
+  type GoalReview,
+  type GoalReviewKind,
+  type RecordedGoalReview,
   type Evolution,
   type Briefing,
   libraryItemResponseSchema,
@@ -624,3 +629,16 @@ export const fetchBriefing = (date: string | undefined, timeZone: string, signal
 
 /** Principle 13: the owner's recorded preferences and beliefs over time (read-only). */
 export const fetchEvolution = (signal?: AbortSignal): Promise<Evolution> => apiRequest('/evolution', { schema: evolutionSchema, signal });
+
+// ---- Principle 16: goal reviews ----------------------------------------------------------------------------------------
+export const fetchGoalReview = (kind: GoalReviewKind, period: string | undefined, timeZone: string, signal?: AbortSignal): Promise<GoalReview> => {
+  const params = new URLSearchParams({ kind, tz: timeZone });
+  if (period) params.set('period', period);
+  return apiRequest(`/goals/review?${params.toString()}`, { schema: goalReviewSchema, signal });
+};
+export const fetchGoalReviews = async (kind: GoalReviewKind, signal?: AbortSignal): Promise<RecordedGoalReview[]> =>
+  (await apiRequest(`/goals/reviews?kind=${kind}`, { schema: goalReviewsResponseSchema, signal })).reviews;
+export const recordGoalReview = (input: { kind: GoalReviewKind; period: string; observations?: string; timeZone: string }): Promise<unknown> =>
+  apiRequest('/goals/reviews', { method: 'POST', body: input });
+/** Sensitive: may fail with reauth_required (403). */
+export const deleteGoalReview = (id: string): Promise<void> => apiRequest<void>(`/goals/reviews/${encodeURIComponent(id)}`, { method: 'DELETE' });

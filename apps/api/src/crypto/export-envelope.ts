@@ -69,6 +69,8 @@ export const checksummed = (content: ExportContent, archive: Record<string, unkn
           preferences: archive['preferences'],
           // F6: the library is covered when present (archives from before F6 have none and verify unchanged).
           ...(archive['library'] !== undefined ? { library: archive['library'] } : {}),
+          // Principle 16: recorded goal reviews, when present.
+          ...(archive['goalReviews'] !== undefined ? { goalReviews: archive['goalReviews'] } : {}),
         });
 
 /** Verifies an inner archive: its type, its required parts and its SHA-256 over them. */

@@ -107,7 +107,7 @@ Nothing is silently replaced: every version remains inspectable (`versions`).
 
 Goals have:
 
-- a horizon (`short`, `medium` or `long`; required);
+- a horizon (required): `daily` (its day as the target date), `monthly` (its month), `lifelong` (no target date), or `short`, `medium` or `long` as before. Daily, monthly and lifelong goals and their reviews: [GOALS.md](GOALS.md);
 - a state (`active`, `paused`, `completed`, `abandoned`; active by default);
 - an optional target date and owner-reported progress (0 to 100);
 - milestones: `milestone` records linked to the goal with `part_of`, with their own state (`pending`, `reached`, `dropped`);

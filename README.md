@@ -163,6 +163,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Excluded and quarantined items are only counted; superseded items never appear; unreadable dates are counted, never guessed.
   - No AI. Built when opened, not pushed.
   - See [docs/BRIEFING.md](docs/BRIEFING.md).
+- **Goals and reviews (Principle 16; synthetic data only):** daily (a day), monthly (a month) and lifelong goals alongside the existing short, medium and long ones, which are never remapped. Life → Goals → Reviews: daily, monthly and lifelong reviews built from recorded states and progress (completed, ongoing, not completed in its period, paused, cancelled), in the owner's time zone; nothing judged or estimated. Recorded reviews keep the owner's observations encrypted, are never replaced, are erased only through the deletion journal, and are archived. No reminders. See [docs/GOALS.md](docs/GOALS.md).
 - **Preferences and beliefs over time (Principle 13; read-only; synthetic data only):** Life → Preferences over time (`GET /evolution`). Preference memories and preference and belief life records, each version with its dates, evidence and source; support labelled (confirmed, documented, observed, AI interpretation, assumption); earlier and current side by side only when both are confirmed; corrections and contradictions shown, never resolved; no trait, label or profile inferred. See [docs/EVOLUTION.md](docs/EVOLUTION.md).
 - **Knowledge library (F6; synthetic data only):**
   - Notes, and imported plain-text and Markdown documents (up to 1 MB).

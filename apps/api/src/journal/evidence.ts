@@ -137,6 +137,14 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
     out.conflicts.push({ kind: 'life_entity', code: (await db.first('SELECT id FROM life_entities WHERE id = ?', [a.entity_id])) ? 'audit_names_live_record' : 'tombstone_missing' });
   }
 
+  // ---- Principle 16 recorded goal reviews (tombstones) ----
+  const goalReviews = await db.all<{ id: string; erased_at: string }>("SELECT id, erased_at FROM goal_reviews WHERE user_id = ? AND status = 'deleted'", [ownerId]).catch(() => []);
+  const reviewTomb = new Set(goalReviews.map((i) => i.id));
+  for (const i of goalReviews) classifyTombstone('goal_review', i.id, i.erased_at, 'goal.review_deleted', 'goal_review');
+  for (const a of audits.filter((x) => x.event === 'goal.review_deleted')) {
+    if (reviewTomb.has(a.entity_id ?? '')) continue;
+    out.conflicts.push({ kind: 'goal_review', code: (await db.first('SELECT id FROM goal_reviews WHERE id = ?', [a.entity_id]).catch(() => null)) ? 'audit_names_live_record' : 'tombstone_missing' });
+  }
   // ---- F6 knowledge-library items (tombstones) ----
   const libraryItems = await db.all<{ id: string; erased_at: string }>("SELECT id, erased_at FROM library_items WHERE user_id = ? AND status = 'deleted'", [ownerId]).catch(() => []);
   const libraryTomb = new Set(libraryItems.map((i) => i.id));
@@ -371,5 +379,7 @@ async function priorAgrees(db: Database, kind: JournalKind, e: JournalEntry): Pr
       return (await db.first('SELECT id FROM user_preferences WHERE id = ?', [e.record_id])) ? 'conflict' : 'ok';
     case 'library_item':
       return (await status('library_items')) === 'deleted' ? 'ok' : 'conflict';
+    case 'goal_review':
+      return (await status('goal_reviews')) === 'deleted' ? 'ok' : 'conflict';
   }
 }

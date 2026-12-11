@@ -180,6 +180,9 @@ async function exerciseEveryWritePath(s: S, onStep: () => Promise<void> = async 
   // F6 (migration 0030): a Word document, whose original file is kept with version 1.
   await importBinaryDocument({ db: s.db, userId: s.userId, auditKeys: s.services.config.auditKeys, now: s.clock.now() }, s.services.documentExtractor, { fileName: 'synthetic.docx', bytes: makeDocx(['Synthetic Word text']) });
   await onStep();
+  // Principle 16 (migration 0031): a recorded goal review with observations.
+  expect((await s.json('POST', '/goals/reviews', { kind: 'lifelong', period: 'lifelong', observations: 'Synthetic review observations' })).status).toBe(201);
+  await onStep();
   return { conv, m1, e1 };
 }
 
@@ -270,7 +273,7 @@ describe('F10.6 version binding', () => {
   it('migration 0021 (and 0027 for the family table added later) has an insert and an update rule for every table, naming every registered field', () => {
     const sql0021 = readFileSync(join(MIGRATIONS_DIR, '0021_dual_write_enforcement.sql'), 'utf8');
     // (0030 first: it replaces the library_versions rules of 0028, and the first match is the one checked.)
-    const sql = `${readFileSync(join(MIGRATIONS_DIR, '0030_library_original_files.sql'), 'utf8')}\n${sql0021}\n${readFileSync(join(MIGRATIONS_DIR, '0027_family_accounts.sql'), 'utf8')}\n${readFileSync(join(MIGRATIONS_DIR, '0028_knowledge_library.sql'), 'utf8')}`;
+    const sql = `${readFileSync(join(MIGRATIONS_DIR, '0031_goal_reviews.sql'), 'utf8')}\n${readFileSync(join(MIGRATIONS_DIR, '0030_library_original_files.sql'), 'utf8')}\n${sql0021}\n${readFileSync(join(MIGRATIONS_DIR, '0027_family_accounts.sql'), 'utf8')}\n${readFileSync(join(MIGRATIONS_DIR, '0028_knowledge_library.sql'), 'utf8')}`;
     for (const t of new Set(FIELD_REGISTRY.map((f) => f.table))) {
       for (const kind of ['insert', 'update']) {
         const body = new RegExp(`CREATE TRIGGER ${t}_dual_write_${kind} BEFORE ${kind.toUpperCase()} ON ${t}\\n([\\s\\S]*?)BEGIN`).exec(sql)?.[1];

@@ -19,7 +19,7 @@ import type { Database, SqlStatement } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
 
-export const JOURNAL_KINDS = ['memory', 'memory_candidate', 'life_entity', 'life_link', 'conversation', 'preference', 'integration_record', 'integration_records_provider', 'library_item'] as const;
+export const JOURNAL_KINDS = ['memory', 'memory_candidate', 'life_entity', 'life_link', 'conversation', 'preference', 'integration_record', 'integration_records_provider', 'library_item', 'goal_review'] as const;
 export type JournalKind = (typeof JOURNAL_KINDS)[number];
 export type JournalPhase = 'intent' | 'committed';
 export type JournalFailureCode = 'mac_invalid' | 'sequence_gap' | 'head_mismatch' | 'unknown_key_version';

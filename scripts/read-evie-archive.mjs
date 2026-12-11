@@ -70,12 +70,12 @@ const lifeOk = (l) => sha256(JSON.stringify({ entities: l.entities, links: l.lin
 let ok;
 if (e.content === 'evie-memory-export') ok = memoryOk(a);
 else if (e.content === 'evie-life-export') ok = lifeOk(a);
-else ok = memoryOk(a.memory) && lifeOk(a.life) && sha256(JSON.stringify({ memory: a.memory.sha256, life: a.life.sha256, conversations: a.conversations, preferences: a.preferences, ...(a.library !== undefined ? { library: a.library } : {}) })) === a.sha256;
+else ok = memoryOk(a.memory) && lifeOk(a.life) && sha256(JSON.stringify({ memory: a.memory.sha256, life: a.life.sha256, conversations: a.conversations, preferences: a.preferences, ...(a.library !== undefined ? { library: a.library } : {}), ...(a.goalReviews !== undefined ? { goalReviews: a.goalReviews } : {}) })) === a.sha256;
 if (a.format !== e.content || !ok) fail('the content does not match its checksum');
 writeFileSync(output, text, { mode: 0o600, flag: 'wx' });
 const counts =
   e.content === 'evie-archive'
-    ? `${a.memory.memories.length} memories, ${a.life.entities.length} life records, ${a.life.links.length} links, ${a.conversations.length} conversations, ${a.conversations.reduce((n, c) => n + c.messages.length, 0)} messages, ${a.preferences.length} preferences${a.library ? `, ${a.library.length} library items` : ''}`
+    ? `${a.memory.memories.length} memories, ${a.life.entities.length} life records, ${a.life.links.length} links, ${a.conversations.length} conversations, ${a.conversations.reduce((n, c) => n + c.messages.length, 0)} messages, ${a.preferences.length} preferences${a.library ? `, ${a.library.length} library items` : ''}${a.goalReviews ? `, ${a.goalReviews.length} goal reviews` : ''}`
     : e.content === 'evie-memory-export'
       ? `${a.memories.length} memories`
       : `${a.entities.length} life records, ${a.links.length} links`;

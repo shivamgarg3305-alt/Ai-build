@@ -760,7 +760,13 @@ export type LifeLinkStatus = (typeof LIFE_LINK_STATUSES)[number];
 export const LIFE_CHANGES = ['created', 'corrected', 'progress', 'state', 'outcome', 'evolved'] as const;
 export type LifeChange = (typeof LIFE_CHANGES)[number];
 export const TIME_PRECISIONS = ['instant', 'day', 'month', 'year', 'approximate'] as const;
-export const GOAL_HORIZONS = ['short', 'medium', 'long'] as const;
+/**
+ * Goal horizons. short / medium / long (F6) are kept as they are; daily / monthly / lifelong (Principle 16) carry their
+ * period: a daily goal's targetDate is its day (YYYY-MM-DD), a monthly goal's is its month (YYYY-MM), a lifelong goal
+ * has none. Existing goals are never remapped (docs/GOALS.md).
+ */
+export const GOAL_HORIZONS = ['short', 'medium', 'long', 'daily', 'monthly', 'lifelong'] as const;
+export type GoalHorizon = (typeof GOAL_HORIZONS)[number];
 export const GOAL_STATES = ['active', 'paused', 'completed', 'abandoned'] as const;
 export const MILESTONE_STATES = ['pending', 'reached', 'dropped'] as const;
 export const DECISION_STATES = ['decided', 'reversed'] as const;
@@ -1394,6 +1400,8 @@ export const evieArchiveSchema = z.object({
   preferences: z.array(archivePreferenceSchema),
   /** F6: the knowledge library (notes and documents with every version). Optional: archives made before F6 have none. */
   library: z.array(z.lazy(() => archiveLibraryItemSchema)).optional(),
+  /** Principle 16 (additive): recorded goal reviews. */
+  goalReviews: z.array(z.lazy(() => archiveGoalReviewSchema)).optional(),
   sha256: z.string(),
 });
 export type EvieArchive = z.infer<typeof evieArchiveSchema>;
@@ -1615,3 +1623,85 @@ export const evolutionSchema = z.object({
   limited: z.boolean(),
 });
 export type Evolution = z.infer<typeof evolutionSchema>;
+
+// ---- Principle 16: goal reviews (docs/GOALS.md) ----------------------------------------------------------------------
+
+export const GOAL_REVIEW_KINDS = ['daily', 'monthly', 'lifelong'] as const;
+export type GoalReviewKind = (typeof GOAL_REVIEW_KINDS)[number];
+/** A daily period is a date, a monthly period a month; a lifelong review has the period "lifelong". */
+export const goalReviewPeriodSchema = z.string().regex(/^(\d{4}-(0[1-9]|1[0-2])(-(0[1-9]|[12]\d|3[01]))?|lifelong)$/);
+
+export const GOAL_REVIEW_NOTICE =
+  'Built from what you recorded: goal states, your progress reports and target periods. EVIE does not judge success, infer motivation or estimate progress. "Not completed in its period" only means no completion was recorded by the end of the period.';
+
+export const goalReviewGoalSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  horizon: z.enum(GOAL_HORIZONS),
+  /** The goal's period (its day or month), or null for a lifelong goal. */
+  period: z.string().nullable(),
+  state: z.enum(GOAL_STATES),
+  /** The owner's last reported progress (0 to 100), or null when never reported. Never computed. */
+  progress: z.number().int().nullable(),
+  /** Progress and state changes recorded in the reviewed period (lifelong: all), oldest first. */
+  updates: z.array(z.object({ version: z.number().int().positive(), change: z.string(), note: z.string().nullable(), progress: z.number().int().nullable(), state: z.string().nullable(), recordedAt: z.string(), localDate: z.string() })),
+});
+export const goalReviewGroupsSchema = z.object({
+  completed: z.array(goalReviewGoalSchema),
+  ongoing: z.array(goalReviewGoalSchema),
+  /** Active, and the period has ended (in the review's time zone) with no completion recorded. */
+  notCompletedInPeriod: z.array(goalReviewGoalSchema),
+  paused: z.array(goalReviewGoalSchema),
+  /** Recorded as abandoned (cancelled). */
+  cancelled: z.array(goalReviewGoalSchema),
+});
+export const goalReviewSchema = z.object({
+  kind: z.enum(GOAL_REVIEW_KINDS),
+  period: z.string(),
+  timeZone: z.string(),
+  /** The owner's local date when this was built (decides whether a period has ended). */
+  today: z.string(),
+  notice: z.string(),
+  groups: goalReviewGroupsSchema,
+});
+export type GoalReview = z.infer<typeof goalReviewSchema>;
+
+export const recordGoalReviewRequestSchema = z.strictObject({
+  kind: z.enum(GOAL_REVIEW_KINDS),
+  period: goalReviewPeriodSchema,
+  observations: z.string().trim().min(1).max(4000).optional(),
+  timeZone: z.string().min(1).max(64).optional(),
+});
+
+/** A recorded review: the owner's observations and which goals were in which group then (ids only; titles live). */
+export const recordedGoalReviewSchema = z.object({
+  id: z.string(),
+  kind: z.enum(GOAL_REVIEW_KINDS),
+  period: z.string(),
+  timeZone: z.string(),
+  observations: z.string().nullable(),
+  snapshot: z.object({
+    completed: z.array(z.string()),
+    ongoing: z.array(z.string()),
+    notCompletedInPeriod: z.array(z.string()),
+    paused: z.array(z.string()),
+    cancelled: z.array(z.string()),
+  }),
+  /** The goals' current titles (a goal deleted since shows as null). */
+  titles: z.record(z.string(), z.string().nullable()),
+  recordedAt: z.string(),
+});
+export type RecordedGoalReview = z.infer<typeof recordedGoalReviewSchema>;
+export const goalReviewsResponseSchema = z.object({ reviews: z.array(recordedGoalReviewSchema) });
+
+/** Archive (R4 format, additive): recorded reviews; absent in archives made before Principle 16. */
+export const archiveGoalReviewSchema = z.object({
+  id: z.string(),
+  kind: z.enum(GOAL_REVIEW_KINDS),
+  period: goalReviewPeriodSchema,
+  timeZone: z.string(),
+  observations: z.string().nullable(),
+  snapshot: recordedGoalReviewSchema.shape.snapshot,
+  recordedAt: z.string(),
+});
+export type ArchivedGoalReview = z.infer<typeof archiveGoalReviewSchema>;

@@ -51,7 +51,7 @@ Evidence names the document and its tests.
 | 13 | Historical personality and preference evolution | COMPLETE (local) | Life → Preferences over time (EVOLUTION.md; `p13-evolution.test.ts`): preference memories and preference and belief life records over time, with provenance, support labels, comparisons only when confirmed, corrections and contradictions shown, and nothing inferred. Limit: a memory correction cannot distinguish a change from a fix. |
 | 14 | Personal knowledge management and learning | PARTIAL | Knowledge library (text, Markdown, PDF, Word); no OCR or images; learning from AI BLOCKED (G-AI). |
 | 15 | Decision history and outcome learning | COMPLETE (provider-independent) | Decisions with outcomes and lessons (LIFE.md); related decisions in reasoning context (R5). |
-| 16 | Daily, monthly and lifelong goal tracking | PARTIAL | Goals with horizons `short`, `medium`, `long`, milestones and evidence-backed completion (LIFE.md); no daily or monthly cadence or periodic review. |
+| 16 | Daily, monthly and lifelong goal tracking | COMPLETE (local) | GOALS.md (`p16-goals.test.ts`): daily, monthly and lifelong horizons with enforced periods; daily, monthly and lifelong reviews built from recorded states and progress, time-zone aware; recorded reviews append-only, encrypted, journaled on erasure, archived. Reviews are opened by the owner: no reminders (background jobs not enabled). |
 | 17 | Secure identity, authentication and account recovery | COMPLETE | F2: sessions, trusted devices, recovery codes, re-authentication. Passkeys deferred by decision. |
 | 18 | Integration health monitoring | PARTIAL | Health separate from credentials, outages recorded and shown (R7). Checks run on request; no scheduled monitor (background jobs BLOCKED). |
 | 19 | Transparent activity history | COMPLETE | Hash-chained audit, per-provider access history, sources per reply. |
@@ -84,5 +84,4 @@ Evidence names the document and its tests.
 
 These are approved by the principles but were not tracked as open in MAIN_PLAN.md. Each is listed, not designed. (Principle 13 was listed here and is now built; EVOLUTION.md.)
 
-- **Principle 16:** goal horizons are short, medium and long; daily and monthly tracking and periodic review are not built.
 - **Principle 25:** multiple AI specialists through one interface (needs G-AI).

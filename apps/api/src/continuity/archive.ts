@@ -29,6 +29,8 @@ import type { SessionKey } from '../env';
 import { exportLife } from '../life/graph';
 import { exportMemories } from '../memory/vault';
 import { exportLibrary, importLibraryStatements, type ArchivedLibraryItem } from '../library/library';
+import { exportGoalReviews, importGoalReviewStatements } from '../life/goals';
+import type { ArchivedGoalReview } from '@assistant/shared';
 
 export interface ArchiveContext {
   db: Database;
@@ -86,7 +88,9 @@ export async function exportArchive(ctx: ArchiveContext): Promise<EvieArchive> {
     [ctx.userId],
   ))).map((p) => ({ id: p.id, text: p.text, createdAt: p.created_at }));
   const library = await exportLibrary(ctx);
-  const body = { format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences, library };
+  // Principle 16: recorded goal reviews (present only when there are some, so earlier archives stay byte-identical).
+  const goalReviews = await exportGoalReviews(ctx);
+  const body = { format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences, library, ...(goalReviews.length > 0 ? { goalReviews } : {}) };
   return { ...body, sha256: await sha256Hex(checksummed('evie-archive', body)) };
 }
 
@@ -229,6 +233,8 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
     throw new ArchiveImportError('unsupported_record', error instanceof Error ? error.message : 'library');
   }
   report.libraryItems = (a.library ?? []).length;
+  // 5c. Principle 16: recorded goal reviews.
+  s.push(...(await importGoalReviewStatements(ctx.db, uid, (a.goalReviews ?? []) as ArchivedGoalReview[])));
 
   // 6. One atomic batch with its audit entry (counts only: no content, no content hash).
   await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {

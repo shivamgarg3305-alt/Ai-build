@@ -46,6 +46,8 @@ The passphrase is chosen by the owner at export time. It is not the account pass
                  original (F6, optional, version 1 of an imported PDF or Word file only):
                    { type: "application/pdf" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                      base64: the original file, standard base64 }
+  goalReviews:   [ { id, kind, period, timeZone, observations (or null), snapshot: { completed, ongoing,
+                     notCompletedInPeriod, paused, cancelled: [goal ids] }, recordedAt } ]   (Principle 16; optional)
   sha256 }
 ```
 
@@ -106,7 +108,7 @@ Each checksum is a lowercase hex SHA-256 over the UTF-8 bytes of `JSON.stringify
 | --- | --- |
 | memory export | `memories` |
 | life export | `{"entities": entities, "links": links}` |
-| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}`, plus `"library": library` at the end when the archive has one (F6; archives made before F6 have none) |
+| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}`, plus `"library": library` at the end when the archive has one (F6; archives made before F6 have none), then `"goalReviews": goalReviews` when present (Principle 16) |
 
 A reader checks all three. EVIE's import refuses an archive whose checksum does not match.
 

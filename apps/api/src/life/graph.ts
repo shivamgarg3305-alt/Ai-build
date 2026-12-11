@@ -325,6 +325,18 @@ function withDefaults(type: LifeEntityType, d: LifeDetails): LifeDetails {
   return d;
 }
 
+/**
+ * Principle 16: a daily goal names its day and a monthly goal its month (targetDate); a lifelong goal has no target
+ * date. short / medium / long keep their existing, optional target date.
+ */
+function checkGoalPeriod(d: LifeDetails): void {
+  const t = d.targetDate ?? null;
+  const realDay = (v: string) => /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(v) && new Date(`${v}T00:00:00Z`).toISOString().slice(0, 10) === v;
+  if (d.horizon === 'daily' && !(t && realDay(t))) throw invalid('details.targetDate', 'A daily goal needs its day as the target date (YYYY-MM-DD).');
+  if (d.horizon === 'monthly' && !(t && /^\d{4}-(0[1-9]|1[0-2])$/.test(t))) throw invalid('details.targetDate', 'A monthly goal needs its month as the target date (YYYY-MM).');
+  if (d.horizon === 'lifelong' && t) throw invalid('details.targetDate', 'A lifelong goal has no target date.');
+}
+
 const searchTextOf = lifeSearchText; // (crypto/search-text since F10.8, unchanged)
 
 /**
@@ -333,7 +345,8 @@ const searchTextOf = lifeSearchText; // (crypto/search-text since F10.8, unchang
  */
 function checkTransition(type: LifeEntityType, change: LifeChange, before: LifeDetails | null, after: LifeDetails, note: string | null, evidence: LifeEvidence): void {
   if (change !== 'created' && change !== 'corrected' && !CHANGES[change].includes(type)) throw invalid('change', `A ${type} cannot record "${change}".`);
-  if (!before && type === 'goal' && !after.horizon) throw invalid('details.horizon', 'A goal needs a horizon: short, medium or long.');
+  if (!before && type === 'goal' && !after.horizon) throw invalid('details.horizon', 'A goal needs a horizon: daily, monthly, lifelong, short, medium or long.');
+  if (type === 'goal') checkGoalPeriod(after);
   const progressChanged = (after.progress ?? null) !== (before?.progress ?? null) && after.progress !== undefined && after.progress !== null;
   if (progressChanged && !FIRM.includes(evidence.kind)) throw invalid('details.progress', 'Progress can only be recorded from the owner or a source, never inferred.');
   if (progressChanged && !note) throw invalid('note', 'Say what the progress is based on.');

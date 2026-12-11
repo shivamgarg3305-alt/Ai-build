@@ -90,6 +90,8 @@ export const FIELD_REGISTRY: readonly EncryptedFieldSpec[] = [
   spec('library_items', 'title'),
   spec('library_versions', 'content', { version: 'version' }),
   spec('library_versions', 'source_name', { version: 'version' }),
+  // Principle 16 (migration 0031): the owner's observations in a recorded goal review.
+  spec('goal_reviews', 'observations'),
   // F6 (migration 0030): the original PDF or Word file (base64) of an imported document, on version 1.
   spec('library_versions', 'original', { version: 'version' }),
 ];
