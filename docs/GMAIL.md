@@ -2,7 +2,8 @@
 
 **Status: preparation only. Gmail is not connected, not registered and not usable.** No real account, OAuth client,
 token or email has been used. Everything below that involves credentials is a **proposal awaiting the owner's
-approval**; nothing in it is built.
+approval**; nothing in it is built. Google's requirements in section 2 were checked against Google's own documentation
+on 2026-12-11.
 
 ## 1. What exists (groundwork, synthetic tests only)
 
@@ -23,21 +24,33 @@ through an in-memory transport; the network is blocked).
 | Health | `check` calls the profile endpoint; credential problems return `expired`/`invalid`, outages throw `ProviderUnavailableError`, recorded by the existing health mechanism (migration 0029). No request is made without a usable token. |
 | Not reachable | Not in `INTEGRATION_CATALOGUE`, not in the provider registry, no transport that touches the network (tested). |
 
-## 2. What is missing, and needs approval before it is built
+## 2. Google's requirements (verified 2026-12-11 against official Google documentation)
 
-1. **The credential design (section 3).**
-2. **A Google Cloud project with an OAuth client.** The owner creates it: Gmail API enabled, OAuth consent screen, a "Web application" client. Google charges nothing for this or for the Gmail API at personal volumes.
-   - Google classes Gmail scopes, `gmail.metadata` included, as **restricted**. An app left in **Testing** status, with the owner as its only test user, needs no Google verification, but Google expires its refresh tokens after **7 days**, so EVIE would ask for reconnection weekly.
-   - Publishing the app avoids that, but restricted scopes then need Google's verification and possibly a third-party security assessment, which can cost money.
-   - Recommendation: Testing status. **Owner decision.** Google's current policy should be re-checked at that time.
-3. **The OAuth scope.**
-   - Proposed: `gmail.metadata` (headers and labels only).
-   - `gmail.readonly` would add message bodies. It is not proposed.
-4. **An origin for the redirect URI.** For example `https://<origin>/api/v1/integrations/gmail/callback`. Local development can use `http://localhost:8787`. Production hosting is not approved.
-5. **Code after approval:**
+| Question | What Google states | Source |
+|---|---|---|
+| Is `gmail.metadata` restricted? | **Yes.** It is listed under "Restricted scopes" ("View your email message metadata such as labels and headers, but not the email body"), as is `gmail.readonly`. Restricted scopes "require restricted scope OAuth App Verification". | developers.google.com/workspace/gmail/api/auth/scopes |
+| Is `q` allowed with it? | **No.** On `users.messages.list`, `q`: "Parameter cannot be used when accessing the api using the gmail.metadata scope." `labelIds` is a separate parameter. The adapter already sends no `q`. | developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list |
+| Testing-mode refresh tokens | A project with an external user type and publishing status "Testing" "is issued a refresh token expiring in 7 days" (unless only name, email and profile scopes are requested). Testing also has a tester warning screen and a user cap. | developers.google.com/identity/protocols/oauth2 ("Refresh token expiration"); …/production-readiness/restricted-scope-verification |
+| Other ways a refresh token stops working | The user revokes access; unused for six months; **the user changed their password and the token contains Gmail scopes**; more than 100 live refresh tokens per Google Account per client (the oldest is invalidated without warning). | developers.google.com/identity/protocols/oauth2 |
+| Verification and security assessment | Apps using restricted scopes need restricted-scope verification **unless an exception applies**. "If you store restricted scope data on servers (or transmit), then you must go through a security assessment", annually, by a Google-approved third party. **Exceptions** include personal use ("not shared with anyone else or will be used by fewer than 100 people (all of whom are known personally to you)") and development, testing and staging. A personal-use app passes the "unverified app" screen, under a user cap. | …/restricted-scope-verification; developers.google.com/identity/protocols/oauth2/policies |
+| Local development redirect URI | Redirect URIs must use HTTPS, but "Localhost URIs (including localhost IP address URIs) are exempt". Raw IP hosts are refused except localhost. No wildcards, fragments, userinfo, path traversal or open redirects. The TLD must be on the public suffix list. Google's own examples use `http://localhost:8080` for testing. | developers.google.com/identity/protocols/oauth2/web-server ("Redirect URI validation rules") |
+
+**What this means for EVIE:**
+
+- Because EVIE **stores** Gmail headers on its server, a *verified, public* app would need the annual third-party assessment, which is a cost.
+- EVIE is a single-owner app, so it fits Google's **personal-use** and **development/testing** exceptions, and no verification or assessment is required.
+- **Not confirmed by the documentation:** whether an unverified app in "In production" status under the personal-use exception escapes the 7-day refresh-token limit. The documentation ties that limit only to "Testing" status. This stays an open question and must not be assumed.
+
+## 3. What is missing before Gmail can be connected
+
+1. The owner's decisions (section 5).
+2. **A Google Cloud project with an OAuth client**, created by the owner: Gmail API enabled, OAuth consent screen with an external user type left in **Testing** with the owner as the only test user, and a "Web application" client.
+   - The redirect URI is `http://localhost:8787/api/v1/integrations/gmail/callback` for development.
+   - Any other origin must be HTTPS. Production hosting is not approved.
+3. **Code, after approval:**
    - a migration adding `gmail` to the provider CHECK and `email` to the record-kind CHECK (`integration_records` is a rebuilt table, migration 0024, so this goes through the guarded rebuild path);
    - the catalogue entry (`kind` widened from `mock` to `real`);
-   - the credential table and module;
+   - the credential table, module and the registry extension in section 4.4;
    - the OAuth start and callback routes;
    - a real transport (`fetch` with a timeout, to `gmail.googleapis.com` and `oauth2.googleapis.com` only);
    - the Integrations card;
@@ -45,70 +58,88 @@ through an in-memory transport; the network is blocked).
 
    The real connection is then tested once with the owner's account, only on the owner's instruction.
 
-## 3. Credential-storage proposal (for owner approval)
+## 4. Proposed design (recommended defaults, pending owner approval)
 
-### 3.1 OAuth flow
+### 4.1 Recommended defaults
+
+| # | Default | Trade-off |
+|---|---|---|
+| 1 | **Read-only `gmail.metadata`** (subject, sender, date; labels available) | Least access Google offers for mail. **But it is still restricted**, and no full-text search is possible (`q` is refused). Owner-side triage would need `gmail.readonly` (bodies), which is not proposed. |
+| 2 | **Refresh token encrypted with EVIE's existing data key (option A)** | No new key or ceremony; the existing rotation and recovery apply. **Weaknesses** are in section 4.4: a DK compromise now also grants live Gmail access, and a ciphertext-only column needs a registry extension. Option B (a separate credential key) narrows only the DK-alone compromise case, at the cost of a new key and a recovery-key ceremony. |
+| 3 | **Testing mode, for development only** | No verification or assessment, but a **7-day** refresh token: weekly reconnection, a tester warning screen and a user cap. Not a long-term mode. |
+| 4 | **After a restore, Gmail tokens are erased and connections marked `expired`** | Stronger than marking expired alone. A restore from an older backup would otherwise bring back a token the owner had since disconnected (section 4.4). The cost is one deliberate reconnection after each restore. |
+| 5 | **Credentials never in archive exports** | Already true: the whole-archive export (R4) excludes integrations entirely by design (`apps/api/src/continuity/archive.ts`). The implementation adds a test that the credential table is never read by export code. |
+| 6 | **No AI provider receives Gmail data without separate approval** | Gate G-AI stays closed. Even after G-AI, Gmail records reach a provider only with an explicit, separate owner approval for Gmail plus the `analyse` grant. Tokens never reach any provider. |
+
+### 4.2 OAuth flow
 
 Authorization code flow with PKCE, server-side (a confidential client):
 
 1. **Start.** Settings → Integrations → Connect Gmail.
-   - It needs the owner's recent re-authentication (as connecting does today) and the integrations switch on.
-   - The server creates a random 256-bit `state` and a PKCE verifier, stores their hashes bound to the owner's session (single use, 10 minutes), and redirects to Google with:
+   - It needs the owner's recent re-authentication, the integrations switch on, and **encryption at rest active and verified** (section 4.4).
+   - The server creates a random 256-bit `state` and a PKCE verifier, and stores their hashes bound to the owner's session (single use, 10 minutes).
+   - It redirects to Google with:
      - `scope=gmail.metadata`;
      - `access_type=offline` and `prompt=consent`;
      - `code_challenge_method=S256`.
 2. **Callback** (same origin).
-   - The server checks `state` against the session, consumes it, and exchanges the code at `oauth2.googleapis.com/token` with the verifier and the client secret.
+   - The server checks and consumes `state`, then exchanges the code at `oauth2.googleapis.com/token` with the verifier and the client secret.
    - It refuses the result unless the granted scope is exactly `gmail.metadata`.
-   - It stores the refresh token encrypted (3.2), then creates the connection in one batch with its audit entry.
-   - **The connection starts with no permissions**, as today: `read` and `analyse` are granted separately.
-3. **Use.**
-   - Each import or check obtains a fresh access token from the refresh token.
-   - **Access tokens are never stored.** They live in memory only for the request (at most their 1-hour lifetime).
+   - It stores the refresh token encrypted, then creates the connection in one batch with its audit entry.
+   - **The connection starts with no permissions**, as today.
+3. **Use.** Each import or check obtains a fresh access token. **Access tokens are never stored**: they are kept in memory for one request (at most about an hour).
 4. **Failures.**
-   - `invalid_grant` (expired, revoked or password changed) moves the connection to `expired` or `error` through the existing path, with "Reconnect" offered.
-   - A network failure is unavailability (health), not a credential problem.
+   - `invalid_grant` (expired, revoked or password changed) moves the connection to `expired` or `error` through the existing path, with "Reconnect".
+   - A network failure is unavailability (health, migration 0029), not a credential problem.
 
-### 3.2 Encryption
-
-| Option | Description | Effect on the approved architecture |
-|---|---|---|
-| **A (recommended)** | The refresh token is encrypted with the owner's existing **data key (DK)** through the existing field encryption: AES-256-GCM, a fresh nonce, associated data binding table, column, row id, owner and key version. It goes in a new table `integration_credentials` (connection id, token ciphertext, granted scope, issued time). **Ciphertext only from the start:** no plaintext column, no dual-write phase. `credential_ref` stays an opaque pointer to that row. | **None:** no new key, ceremony or configuration. DK rotation, re-wrapping and recovery cover it automatically. |
-| B | A new per-owner **credential key (CK)**, wrapped like the DK under the WK and the RK, used only for credentials. | Adds a key to the approved hierarchy and needs a recovery-key ceremony. Stronger separation: a DK compromise or a content-decryption path cannot read tokens. |
-
-The client secret is **not** in the database: it is a server secret held like the other server keys (ENCRYPTION.md section 6).
-
-### 3.3 Key ownership, rotation, expiry, revocation
+### 4.3 Expiry, rotation and revocation
 
 | Topic | Proposal |
 |---|---|
-| Ownership | The DK (option A) is per owner, wrapped by the server wrapping key and the owner's offline recovery key, as today. Google's client secret belongs to the owner's Google Cloud project. |
-| Rotation | Refresh token: if Google returns a new one on refresh, it replaces the old one atomically. DK rotation re-encrypts it like any field. Client secret: Google allows two at once; the config is versioned (`GOOGLE_OAUTH_CLIENT_SECRETS=v2:…,v1:…`) like the other server keys. |
-| Expiry | Access token: about 1 hour, never stored. Refresh token: 7 days in Testing status. Google may also revoke it after a password change or 6 months unused. Each case shows as `expired` with "Reconnect", under the existing rules. |
-| Revocation | Disconnect, in one batch: erase the ciphertext row (not a tombstone), set the connection to disconnected, revoke every grant, and write the audit entry. Then a best-effort call to `oauth2.googleapis.com/revoke`. If that call fails, the token is still gone locally, and the owner is told to remove EVIE under Google Account → Security → Third-party access. Revocation on Google's side is detected at the next use. |
-| Backup and recovery | Backups contain the token **encrypted**. A restore needs the keys, as for all data. Risk: a stolen backup together with the keys would expose the token. Mitigation: revoking at Google invalidates every copy at once. Recommendation: after a restore, existing Gmail connections are set to `expired` so the owner reconnects deliberately. Whole-archive **exports (R4) exclude credentials entirely.** |
+| Expiry | Access token: about 1 hour, never stored. Refresh token: 7 days in Testing; otherwise ended by revocation, six months unused, a password change, or the 100-token limit. All show as `expired` with Reconnect. |
+| Rotation | If Google returns a new refresh token, it replaces the old one atomically. The client secret is versioned (`GOOGLE_OAUTH_CLIENT_SECRETS=v2:…,v1:…`) like the other server keys. |
+| Revocation | Disconnect, in one batch: erase the ciphertext row (not a tombstone), set the connection to disconnected, revoke every grant, and write the audit entry. Then a best-effort call to `oauth2.googleapis.com/revoke`. **If that call fails**, the card says so persistently and directs the owner to Google Account → Security → Third-party access, because older backups may still hold the token (4.4). |
 
-### 3.4 Isolation from AI providers
+### 4.4 Does option A really fit the key lifecycle? (checked against ENCRYPTION.md)
 
-- Tokens are read only by the credential module. Context building, retrieval, analysis, the briefing and exports never read `integration_credentials` (a test will enforce that).
-- Tokens never appear in logs (redacted), audit metadata (fingerprint only), API responses or notifications.
-- AI providers remain disabled (gate G-AI). Even when enabled, they receive only screened record content under the existing permission rules, never a credential.
-- Gmail content itself reaches an AI provider only under the G-AI decision and the `analyse` permission. That is a separate decision from this proposal.
+| Area | Fits? | Finding |
+|---|---|---|
+| Field format and binding (section 4) | Yes | `enc:v1`, AES-256-GCM, with associated data binding table, column, row id, owner, record version and DK version. A token cannot be moved to another row or owner. |
+| Key hierarchy (section 3) | Yes, with a caveat | No new key. The DK's stated purpose is "every personal field"; a credential is a *capability*, not content. That is a purpose stretch, recorded rather than hidden. |
+| Precondition | **Gap** | Option A needs the owner's DK, which exists only once encryption at rest is initialised. Gmail connection must be **refused unless encryption is active and verified**; it must never fall back to plaintext. Gmail therefore depends on the owner having activated F10 encryption. |
+| Ciphertext-only column | **Gap** | The encrypted-field registry (`encrypted-storage.ts`) assumes plaintext and copy pairs moving through dual-write, backfill, verification and purge. A token is ciphertext-only from the first write. The registry needs a "ciphertext-only" class, so that verification, the byte scan and DK re-encryption cover it. **Without it, DK rotation would skip the token**: the old DK version could then never be retired, or, if forced, the token would become unreadable. To be built and tested with the credential table. |
+| DK rotation (section 15) | Yes, once the class exists | The resumable re-encryption job re-encrypts the token like any field. |
+| WK rotation | Yes | Only the DK is re-wrapped; nothing to do for tokens. |
+| Recovery key | Yes | The RK recovers the DK and therefore the token. A restore then erases tokens anyway (default 4). |
+| Backups (section 11, F10.11) | Yes, with a risk | A backup holds the token under the DK and the backup key. **Risk:** credential erasure is not a deletion-journal kind, so restoring a backup from before a disconnect would resurrect the token. Default 4 (erase all Gmail tokens in the existing audited `database.restored` batch) closes that for restores. A stolen backup plus its keys still exposes a token that was never revoked at Google. |
+| Compromise response (section 15) | **Needs an addition** | With option A, a DK compromise is also a **live Gmail capability**, not only data exposure. The compromise runbook gains a step: revoke EVIE at Google and erase stored tokens before re-keying. (Option B would help only if the DK leaked without the WK, because both keys are wrapped by the same WK.) |
+| Exports | Yes | Integrations are not part of the archive format. |
+| Logs, audit, API | Yes, by rule | Tokens are redacted from logs and transport errors, never in audit metadata (fingerprint only), and never in responses or notifications. The existing byte-scan exemption for the mock reference does **not** extend to Gmail. |
 
-### 3.5 Secrets and configuration
+**Conclusion:** option A fits the approved key hierarchy and its rotation and recovery paths **only together with three additions**: the encryption-active precondition, the ciphertext-only registry class, and the compromise-runbook step. Default 4 is also required to avoid resurrecting tokens on restore. Without these, option A is not compatible.
+
+### 4.5 Isolation from AI providers
+
+- Tokens are read only by the credential module. Context building, retrieval, analysis, the briefing and exports never read the credential table; a test will enforce that.
+- Gate G-AI stays closed. Gmail content needs its own approval in addition to G-AI and the `analyse` grant (default 6).
+
+### 4.6 Secrets and configuration
 
 | Item | Secret? | Where |
 |---|---|---|
 | `GOOGLE_OAUTH_CLIENT_ID` | No | Server configuration |
 | `GOOGLE_OAUTH_CLIENT_SECRETS` (versioned) | **Yes** | Server secret store (ENCRYPTION.md section 6); never in the repository, the database or backups. Covered by the startup check against secret reuse. |
-| Redirect URI | No | Derived from the approved origin; registered in the Google client |
-| Outbound hosts | No | `oauth2.googleapis.com`, `gmail.googleapis.com`, and the owner's browser to `accounts.google.com` |
-| Encryption keys | Existing | Option A needs no new key; option B adds the CK. |
+| Redirect URI | No | `http://localhost:8787/api/v1/integrations/gmail/callback` in development; HTTPS on any approved origin |
+| Outbound hosts | No | `oauth2.googleapis.com` and `gmail.googleapis.com`; the owner's browser goes to `accounts.google.com` |
+| Encryption keys | Existing | Option A: none new. Encryption at rest must be active. |
 
-### 3.6 Decisions requested
+## 5. Owner decisions still open
 
-1. Approve the flow (3.1) and the `gmail.metadata` scope.
-2. Choose encryption option **A** (recommended) or **B**.
-3. Choose Testing status (weekly reconnection) or publishing with Google verification.
-4. Approve the post-restore rule (reconnect after a restore) and excluding credentials from exports.
-5. Approve creating the Google Cloud project and OAuth client (done by the owner) and an origin for the redirect URI.
+1. Approve the six defaults in 4.1 (or change any of them). In particular, option A **with** the three additions in 4.4, or option B.
+2. Long-term mode after development:
+   - stay in Testing (weekly reconnection);
+   - personal-use "In production" unverified (token lifetime under that mode **not confirmed** by Google's documentation; to be tested);
+   - or verification with the annual assessment (cost).
+3. Create the Google Cloud project and OAuth client (owner action), and approve the localhost redirect URI for development.
+4. Approve activating encryption at rest (F10) on the real installation before Gmail, as option A requires.
+5. Separately and later: whether any Gmail content may ever reach an AI provider (G-AI).
