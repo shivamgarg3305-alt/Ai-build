@@ -163,6 +163,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - Excluded and quarantined items are only counted; superseded items never appear; unreadable dates are counted, never guessed.
   - No AI. Built when opened, not pushed.
   - See [docs/BRIEFING.md](docs/BRIEFING.md).
+- **Preferences and beliefs over time (Principle 13; read-only; synthetic data only):** Life → Preferences over time (`GET /evolution`). Preference memories and preference and belief life records, each version with its dates, evidence and source; support labelled (confirmed, documented, observed, AI interpretation, assumption); earlier and current side by side only when both are confirmed; corrections and contradictions shown, never resolved; no trait, label or profile inferred. See [docs/EVOLUTION.md](docs/EVOLUTION.md).
 - **Knowledge library (F6; synthetic data only):**
   - Notes, and imported plain-text and Markdown documents (up to 1 MB).
   - **PDF and Word (`.docx`), up to 768 KB:** text extracted in a sandboxed worker thread (memory and time limits, zip-bomb guard), then handled exactly like an imported text document; the original file is kept encrypted, downloadable, and included in the whole-archive export. Scans (no OCR), images, `.doc` and password-protected files are refused.

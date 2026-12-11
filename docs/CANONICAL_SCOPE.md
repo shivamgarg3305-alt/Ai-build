@@ -48,7 +48,7 @@ Evidence names the document and its tests.
 | 10 | Sustainable free-first operating model | PARTIAL; **UNVERIFIED** | ₹0 design, no billing, cost status; no host yet (gate H). |
 | 11 | Facts, evidence, assumptions and uncertainty distinguished | COMPLETE (provider-independent) | EVIDENCE.md, evaluation harness; real-model adherence G-AI. |
 | 12 | Memory correction, updating, exclusion and deletion | COMPLETE | MEMORY.md, deletion journal. |
-| 13 | Historical personality and preference evolution | PARTIAL | Preferences and beliefs are versioned life records with history; personality layer versioned (1.0.0). No view of personality evolution over time. |
+| 13 | Historical personality and preference evolution | COMPLETE (local) | Life → Preferences over time (EVOLUTION.md; `p13-evolution.test.ts`): preference memories and preference and belief life records over time, with provenance, support labels, comparisons only when confirmed, corrections and contradictions shown, and nothing inferred. Limit: a memory correction cannot distinguish a change from a fix. |
 | 14 | Personal knowledge management and learning | PARTIAL | Knowledge library (text, Markdown, PDF, Word); no OCR or images; learning from AI BLOCKED (G-AI). |
 | 15 | Decision history and outcome learning | COMPLETE (provider-independent) | Decisions with outcomes and lessons (LIFE.md); related decisions in reasoning context (R5). |
 | 16 | Daily, monthly and lifelong goal tracking | PARTIAL | Goals with horizons `short`, `medium`, `long`, milestones and evidence-backed completion (LIFE.md); no daily or monthly cadence or periodic review. |
@@ -82,8 +82,7 @@ Evidence names the document and its tests.
 
 ## 4. Gaps this mapping exposes
 
-These are approved by the principles but were not tracked as open in MAIN_PLAN.md. None is started; each is listed, not designed:
+These are approved by the principles but were not tracked as open in MAIN_PLAN.md. Each is listed, not designed. (Principle 13 was listed here and is now built; EVOLUTION.md.)
 
-- **Principle 13:** no view of personality and preference evolution over time.
 - **Principle 16:** goal horizons are short, medium and long; daily and monthly tracking and periodic review are not built.
 - **Principle 25:** multiple AI specialists through one interface (needs G-AI).

@@ -1,5 +1,7 @@
 import {
   briefingSchema,
+  evolutionSchema,
+  type Evolution,
   type Briefing,
   libraryItemResponseSchema,
   libraryListResponseSchema,
@@ -619,3 +621,6 @@ export const fetchBriefing = (date: string | undefined, timeZone: string, signal
   if (date) params.set('date', date);
   return apiRequest(`/briefing?${params.toString()}`, { schema: briefingSchema, signal });
 };
+
+/** Principle 13: the owner's recorded preferences and beliefs over time (read-only). */
+export const fetchEvolution = (signal?: AbortSignal): Promise<Evolution> => apiRequest('/evolution', { schema: evolutionSchema, signal });

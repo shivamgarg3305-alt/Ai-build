@@ -1560,3 +1560,58 @@ export const briefingSchema = z.object({
   waiting: z.object({ approvals: z.number().int().nonnegative(), unreadNotifications: z.number().int().nonnegative() }),
 });
 export type Briefing = z.infer<typeof briefingSchema>;
+
+// ---- Principle 13: preferences and beliefs over time (docs/EVOLUTION.md) ---------------------------------------------
+
+export const EVOLUTION_NOTICE =
+  "Your own recorded preferences and beliefs, and how their records changed. EVIE does not infer personality traits, does not diagnose, label or profile you, and never treats a single record as a lasting pattern. Nothing here was created for this view.";
+
+/** How a value is supported: confirmed by the owner, documented, observed, or only an AI interpretation or assumption. */
+export const EVOLUTION_SUPPORT = ['owner_confirmed', 'documented', 'observed', 'ai_interpretation', 'assumption'] as const;
+
+export const evolutionEntrySchema = z.object({
+  version: z.number().int().positive(),
+  value: z.string(),
+  support: z.enum(EVOLUTION_SUPPORT),
+  evidence: z.object({ kind: z.enum(EVIDENCE_KINDS), confidence: z.enum(CONFIDENCE_LEVELS), source: z.object({ type: z.string(), ref: z.string().nullable() }).nullable() }),
+  /** When it was true according to the record (null: not recorded), and when it was recorded. */
+  effectiveTime: z.object({ value: z.string(), precision: z.string() }).nullable(),
+  recordedAt: z.string(),
+  /** corrected: the record was fixed; evolved / state: a change that happened in life (life records only). */
+  change: z.string(),
+  reason: z.string().nullable(),
+  /** Life records: later versions that corrected this one (it is shown as last corrected). */
+  correctedBy: z.array(z.number().int().positive()),
+  current: z.boolean(),
+});
+export type EvolutionEntry = z.infer<typeof evolutionEntrySchema>;
+
+export const evolutionRecordSchema = z.object({
+  key: z.string(),
+  source: z.enum(['memory', 'life']),
+  id: z.string(),
+  kind: z.enum(['preference', 'belief']),
+  /** The memory's subject and attribute, or the life record's title. */
+  label: z.string(),
+  status: z.string(),
+  excludedFromRetrieval: z.boolean(),
+  /** Unconfirmed: a memory candidate the owner has not confirmed. */
+  unconfirmed: z.boolean(),
+  /** Other live records that say something different about the same thing (never resolved here). */
+  contradictions: z.array(z.object({ key: z.string(), value: z.string() })),
+  /** Every version, oldest first. */
+  history: z.array(evolutionEntrySchema),
+  /** Earlier and current values side by side, only when both are confirmed, documented or observed. */
+  comparison: z.object({ earlier: evolutionEntrySchema, current: evolutionEntrySchema, kind: z.enum(['corrected_record', 'changed_over_time']) }).nullable(),
+  /** Why there is no comparison, or what it can and cannot tell. */
+  note: z.string(),
+});
+export type EvolutionRecord = z.infer<typeof evolutionRecordSchema>;
+
+export const evolutionSchema = z.object({
+  notice: z.string(),
+  records: z.array(evolutionRecordSchema),
+  /** true when more records exist than were read (the list is bounded). */
+  limited: z.boolean(),
+});
+export type Evolution = z.infer<typeof evolutionSchema>;

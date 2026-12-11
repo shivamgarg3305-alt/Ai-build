@@ -15,6 +15,7 @@ import {
   type LifeTime,
   type TimelineResponse,
 } from '@assistant/shared';
+import { EvolutionPanel } from '../components/EvolutionPanel';
 import { ExportPanel } from '../components/ExportPanel';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
 import { useRefreshOnFocus } from '../hooks/useRefreshOnFocus';
@@ -58,6 +59,8 @@ const VIEWS = [
   { id: 'goals', label: 'Goals', types: ['goal', 'milestone'] as LifeEntityType[] },
   { id: 'decisions', label: 'Decisions', types: ['decision'] as LifeEntityType[] },
   { id: 'preferences', label: 'Preferences and beliefs', types: ['preference', 'belief'] as LifeEntityType[] },
+  // Principle 13: the same records (and preference memories) over time, read-only.
+  { id: 'evolution', label: 'Preferences over time', types: ['preference', 'belief'] as LifeEntityType[] },
   { id: 'people', label: 'People, places and projects', types: ['person', 'place', 'project', 'event', 'experience'] as LifeEntityType[] },
 ] as const;
 type View = (typeof VIEWS)[number]['id'];
@@ -437,6 +440,8 @@ export function LifePage() {
 
       {error ? (
         <div className="panel"><StatePanel tone="danger" role="alert" title="Can't load your life records" description={error} action={<button type="button" className="btn btn-primary" onClick={reload}>Try again</button>} /></div>
+      ) : view === 'evolution' ? (
+        <EvolutionPanel />
       ) : view === 'timeline' ? (
         <>
           <div className="memory-bar">
