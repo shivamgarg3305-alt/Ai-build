@@ -13,7 +13,7 @@
     "assistant:lock": "tsx scripts/lock-instructions.ts",
     "security:keys": "tsx src/security/keys-cli.ts",
     "eval": "tsx evals/cli.ts",
-    "eval:retrieval": "vitest run test/r5-retrieval-eval.test.ts --reporter=verbose",
+    "eval:retrieval": "vitest run test/r5-retrieval-eval.test.ts test/r5-retrieval-sources-eval.test.ts --reporter=verbose",
     "security:recovery-key": "tsx src/security/recovery-key-cli.ts",
     "security:export-verify": "tsx src/security/export-verify-cli.ts",
     "security:deletion-journal": "tsx src/security/deletion-journal-cli.ts",

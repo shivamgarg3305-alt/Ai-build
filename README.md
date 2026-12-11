@@ -176,7 +176,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - **What EVIE puts in front of a model is labelled:** earlier values of corrected memories, outdated and disputed memories, related earlier decisions with their recorded outcomes (never as proof of cause), and messages from the owner's other conversations (only with `read` on `conversations`; the owner's past statements versus EVIE's earlier replies, which are not evidence).
   - **Sources per reply:** every reply records which records it drew on, and the conversation screen shows it.
   - **Conversation search** on the conversation screen (`GET /assistant/search`).
-  - **Retrieval evaluation** (F6 acceptance): precision 0.888 on 50 labelled questions (required 0.8). Run it with `npm run eval:retrieval -w @assistant/api`.
+  - **Retrieval evaluation** (F6 acceptance), now on every recall path, each required to reach precision 0.8 and hit rate 0.8 on its own: memories and life records 0.888 on 50 labelled questions; knowledge-library excerpts 0.897 on 25; earlier conversations 1.0 on 15 (a small, closely worded set). Poisoned distractors are never recalled. Run it with `npm run eval:retrieval -w @assistant/api`.
   - **7 new reasoning scenarios** in the behaviour harness.
   - **Not done (gate G-AI):** real-model behaviour, streaming, and sending any personal record to a provider. See [docs/REASONING.md](docs/REASONING.md).
 - **Reliability and continuity (R4, Main Plan F11; synthetic data only):**

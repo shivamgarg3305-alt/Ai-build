@@ -11,7 +11,7 @@ Acceptance from the plan:
 - every derived item traces to a source;
 - contradiction detection;
 - nothing auto-confirmed;
-- retrieval precision of at least 0.8 (met in R5, docs/REASONING.md).
+- retrieval precision of at least 0.8: measured for library excerpts themselves since R5 (0.897 on 25 labelled questions, `evals/retrieval-sources.ts`; docs/REASONING.md). Before that, only memory and life-record retrieval was measured.
 
 Synthetic data only. No AI provider is enabled.
 

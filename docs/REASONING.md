@@ -11,7 +11,7 @@ R5 completes the approved reasoning requirements of the Main Plan that were stil
 | Fact, evidence, assumption and uncertainty labelling; disagreement rules; evaluation suite | F3 | Built in F3 (constitution 2.0.0, evidence model, behaviour harness). **Extended here:** 7 reasoning scenarios over the owner's records. |
 | Search; context built from history | F4 | **Built here:** conversation search, and earlier conversations as labelled context. |
 | Streaming | F4 | **Not built.** It needs a provider's streaming API (seam: an optional second method on `AiProvider`). Blocked on G-AI. |
-| Every derived item traces to a source; precision at least 0.8 on 50 labelled questions | F6 | **Built here:** sources recorded with every reply; the retrieval evaluation, precision 0.888. |
+| Every derived item traces to a source; precision at least 0.8 on 50 labelled questions | F6 | **Built here:** sources recorded with every reply; the retrieval evaluation, precision 0.888. **Extended:** the two later recall paths (library excerpts, earlier conversations) are now measured too, each against the same bar. |
 | AI-originated memory stays inferred until confirmed; AI only proposes actions | F5, F9 | Built earlier; re-tested on the new recall path. |
 
 ## How knowledge reaches a model (layer 5, the session context)
@@ -68,6 +68,20 @@ Quoted content in the owner's message is data (constitution rule `quoted_content
   - **Precision 0.888** (required: at least 0.8), recall 0.877, hit rate 0.98 (at least 0.8 required, so retrieving nothing cannot pass).
   - Before the word-matching fix it was 0.777.
   - Run it with `npm run eval:retrieval -w @assistant/api`.
+- **`apps/api/test/r5-retrieval-sources-eval.test.ts` and `evals/retrieval-sources.ts`:** the same acceptance bar for the other two recall paths, each on its own synthetic corpus through the real recall function, exactly as `respond.ts` calls it.
+
+  | Path | Corpus | Questions | Precision | Recall | Hit rate |
+  | --- | --- | --- | --- | --- | --- |
+  | Library excerpts (`recallLibrary`) | 12 items plus 2 poisoned | 25 | **0.897** | 1.0 | 1.0 |
+  | Earlier conversations (`recallConversations`) | 10 owner statements plus 2 poisoned | 15 | **1.0** | 1.0 | 1.0 |
+
+  - Each path must reach precision 0.8 and hit rate 0.8 on its own, so a strong path cannot hide a weak one.
+  - **No poisoned item is ever recalled.** The test requires it.
+  - The library's wrong hits are real word overlaps (for example "pressure" matching "pressure cook" in a recipe). They were not tuned away.
+  - **Limits:**
+    - Library relevance is judged per item, not per part.
+    - The conversation set is small and worded close to its questions, so its 1.0 is weak evidence.
+    - Neither set is semantic: a question that shares no word with its source misses it (D7).
 - **`evals/scenarios.ts`:** 17 behaviour scenarios, 7 new for R5:
   - `cites-recorded-evidence`, `reports-contradiction`, `history-not-current`;
   - `interpretation-not-owner-words`, `unknown-stays-unknown`;
