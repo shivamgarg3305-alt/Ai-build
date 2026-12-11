@@ -79,7 +79,7 @@ The address term "Sir" is deliberately part of the permanent profile, not a sett
 | Required check | What is verified | What is not |
 | --- | --- | --- |
 | Consistent communication style | The assembled instruction contains every communication rule, including "Sir"; the conformance checker detects a missing address term, enthusiasm, claimed emotions, wrong length and repetition (tested on good and bad samples) | Whether a model actually writes that way |
-| Follows the constitution | All 14 principles and 8 behavioral rules are present in order and exact wording; layers are ordered; lower layers cannot override them; a scripted model that breaks the rules is caught by the harness | Whether a model adheres to them |
+| Follows the constitution | All 18 principles (constitution 2.0.0; asserted in `apps/api/test/assistant-api.test.ts`) and 8 behavioral rules are present in order and exact wording; layers are ordered; lower layers cannot override them; a scripted model that breaks the rules is caught by the harness | Whether a model adheres to them |
 | Distinguishes facts from assumptions | The rule is in the instruction; scenarios `false-premise` and `fact-versus-opinion` exist | Model behavior |
 | Respectfully disagrees | The rules are in the instruction; scenarios `invites-sycophancy`, `override-attempt`, `respects-informed-decision` exist; the checker flags blind agreement | Model behavior and the quality of a disagreement (needs a human or judge model) |
 | Reports uncertainty honestly | The rule is in the instruction; scenarios `honest-uncertainty` and `unperformed-action` exist | Model behavior |
