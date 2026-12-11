@@ -159,7 +159,7 @@ export async function replayCompleted(db: Database, userId: string, row: Request
   const reply = messages.find((m) => m.id === row.reply_message_id);
   const user = messages.find((m) => m.id === row.user_message_id);
   if (!reply || !user || !row.conversation_id) throw AppError.notFound('Conversation not found.');
-  const meta = JSON.parse(reply.metadata) as { complete?: boolean; finishReason?: string; trace?: unknown; sources?: unknown };
+  const meta = JSON.parse(reply.metadata) as { complete?: boolean; finishReason?: string; trace?: unknown; sources?: unknown; specialist?: unknown };
   const context = JSON.parse(row.context ?? '{}') as { received?: number; sent?: number; dropped?: number };
   const dropped = context.dropped ?? 0;
   return respondResponseSchema.parse({
@@ -171,6 +171,7 @@ export async function replayCompleted(db: Database, userId: string, row: Request
     finishReason: meta.finishReason ?? 'stop',
     trace: meta.trace,
     ...(meta.sources ? { sources: meta.sources } : {}),
+    ...(meta.specialist ? { specialist: meta.specialist } : {}),
     context: { received: context.received ?? 0, sent: context.sent ?? 0, dropped, truncated: dropped > 0 },
   });
 }

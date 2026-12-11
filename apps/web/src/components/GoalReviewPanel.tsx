@@ -75,8 +75,10 @@ export function GoalReviewPanel() {
       </div>
       {kind !== 'lifelong' ? (
         <>
-          <label htmlFor="goal-review-period">{kind === 'daily' ? 'Day' : 'Month'}</label>
-          <input id="goal-review-period" type={kind === 'daily' ? 'date' : 'month'} value={period} onChange={(e) => setPeriod(e.target.value)} />
+          <div className="field">
+            <label htmlFor="goal-review-period">{kind === 'daily' ? 'Day' : 'Month'}</label>
+            <input id="goal-review-period" type={kind === 'daily' ? 'date' : 'month'} value={period} onChange={(e) => setPeriod(e.target.value)} />
+          </div>
         </>
       ) : null}
       {error ? (
@@ -108,8 +110,10 @@ export function GoalReviewPanel() {
             </div>
           ))}
           <form onSubmit={(e) => void record(e)} aria-label="Record this review">
-            <label htmlFor="goal-review-observations">Your observations (optional)</label>
-            <textarea id="goal-review-observations" maxLength={4000} value={observations} onChange={(e) => setObservations(e.target.value)} />
+            <div className="field">
+              <label htmlFor="goal-review-observations">Your observations (optional)</label>
+              <textarea id="goal-review-observations" maxLength={4000} value={observations} onChange={(e) => setObservations(e.target.value)} />
+            </div>
             <button type="submit" className="btn btn-primary">Record review</button>
           </form>
         </>

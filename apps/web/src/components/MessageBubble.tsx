@@ -27,7 +27,7 @@ function waitHint(seconds: number | undefined): string {
 }
 
 export function MessageBubble({ message, canAct, onRetry, onDiscard }: Props) {
-  const { role, content, status, error, incomplete, trace, droppedContext, sources } = message;
+  const { role, content, status, error, incomplete, trace, droppedContext, sources, specialist } = message;
   const drew = role === 'assistant' ? sourcesText(sources) : null;
   const classes = ['bubble', role === 'user' ? 'is-user' : 'is-assistant', status === 'failed' ? 'is-failed' : ''].join(' ').trim();
   return (
@@ -54,6 +54,7 @@ export function MessageBubble({ message, canAct, onRetry, onDiscard }: Props) {
       {droppedContext ? <p className="msg-note">{droppedContext} earlier message{droppedContext === 1 ? ' was' : 's were'} left out to fit the model&apos;s limits, so the assistant could not see {droppedContext === 1 ? 'it' : 'them'}.</p> : null}
 
       {drew ? <p className="msg-note">{drew}</p> : null}
+      {role === 'assistant' && specialist && specialist !== 'general' ? <p className="msg-note">Answered in the {specialist} role.</p> : null}
 
       {trace ? (
         <details className="msg-details">

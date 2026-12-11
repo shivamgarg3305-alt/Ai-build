@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { SPECIALIST_NOTICE, listSpecialists } from '../../assistant/specialists';
 import {
   assistantIdentityResponseSchema,
   CONVERSATION_MAX_MESSAGES,
@@ -158,6 +159,8 @@ export function assistantRoutes(services: Services) {
 
   // Provider readiness and usage. Calls no provider, so it never consumes quota.
   routes.get('/ai/status', async (c) => c.json(await getAiStatus(services)));
+  // Principle 25: the specialist roles and whether each can answer here (owner only, like every route in this group).
+  routes.get('/specialists', (c) => c.json({ notice: SPECIALIST_NOTICE, specialists: listSpecialists(services) }));
 
   // The conversation engine. The client supplies ONLY its new message and, to continue, a conversation id; the
   // history is the owner's stored conversation, the system instruction is always built server-side by the Phase 2
@@ -168,7 +171,7 @@ export function assistantRoutes(services: Services) {
     await requireActive(db, services.config.emergencyDisabled, 'ai_responses');
     const body = await respond(
       { services, userId: userIdOf(c), requestId: c.get('requestId'), signal: c.req.raw.signal, now: () => nowOf(services) },
-      { conversationId: input.conversationId, message: input.message, clientRequestId: input.clientRequestId },
+      { conversationId: input.conversationId, message: input.message, clientRequestId: input.clientRequestId, specialist: input.specialist },
     );
     c.header('cache-control', 'no-store');
     return c.json(body);

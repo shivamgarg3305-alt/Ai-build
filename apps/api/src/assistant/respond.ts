@@ -15,6 +15,8 @@ import type { Services } from '../services';
 import { fitContext } from './context';
 import { appendExchange, findConversation, loadHistory, type HistoryMessage } from './conversations';
 import { renderEvidence, type Resolution } from './evidence';
+import { getSpecialist } from './specialists';
+import type { SpecialistContextSource, SpecialistId } from '@assistant/shared';
 import { claimLost, claimRequest, markFailed, replayCompleted, requestHash, requestInput, type ClaimedRequest } from './exchange-requests';
 import { screenInstruction } from './guard';
 import { captureFromMessage, retrieveForMessage } from '../memory/capture';
@@ -36,6 +38,8 @@ export interface RespondInput {
   taskInstructions?: readonly string[];
   /** F3 server-side seam: resolved knowledge (evidence.ts), shown to the model as labelled data. Never from clients. */
   evidence?: readonly Resolution[];
+  /** Principle 25: the specialist role (validated against the server's registry; default general). */
+  specialist?: SpecialistId | undefined;
 }
 
 export interface RespondContext {
@@ -217,8 +221,13 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
   const screened = screenInstruction(input.message);
   if (!screened.ok) notes.push(injectionNote(screened.protects));
   if (input.evidence && input.evidence.length > 0) notes.push(...renderEvidence(input.evidence));
+  // Principle 25: the specialist role decides which context sources MAY be used; each one below still checks the
+  // owner's own read permission, so a role narrows recall and never widens it.
+  const specialist = getSpecialist(input.specialist);
+  const may = (s: SpecialistContextSource) => specialist.contextSources.includes(s);
+  const NONE = { lines: [] as string[], memoryIds: [] as string[], historyIds: [] as string[], lifeIds: [] as string[] };
   // F5: confirmed, non-excluded memories relevant to this message (only with the owner's 'read' permission on memories).
-  const memory = await retrieveForMessage(db, userId, input.message);
+  const memory = may('records') ? await retrieveForMessage(db, userId, input.message) : NONE;
   if (memory.lines.length > 0) {
     notes[0] = MEMORY_NOTE;
     // F6: how to read life records (history, interpretations, outcomes), before the records themselves.
@@ -228,13 +237,13 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
   // R5 (F4 "context built from history"): relevant messages of the owner's OTHER conversations, labelled by who said
   // them and when (only with the owner's 'read' permission on conversations; never a message that reads like an attempt
   // to change the rules).
-  const earlier = await recallConversations(db, userId, input.message, create ? null : conversationId);
+  const earlier = may('conversations') ? await recallConversations(db, userId, input.message, create ? null : conversationId) : { permitted: false, lines: [] as string[], sources: [] as Awaited<ReturnType<typeof recallConversations>>['sources'] };
   if (earlier.lines.length > 0) {
     if (notes[0] === NO_MEMORY_NOTE) notes[0] = MEMORY_NOTE;
     notes.push(CONVERSATION_NOTE, ...earlier.lines);
   }
   // F6: knowledge-library excerpts (notes and imported documents), only with the owner's 'read' permission on 'files'.
-  const library = await recallLibrary(db, userId, tokens(ownWords(input.message)));
+  const library = may('library') ? await recallLibrary(db, userId, tokens(ownWords(input.message))) : { lines: [] as string[], sources: [] as Awaited<ReturnType<typeof recallLibrary>>['sources'] };
   if (library.lines.length > 0) {
     if (notes[0] === NO_MEMORY_NOTE) notes[0] = MEMORY_NOTE;
     notes.push(LIBRARY_NOTE, ...library.lines);
@@ -249,7 +258,8 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
   // 2. The Phase 2 instruction: identity, constitution, personality, preferences, session, task.
   const assembly = await loadAssembly(db, userId, {
     sessionContext: [...notes, ...(input.sessionContext ?? [])],
-    taskInstructions: input.taskInstructions ?? [],
+    // Principle 25: the role's fixed task text first (layer 6, screened, lowest precedence), then any server-side task.
+    taskInstructions: [...specialist.taskInstructions, ...(input.taskInstructions ?? [])],
   });
   if (assembly.rejected.length > 0) {
     logger.warn('instruction items were rejected during assembly', { count: assembly.rejected.length, rules: assembly.rejected.map((r) => r.ruleId) });
@@ -345,7 +355,7 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
         conversationId,
         create,
         userMessage: input.message,
-        reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace, sources } },
+        reply: { content: result.text, metadata: { complete: finishReason === 'stop', finishReason, trace, sources, specialist: { id: specialist.id, version: specialist.version } } },
         ...(claimed ? { request: { ...claimed, context: { received, sent: fitted.messages.length, dropped } } } : {}),
       },
       clock(),
@@ -374,6 +384,7 @@ async function generate(ctx: RespondContext, input: RespondInput, claimed: Claim
       finishReason,
       trace,
       sources,
+      specialist: { id: specialist.id, version: specialist.version },
       context: { received, sent: fitted.messages.length, dropped, truncated: dropped > 0 },
     });
   }

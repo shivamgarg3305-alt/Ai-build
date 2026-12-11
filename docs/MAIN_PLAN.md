@@ -57,5 +57,4 @@ These exist in code and pass local tests, but have never run in the environment 
 The owner's authoritative baseline (the 14 original phases, the 25 EVIE principles and the R1 to R13 tracker) is
 recorded and mapped to these phases, with evidence and status, in [CANONICAL_SCOPE.md](CANONICAL_SCOPE.md). It also lists
 three approved items that were not tracked here before: a view of personality and preference evolution (principle 13,
-**built**: Life → Preferences over time, [EVOLUTION.md](EVOLUTION.md)), daily and monthly goal tracking with periodic review (principle 16, **built**: [GOALS.md](GOALS.md)), and multiple AI specialists through one interface
-(principle 25, gate G-AI).
+**built**: Life → Preferences over time, [EVOLUTION.md](EVOLUTION.md)), daily and monthly goal tracking with periodic review (principle 16, **built**: [GOALS.md](GOALS.md)), and multiple AI specialists through one interface (principle 25, **architecture built**, real use blocked on G-AI: [SPECIALISTS.md](SPECIALISTS.md)).

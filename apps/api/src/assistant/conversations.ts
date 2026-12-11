@@ -9,7 +9,7 @@
 // F4: every message has a server-assigned, per-conversation sequence number (`seq`, migration 0013). It is the
 // authoritative order and the sync cursor: a device that has seen up to seq N asks for everything after N. Sequence
 // numbers are assigned inside the same atomic batch as the messages, so concurrent exchanges never share or skip one.
-import { replySourcesSchema, type StoredMessage } from '@assistant/shared';
+import { replySourcesSchema, replySpecialistSchema, type StoredMessage } from '@assistant/shared';
 import { journaledDeletion } from '../journal/deletion-journal';
 import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
@@ -103,9 +103,20 @@ function sourcesOf(metadata: string): StoredMessage['sources'] {
   }
 }
 
+/** Principle 25: the specialist role recorded with a reply, when well formed. */
+function specialistOf(metadata: string): StoredMessage['specialist'] {
+  try {
+    const parsed = replySpecialistSchema.safeParse((JSON.parse(metadata) as { specialist?: unknown }).specialist);
+    return parsed.success ? parsed.data : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 const toStored = ({ metadata, ...m }: MessageRow): StoredMessage => {
   const sources = m.role === 'assistant' ? sourcesOf(metadata) : undefined;
-  return { ...m, complete: completeOf(metadata), ...(sources ? { sources } : {}) };
+  const specialist = m.role === 'assistant' ? specialistOf(metadata) : undefined;
+  return { ...m, complete: completeOf(metadata), ...(sources ? { sources } : {}), ...(specialist ? { specialist } : {}) };
 };
 
 /** The last `limit` user/assistant messages of the owner's conversation, in sequence order. */

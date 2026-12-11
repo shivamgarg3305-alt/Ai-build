@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import type { SpecialistId } from '@assistant/shared';
+import { SpecialistPicker } from '../components/SpecialistPicker';
 import { ApiError } from '../lib/api';
 import { ChatIcon } from '../components/icons';
 import { MessageBubble } from '../components/MessageBubble';
@@ -39,6 +41,7 @@ const SYNC_LABEL: Record<SyncStatus, string> = {
 export function ConversationPage() {
   const { state: ai, refresh } = useAiStatus();
   const { conversations, currentId, messages, thinking, syncStatus, hasFailed, send, retry, discard, cancel, open, newConversation, sync, removeCurrent, renameCurrent } = useConversation();
+  const [specialist, setSpecialist] = useState<SpecialistId>('general');
   const [renaming, setRenaming] = useState<string | null>(null);
   const [renameNote, setRenameNote] = useState<string | null>(null);
   const flow = useSensitiveAction();
@@ -59,7 +62,7 @@ export function ConversationPage() {
     if (!canSend) return;
     const text = draft;
     setDraft('');
-    void send(text).then(refresh);
+    void send(text, specialist).then(refresh);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -179,6 +182,7 @@ export function ConversationPage() {
       ) : null}
       {hasFailed && !thinking ? <p className="notice" role="status">Retry or edit the message above before sending another.</p> : null}
 
+      <SpecialistPicker value={specialist} onChange={setSpecialist} />
       <form className={canType ? 'composer panel' : 'composer panel is-disabled'} onSubmit={submit}>
         <label className="visually-hidden" htmlFor="message">Message</label>
         <textarea

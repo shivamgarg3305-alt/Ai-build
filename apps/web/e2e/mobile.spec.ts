@@ -86,6 +86,18 @@ test('every page fits the phone screen: no sideways scrolling, reachable bottom 
   }
 });
 
+test('Life → Goals: the goal reviews fit the phone screen, black and white only (Principle 16)', async () => {
+  await page.goto('/life');
+  await page.getByRole('button', { name: 'Goals', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Reviews', level: 2 })).toBeVisible();
+  await page.waitForLoadState('networkidle');
+  for (const kind of ['Daily review', 'Monthly review', 'Lifelong review']) {
+    await page.getByRole('button', { name: kind }).click();
+    await expect(page.getByRole('heading', { name: /^Completed/ })).toBeVisible();
+    expect(await layoutProblems(page), kind).toEqual([]);
+  }
+});
+
 test('the bottom bar steps aside while typing a message, and returns afterwards', async () => {
   await page.goto('/');
   const nav = page.getByRole('navigation', { name: 'Primary' });

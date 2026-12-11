@@ -288,7 +288,37 @@ export type ConversationMessage = z.infer<typeof conversationMessageSchema>;
  * conversation's id; the history comes from the database, scoped to the signed-in owner. Strict: unknown keys (system,
  * model, provider, temperature, apiKey, userId, ownerId, messages, ...) are rejected, not ignored.
  */
+// ---- Principle 25: AI specialists (docs/SPECIALISTS.md) -----------------------------------------------------------------
+
+/** Specialist roles of the one EVIE assistant. A role changes the task and the context sources; never identity or rules. */
+export const SPECIALIST_IDS = ['general', 'research', 'planning', 'writing'] as const;
+export type SpecialistId = (typeof SPECIALIST_IDS)[number];
+/** Context a specialist may draw on: the owner's records (memories and life records), earlier conversations, the library. */
+export const SPECIALIST_CONTEXT_SOURCES = ['records', 'conversations', 'library'] as const;
+export type SpecialistContextSource = (typeof SPECIALIST_CONTEXT_SOURCES)[number];
+
+export const specialistInfoSchema = z.object({
+  id: z.enum(SPECIALIST_IDS),
+  version: z.string(),
+  label: z.string(),
+  responsibility: z.string(),
+  /** Context it MAY use. Each source still needs the owner's own read permission (never widened by a specialist). */
+  contextSources: z.array(z.enum(SPECIALIST_CONTEXT_SOURCES)),
+  /** What it produces: text only. No specialist can act, approve, or change permissions or security settings. */
+  output: z.enum(['answer', 'draft']),
+  canAct: z.literal(false),
+  /** The provider it routes to and whether that provider can answer now (unavailable: AI is not active here). */
+  routing: z.object({ provider: z.string(), state: z.enum(['available', 'unavailable']), reason: z.string().nullable() }),
+  /** Never true until it has been checked against a real provider (gate G-AI). */
+  testedWithRealProvider: z.boolean(),
+});
+export type SpecialistInfo = z.infer<typeof specialistInfoSchema>;
+export const specialistsResponseSchema = z.object({ notice: z.string(), specialists: z.array(specialistInfoSchema) });
+export const replySpecialistSchema = z.object({ id: z.enum(SPECIALIST_IDS), version: z.string() });
+
 export const respondRequestSchema = z.strictObject({
+  /** Principle 25: the specialist role for this message (default: general). Unknown roles are refused. */
+  specialist: z.enum(SPECIALIST_IDS).optional(),
   conversationId: z.string().uuid().optional(),
   message: z.string().trim().min(1).max(MESSAGE_MAX_CHARS),
   /**
@@ -353,6 +383,8 @@ export const respondResponseSchema = z.object({
   trace: responseTraceSchema,
   /** R5: what this reply drew on (ids only). */
   sources: replySourcesSchema.optional(),
+  /** Principle 25: the specialist role that produced this reply (absent for replies stored before it). */
+  specialist: replySpecialistSchema.optional(),
   context: z.object({
     received: z.number().int().nonnegative(),
     sent: z.number().int().nonnegative(),
@@ -375,6 +407,8 @@ export const storedMessageSchema = z.object({
   complete: z.boolean(),
   /** R5: for an assistant reply, what it drew on (absent for replies stored before R5). */
   sources: replySourcesSchema.optional(),
+  /** Principle 25: for an assistant reply, the specialist role that produced it. */
+  specialist: replySpecialistSchema.optional(),
 });
 export type StoredMessage = z.infer<typeof storedMessageSchema>;
 

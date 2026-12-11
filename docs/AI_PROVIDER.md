@@ -234,3 +234,8 @@ Do this once, after the steps in [Secure credential setup](#secure-credential-se
 ## Sources
 
 Read from Google's documentation while writing this: the `models.generateContent` reference and `GenerateContentResponse` (ai.google.dev/api), the API error guide (ai.google.dev/gemini-api/docs/generate-content/api-errors), rate limits (ai.google.dev/gemini-api/docs/rate-limits: limits are per project, daily limits reset at midnight Pacific time), the model catalog (ai.google.dev/models) and the Gemini API Additional Terms (ai.google.dev/gemini-api/terms; archived versions through 20 November 2025 were what I could read). Terms, quotas and models change: re-check them.
+
+
+## Specialists (Principle 25)
+
+All specialist roles use this provider layer unchanged: they route to the configured provider through the registry and add only layer-6 task text. They are unavailable while AI is not active. See [SPECIALISTS.md](SPECIALISTS.md).

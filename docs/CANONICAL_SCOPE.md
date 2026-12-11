@@ -60,7 +60,7 @@ Evidence names the document and its tests.
 | 22 | Personal knowledge graph of people, places, events and experiences | COMPLETE (local) | Life entity types person, place, event, experience and others, with typed links and contradictions (LIFE.md). |
 | 23 | Context-aware assistance | PARTIAL | Labelled context from memory, life, library and earlier conversations (R5), and the briefing; real assistance needs G-AI. |
 | 24 | Family history explorer | COMPLETE | Family history view (FAMILY.md), read-only family accounts. |
-| 25 | Multiple AI specialists through one interface | NOT STARTED; **BLOCKED** (G-AI) | Only the provider interface exists (one assistant identity). |
+| 25 | Multiple AI specialists through one interface | PARTIAL; real use **BLOCKED** (G-AI) | SPECIALISTS.md: four roles (general, research, planning, writing) of the one assistant, with a validated registry, declared context sources gated by existing permissions, no ability to act, routing and availability states, provenance per reply, and a web Role selector. Tested with scripted stand-ins only (`p25-specialists.test.ts`); no role has answered through a real provider. |
 
 ## 3. The R1 to R13 tracker
 
@@ -84,4 +84,4 @@ Evidence names the document and its tests.
 
 These are approved by the principles but were not tracked as open in MAIN_PLAN.md. Each is listed, not designed. (Principle 13 was listed here and is now built; EVOLUTION.md.)
 
-- **Principle 25:** multiple AI specialists through one interface (needs G-AI).
+- **Principle 25:** the provider-independent part is built (SPECIALISTS.md); real use needs G-AI.

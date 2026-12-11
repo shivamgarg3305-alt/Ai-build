@@ -1,6 +1,9 @@
 import {
   briefingSchema,
   evolutionSchema,
+  specialistsResponseSchema,
+  type SpecialistId,
+  type SpecialistInfo,
   goalReviewSchema,
   goalReviewsResponseSchema,
   type GoalReview,
@@ -335,11 +338,12 @@ export const fetchAiStatus = (signal?: AbortSignal): Promise<AiStatus> => apiReq
  * Sends ONLY the new message and, to continue, the conversation's id (F2.4: the server owns the conversation and loads
  * its history itself). The server builds the system instruction and chooses the provider and model.
  */
-export const sendMessage = (message: string, conversationId: string | null, clientRequestId: string, signal?: AbortSignal): Promise<RespondResponse> =>
+export const sendMessage = (message: string, conversationId: string | null, clientRequestId: string, signal?: AbortSignal, specialist?: SpecialistId): Promise<RespondResponse> =>
   apiRequest('/assistant/respond', {
     method: 'POST',
     // F4: the same clientRequestId on every retry of this message makes retries duplicate-safe on the server.
-    body: conversationId ? { conversationId, message, clientRequestId } : { message, clientRequestId },
+    // Principle 25: the chosen specialist role travels with the message (the server validates it; default general).
+    body: { ...(conversationId ? { conversationId } : {}), message, clientRequestId, ...(specialist ? { specialist } : {}) },
     schema: respondResponseSchema,
     signal,
     timeoutMs: RESPOND_TIMEOUT_MS,
@@ -642,3 +646,7 @@ export const recordGoalReview = (input: { kind: GoalReviewKind; period: string; 
   apiRequest('/goals/reviews', { method: 'POST', body: input });
 /** Sensitive: may fail with reauth_required (403). */
 export const deleteGoalReview = (id: string): Promise<void> => apiRequest<void>(`/goals/reviews/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+/** Principle 25: the specialist roles and whether each can answer on this server. */
+export const fetchSpecialists = async (signal?: AbortSignal): Promise<{ notice: string; specialists: SpecialistInfo[] }> =>
+  apiRequest('/assistant/specialists', { schema: specialistsResponseSchema, signal });
