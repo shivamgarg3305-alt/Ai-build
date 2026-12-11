@@ -24,6 +24,8 @@ import {
   searchLibrary,
   setItemExcluded,
   type LibraryContext,
+  importBinaryDocument,
+  getOriginal,
 } from '../../library/library';
 import { tokens } from '../../memory/capture';
 import { requireOwner } from '../../middleware/require-auth';
@@ -57,6 +59,33 @@ export function libraryRoutes(services: Services) {
   routes.post('/documents', requireOwner(services), async (c) => {
     const input = await parseJson(c, importDocumentRequestSchema);
     return c.json({ item: await importDocument(ctx(c), input) }, 201);
+  });
+  // F6: a PDF or Word file, sent as the raw request body (no base64 inflation; the 1 MiB body limit applies). The file
+  // name travels in a header, URL-encoded. Extraction runs in the host's sandboxed extractor.
+  routes.post('/documents/file', requireOwner(services), async (c) => {
+    let fileName: string;
+    try {
+      fileName = decodeURIComponent(c.req.header('x-file-name') ?? '');
+    } catch {
+      throw AppError.validation([{ path: 'fileName', message: 'A URL-encoded file name.' }]);
+    }
+    const title = c.req.header('x-title') ? decodeURIComponent(c.req.header('x-title')!) : undefined;
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    return c.json({ item: await importBinaryDocument(ctx(c), services.documentExtractor, { fileName, bytes, title }) }, 201);
+  });
+  // F6: the original file, always as a download (never shown inline on this origin).
+  routes.get('/:id/original', requireOwner(services), async (c) => {
+    const o = await getOriginal(ctx(c), c.req.param('id'));
+    const ascii = o.fileName.replace(/[^\x20-\x7e]|["\\]/g, '_');
+    return new Response(o.bytes, {
+      status: 200,
+      headers: {
+        'content-type': o.type,
+        'content-disposition': `attachment; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(o.fileName)}`,
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+      },
+    });
   });
   routes.get('/:id', requireOwner(services), async (c) => {
     noStore(c);

@@ -715,6 +715,7 @@ The "Table" column is the table, or the area for groups of tables.
 | **Knowledge library (F6, migration 0028, docs/LIBRARY.md)** | | | |
 | `library_items` | `title` | **E** | Rules as `conversations.title`. |
 | `library_versions` | `content`, `source_name` | **E** | The original text and file name; rules as `memory_versions`. Erased: **T**. |
+| `library_versions` | `original` (migration 0030) | **E** | The original PDF or Word file of an imported document (base64, version 1 only, at most 768 KiB so the value stays within the 1 MiB limit of section 4). Erased with the item. `original_type` is R (structure). |
 | `library_items`, `library_versions` | kind, media type, version, sizes, status, times | R | Structure. |
 | **Other** | | | |
 | `notifications` | `title`, `body`, `reason`, `delivery_note` | R | **No personal content by construction:** fixed rules, provider labels and counts only (NOTIFICATIONS.md). Must be re-classified (to **E**) before any signal carries personal text. |

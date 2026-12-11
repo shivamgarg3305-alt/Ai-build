@@ -8,6 +8,7 @@ import { partsOf } from '../src/library/library';
 import { PASSWORD } from './helpers';
 import { syntheticCommit } from './commitment-fixture';
 import { reasoningSetup } from './reasoning-setup';
+import { makeDocx } from './synthetic-files';
 
 const CRLF_DOC = 'Synthetic boiler manual\r\n\r\nThe boiler pressure should stay between 1 and 1.5 bar.\r\nTop up through the filling loop under the sink.\r\n\r\nService the boiler every October.\r\n';
 
@@ -140,6 +141,8 @@ describe('F6: deletion, encryption and continuity', () => {
     await syntheticCommit(s.db, s.services.config.auditKeys, s.clock.now());
     const doc = (await s.json('POST', '/library/documents', { fileName: 'synthetic-encrypted.md', content: '# Synthetic\n\nThe spare boiler key is in the garage.' })).body!['item'];
     await s.json('POST', `/library/${doc.id}/corrections`, { content: '# Synthetic\n\nThe spare boiler key is in the shed.' });
+    // (F6, migration 0030: a Word import, so the original-file field is covered too.)
+    expect((await s.upload('synthetic.docx', makeDocx(['Synthetic encrypted Word text.']))).status).toBe(201);
     for (const f of FIELD_REGISTRY.filter((x) => x.table.startsWith('library_'))) {
       expect((await s.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${f.table} WHERE ${f.column} IS NOT NULL AND ${f.column} <> ''`))!.n, `${f.table}.${f.column}`).toBe(0);
       expect((await s.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${f.table} WHERE ${f.ctColumn} IS NOT NULL`))!.n, f.ctColumn).toBeGreaterThan(0);

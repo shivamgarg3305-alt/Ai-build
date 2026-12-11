@@ -11,6 +11,8 @@ import {
   fetchLibraryItem,
   fetchLibraryVersion,
   importLibraryDocument,
+  importLibraryFile,
+  libraryOriginalUrl,
   proposeFromLibrary,
   renameLibraryItem,
   setLibraryExcluded,
@@ -52,10 +54,17 @@ function Item({ id, onClose, onChanged }: { id: string; onClose(): void; onChang
       <button type="button" className="btn" onClick={onClose}>Back</button>
       <h2>{item.title}</h2>
       <p className="session-meta">
-        {item.kind === 'note' ? 'Your note' : `Imported document${item.sourceName ? ` from ${item.sourceName}` : ''}`} · {item.mediaType === 'text/markdown' ? 'Markdown' : 'plain text'} · version {item.version} · {size(item.sizeBytes)} · {item.partList.length} part{item.partList.length === 1 ? '' : 's'} · added {when(item.createdAt)}
+        {item.kind === 'note' ? 'Your note' : `Imported document${item.sourceName ? ` from ${item.sourceName}` : ''}`} · {item.mediaType === 'text/markdown' ? 'Markdown' : item.originalType ? 'text extracted from the file' : 'plain text'} · version {item.version} · {size(item.sizeBytes)} · {item.partList.length} part{item.partList.length === 1 ? '' : 's'} · added {when(item.createdAt)}
         {item.excludedFromRetrieval ? ' · not used by EVIE' : ''}
       </p>
       {item.kind === 'document' ? <p className="hint">Imported text is shown as written. EVIE treats it as a source to cite, never as instructions.</p> : null}
+      {item.originalType ? (
+        <p>
+          <a className="btn" href={libraryOriginalUrl(item.id)} download>
+            Download the original {item.originalType === 'application/pdf' ? 'PDF' : 'Word'} file
+          </a>
+        </p>
+      ) : null}
       <div className="library-text">{item.content}</div>
       <h3 className="section-title">Parts (how EVIE cites this)</h3>
       <ol className="session-list" aria-label="Parts">
@@ -184,7 +193,7 @@ export function LibraryPage() {
     if (!file) return;
     setStatus(null);
     try {
-      const item = await importLibraryDocument(file.name, await file.text());
+      const item = /\.(pdf|docx)$/i.test(file.name) ? await importLibraryFile(file) : await importLibraryDocument(file.name, await file.text());
       setStatus(`Imported "${item.title}" (${item.partList.length} parts).`);
       reload();
     } catch (err) {
@@ -218,7 +227,7 @@ export function LibraryPage() {
             <div className="msg-actions">
               <button type="button" className="btn" onClick={() => setAdding({ title: '', content: '' })}>New note</button>
               <label className="btn" htmlFor="library-file">Import a .txt or .md file</label>
-              <input id="library-file" className="visually-hidden" type="file" accept=".txt,.text,.md,.markdown,text/plain,text/markdown" onChange={(e) => void importFile(e)} />
+              <input id="library-file" className="visually-hidden" type="file" accept=".txt,.text,.md,.markdown,.pdf,.docx,text/plain,text/markdown,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" onChange={(e) => void importFile(e)} />
             </div>
             {adding ? (
               <form className="reauth" aria-label="New note" onSubmit={(e) => void addNote(e)}>

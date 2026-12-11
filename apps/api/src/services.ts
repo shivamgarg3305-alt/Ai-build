@@ -32,6 +32,8 @@ export interface Services {
   deletionJournal?: DeletionJournal | null;
   /** R4: the host's probe for continuity status (Node: file sizes and backup sets). Absent: not measurable here. */
   hostUsage?: () => Promise<import('./continuity/status').HostUsage>;
+  /** F6: PDF and Word text extraction (Node: a sandboxed worker thread). Absent: such imports are refused. */
+  documentExtractor?: import('./library/extract').DocumentExtractor;
   /** Clock for authentication decisions (tests substitute it to move time). Defaults to the system clock. */
   now?: () => Date;
 }

@@ -1,0 +1,48 @@
+// F6: text extraction from PDF and Word (.docx) files for the knowledge library (docs/LIBRARY.md).
+//
+// The app core only knows this interface (ARCHITECTURE.md principle 2). The Node entry provides an implementation that
+// parses in a separate worker thread with memory and time limits (node-extractor.ts); where none is provided (the
+// Cloudflare Worker entry), PDF and Word imports are refused. Extracted text is UNTRUSTED imported content: it goes
+// through exactly the same checks, parts, screening and permissions as an imported text file.
+
+export type ExtractKind = 'pdf' | 'docx';
+export type ExtractFailure = 'encrypted' | 'unreadable' | 'no_text' | 'timeout' | 'too_large' | 'busy';
+export type ExtractResult = { ok: true; text: string; pages: number | null } | { ok: false; code: ExtractFailure };
+
+export interface DocumentExtractor {
+  extract(kind: ExtractKind, bytes: Uint8Array): Promise<ExtractResult>;
+}
+
+/** Original files are kept encrypted; an encrypted value is at most 1 MiB, and base64 of 768 KiB is exactly 1 MiB. */
+export const ORIGINAL_MAX_BYTES = 768 * 1024;
+
+export const ORIGINAL_TYPES = {
+  pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+} as const satisfies Record<ExtractKind, string>;
+export type OriginalType = (typeof ORIGINAL_TYPES)[ExtractKind];
+
+/** The file's kind from its name and its first bytes; both must agree. Null: not a PDF or .docx file. */
+export function sniffKind(fileName: string, bytes: Uint8Array): ExtractKind | null {
+  const ext = fileName.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? '';
+  const starts = (sig: number[]) => sig.every((b, i) => bytes[i] === b);
+  if (ext === 'pdf' && starts([0x25, 0x50, 0x44, 0x46, 0x2d])) return 'pdf'; // %PDF-
+  if (ext === 'docx' && starts([0x50, 0x4b, 0x03, 0x04])) return 'docx'; // PK.. (a ZIP container)
+  return null;
+}
+
+/**
+ * Extracted text made storable: line ends unified, form feeds and other control characters (which the text check
+ * refuses) turned into spaces, trailing spaces removed, runs of blank lines limited to one. Words are never altered.
+ */
+export function normaliseExtracted(text: string): string {
+  return text
+    .replace(/\r\n?/g, '\n')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .split('\n')
+    .map((l) => l.replace(/[ \t]+$/, ''))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}

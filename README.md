@@ -164,7 +164,8 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
   - No AI. Built when opened, not pushed.
   - See [docs/BRIEFING.md](docs/BRIEFING.md).
 - **Knowledge library (F6; synthetic data only):**
-  - Notes, and imported plain-text and Markdown documents (up to 1 MB; other formats refused).
+  - Notes, and imported plain-text and Markdown documents (up to 1 MB).
+  - **PDF and Word (`.docx`), up to 768 KB:** text extracted in a sandboxed worker thread (memory and time limits, zip-bomb guard), then handled exactly like an imported text document; the original file is kept encrypted, downloadable, and included in the whole-archive export. Scans (no OCR), images, `.doc` and password-protected files are refused.
   - The original is kept byte for byte as version 1; corrections add versions.
   - Every part (with its line range) is cited by item, version and part.
   - Library page: search, history, rename, correct, exclude, delete (journaled; password needed).
@@ -255,7 +256,7 @@ Tables in use today: `users`, `sessions`, `audit_logs`, `instruction_revisions`,
 
 - Live AI use (blocked until the provider's terms, age/access requirements and privacy implications are resolved), streaming replies.
 - Voice, the 3D avatar, the approved logo (the current icon is a placeholder), wake phrase.
-- Attachments in conversations, PDF/Word/image ingestion and OCR, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
+- Attachments in conversations, image ingestion and OCR, PDF and Word files over 768 KB, real integrations (email, calendar, any real account: F8 has local mock providers only), real-world execution (F9 executors are local and synthetic only), pre-authorised or unattended actions.
 - Background jobs, reminders, push notifications (F8 notifications are in-app only).
 - Recording of any kind (disabled; see docs/RECORDING.md).
 - Family legacy posthumous release (deferred by owner decision D-F3): no executor, no death or incapacity detection, no automatic release.

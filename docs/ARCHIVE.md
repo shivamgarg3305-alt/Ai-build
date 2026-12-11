@@ -41,7 +41,11 @@ The passphrase is chosen by the owner at export time. It is not the account pass
                      messages: [ { id, seq, role, content, metadata, createdAt } ] } ]
   preferences:   [ { id, text, createdAt } ]
   library:       [ { id, kind, title, mediaType, excludedFromRetrieval, createdAt, updatedAt,
-                     versions: [ { version, change, content, sourceName, sizeBytes, recordedAt } ] } ]   (F6; optional)
+                     versions: [ { version, change, content, sourceName, sizeBytes, recordedAt,
+                                   original? } ] } ]   (F6; optional)
+                 original (F6, optional, version 1 of an imported PDF or Word file only):
+                   { type: "application/pdf" | "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                     base64: the original file, standard base64 }
   sha256 }
 ```
 

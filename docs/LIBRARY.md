@@ -19,8 +19,16 @@ Synthetic data only. No AI provider is enabled.
 
 - **Notes:** what the owner writes (Markdown allowed).
 - **Documents:** what the owner imports.
-  - **Formats:** UTF-8 plain text (`.txt`, `.text`) and Markdown (`.md`, `.markdown`) only, up to 1 MB.
-  - **Refused (415):** PDF, Word, images, any other extension, and anything containing NUL or other control characters (a binary file). Too large gets 413. Nothing is parsed or converted.
+  - **Formats:** UTF-8 plain text (`.txt`, `.text`) and Markdown (`.md`, `.markdown`), up to 1 MB; and (F6, migration 0030) **PDF (`.pdf`) and Word (`.docx`)**, up to 768 KB.
+  - **PDF and Word:** the file is sent as it is (`POST /library/documents/file`, raw body, `X-File-Name`).
+    - Its extension and its first bytes must agree (`%PDF-`, or a ZIP container for `.docx`).
+    - The text is extracted in a **separate worker thread**: 256 MB memory limit, 15-second hard time limit (the thread is terminated), one file at a time, no network, database or file access. A `.docx` whose main document declares more than 8 MB is refused before it is inflated (zip-bomb guard); a PDF is limited to 500 pages.
+    - The extracted text is normalised (line ends, control characters to spaces, blank-line runs), never reworded. A PDF page starts with a `[page N]` line, so every excerpt traces to its page.
+    - From then on it is **exactly an imported text document**: stored as version 1 (`text/plain`), the same text check and parts, screened as untrusted, recalled only with `read` on `files`.
+    - **The original file is kept**: encrypted like every personal field, on version 1, with its type, downloadable from `GET /library/:id/original` (always as an attachment, `no-store`, `nosniff`). Corrections add versions; the original stays.
+    - Refused: older `.doc`, password-protected files (422 `document_encrypted`), files with no text layer such as scans (422 `no_text_layer`; **there is no OCR**), unreadable files, files too large or complex (413), and every other format. A host without an extractor (the Cloudflare Worker entry) refuses PDF and Word (415).
+    - Parsers: `unpdf` 2.2.3 (pdf.js; this build contains no `eval` or `Function` constructor, tested) and `fflate` 0.7.5, pinned exactly.
+  - **Refused (415):** images, any other extension, and text containing NUL or other control characters (a binary file). Too large gets 413.
 - **Versions (append-only):**
   - Version 1 is the **original, byte for byte**, as written or imported (line endings included).
   - A correction adds a version; no version is ever changed.
@@ -99,7 +107,10 @@ The **Library page:**
 
 ## Limits
 
-- **Only plain text and Markdown.** PDF, Word, images and scanned documents are refused: there is no parser and no OCR. Markdown is stored and shown as text, not rendered.
+- **Formats:** plain text, Markdown, PDF with a text layer and Word `.docx`. Images, scanned documents (no OCR), older `.doc` and password-protected files are refused. Markdown is stored and shown as text, not rendered.
+- **PDF and Word text is extracted, not laid out:** tables, columns, headers, footnotes, comments and tracked changes are not reproduced faithfully (Word: only the main document's paragraphs and tabs; PDF: text in reading order as pdf.js reports it). The original file is kept for exactly this reason.
+- **768 KB per PDF or Word file**, because an encrypted value is at most 1 MiB (ENCRYPTION.md section 4). Larger files need object storage with its own design (not approved).
+- **Extraction only on the Node host**; tested with synthetic files built in the tests (`apps/api/test/f6-pdf-word.test.ts`), not with a corpus of real-world PDFs or Word files.
 - **Search is word-based.** Embeddings were deferred (D7), so a question worded differently from the text can miss it.
 - **Partial F6:**
   - Documents from **real integrations** (email attachments, Drive) need F8's real connectors. Imports are the owner's own files only.

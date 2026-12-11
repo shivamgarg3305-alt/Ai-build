@@ -105,7 +105,7 @@ describe('F10.5 migration 0020: additive schema', () => {
     }
     expect(allCt.sort()).toEqual(FIELD_REGISTRY.map((f) => `${f.table}.${f.ctColumn}`).sort());
     // 32 from F10.5; 33 with the family member label (migration 0027); 36 with the knowledge library (migration 0028).
-    expect(FIELD_REGISTRY).toHaveLength(36);
+    expect(FIELD_REGISTRY).toHaveLength(37); // 37 with the library original file (migration 0030)
     // F10.7: 6 maintained, 3 deferred; F10.12: 7 row-derived (+ action_requests.payload_mac), 2 application-maintained, none deferred.
     expect(KEYED_HASH_REGISTRY.length + APP_KEYED_HASHES.length + DEFERRED_KEYED_HASH_COLUMNS.length).toBe(9);
     expect(DEFERRED_KEYED_HASH_COLUMNS).toEqual([]);

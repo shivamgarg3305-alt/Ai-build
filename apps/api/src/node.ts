@@ -16,6 +16,7 @@ import { gateCheck } from './journal/rebuild-blocks';
 import { createLogger } from './logger';
 import type { Services } from './services';
 import { nodeStaticAssets } from './static/node-assets';
+import { nodeDocumentExtractor } from './library/node-extractor';
 import { LocalFsStorage } from './storage/local';
 import { hostUsageProbe } from './continuity/host-usage';
 
@@ -107,6 +108,10 @@ const services: Services = {
   hostUsage: hostUsageProbe(config),
   ai: aiRegistry,
   jobs,
+  // F6: PDF and Word extraction in a sandboxed worker thread (bundled next to this file, or from source in development).
+  documentExtractor: nodeDocumentExtractor({
+    workerUrl: import.meta.url.endsWith('.ts') ? new URL('./library/extract-worker.ts', import.meta.url) : new URL('./extract-worker.js', import.meta.url),
+  }),
   // The socket address reported by Node, never a client-supplied forwarding header.
   clientIp: (c) => (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? null,
   // One origin: serve the built PWA too when WEB_DIST_DIR is set (otherwise Vite serves it and proxies /api).

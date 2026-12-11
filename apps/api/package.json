@@ -9,7 +9,7 @@
     "db:migrate": "tsx src/db/migrate-cli.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc --noEmit && esbuild src/node.ts --bundle --platform=node --format=esm --target=node22 --external:node:sqlite --outfile=dist/node.js",
+    "build": "tsc --noEmit && esbuild src/node.ts --bundle --platform=node --format=esm --target=node22 --external:node:sqlite --outfile=dist/node.js && esbuild src/library/extract-worker.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/extract-worker.js",
     "assistant:lock": "tsx scripts/lock-instructions.ts",
     "security:keys": "tsx src/security/keys-cli.ts",
     "eval": "tsx evals/cli.ts",
@@ -28,7 +28,9 @@
   "dependencies": {
     "@assistant/shared": "*",
     "@hono/node-server": "^2.1.8",
+    "fflate": "0.7.5",
     "hono": "^4.6.0",
+    "unpdf": "2.2.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {

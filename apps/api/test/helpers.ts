@@ -1,3 +1,4 @@
+import { nodeDocumentExtractor } from '../src/library/node-extractor';
 import { appendFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach } from 'vitest';
@@ -79,6 +80,7 @@ function createTestAppInner(options: { migrate?: boolean; dbPath?: string; env?:
     // Tests choose the client address with a header; production entry points never read this header.
     clientIp: (c) => c.req.header('x-test-ip') ?? TEST_IP,
     deletionJournal: testJournal(),
+    documentExtractor: nodeDocumentExtractor({ workerUrl: new URL('../src/library/extract-worker.ts', import.meta.url) }),
     ...options.overrides,
   };
   return { app: createApp(services), db, services };

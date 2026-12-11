@@ -1459,6 +1459,8 @@ export const libraryItemSchema = z.object({
   parts: z.number().int().nonnegative(),
   /** For an imported document: the original file name. */
   sourceName: z.string().nullable(),
+  /** F6: for an imported PDF or Word document, the original file's type (the file is kept and can be downloaded). */
+  originalType: z.enum(['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']).nullable().optional(),
   excludedFromRetrieval: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -1496,7 +1498,20 @@ export const archiveLibraryItemSchema = z.object({
   excludedFromRetrieval: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
-  versions: z.array(z.object({ version: z.number().int().positive(), change: z.enum(['created', 'imported', 'corrected']), content: z.string(), sourceName: z.string().nullable(), sizeBytes: z.number().int().nonnegative(), recordedAt: z.string() })),
+  versions: z.array(
+    z.object({
+      version: z.number().int().positive(),
+      change: z.enum(['created', 'imported', 'corrected']),
+      content: z.string(),
+      sourceName: z.string().nullable(),
+      sizeBytes: z.number().int().nonnegative(),
+      recordedAt: z.string(),
+      /** F6 (additive): the original PDF or Word file of an imported document, base64, on version 1 only. */
+      original: z
+        .object({ type: z.enum(['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']), base64: z.string().max(1_048_576).regex(/^[A-Za-z0-9+/]*={0,2}$/) })
+        .optional(),
+    }),
+  ),
 });
 
 // ---- F8: the daily briefing (docs/BRIEFING.md) ------------------------------------------------------------------------

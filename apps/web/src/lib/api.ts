@@ -142,6 +142,8 @@ function exactly<T>(schema: Parser<T>): Parser<T> {
 interface RequestOptions<T> {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
+  /** F6: a file sent as the raw body (instead of JSON), with its own headers. */
+  file?: { data: Blob; headers: Record<string, string> };
   signal?: AbortSignal | undefined;
   schema?: Parser<T>;
   /** Sign-in and registration are not authenticated requests. */
@@ -181,10 +183,11 @@ async function sessionConfirmedEnded(): Promise<boolean> {
 }
 
 async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
-  const { method = 'GET', body, signal, schema, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  const { method = 'GET', body, file, signal, schema, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
   // The CSRF marker goes on every request; the server requires it (with a matching Origin) on state changes.
   const headers: Record<string, string> = { accept: 'application/json', [CSRF_HEADER]: CSRF_HEADER_VALUE };
   if (body !== undefined) headers['content-type'] = 'application/json';
+  if (file) Object.assign(headers, { 'content-type': 'application/octet-stream' }, file.headers);
 
   const controller = new AbortController();
   let timedOut = false;
@@ -202,7 +205,7 @@ async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Pro
       headers,
       credentials: 'same-origin',
       cache: 'no-store',
-      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(body) } : file ? { body: file.data } : {}),
       signal: controller.signal,
     });
   } catch {
@@ -593,6 +596,11 @@ const libraryItem = async (path: string, method: 'GET' | 'POST' | 'PUT', body?: 
 export const fetchLibraryItem = (id: string) => libraryItem(`/library/${encodeURIComponent(id)}`, 'GET');
 export const createLibraryNote = (title: string, content: string) => libraryItem('/library/notes', 'POST', { title, content });
 export const importLibraryDocument = (fileName: string, content: string) => libraryItem('/library/documents', 'POST', { fileName, content });
+/** F6: a PDF or Word (.docx) file, sent as it is; the server extracts the text and keeps the original. */
+export const importLibraryFile = async (file: File): Promise<LibraryItemDetail> =>
+  (await apiRequest('/library/documents/file', { method: 'POST', file: { data: file, headers: { 'x-file-name': encodeURIComponent(file.name) } }, schema: libraryItemResponseSchema, timeoutMs: 60_000 })).item;
+/** F6: where the original PDF or Word file of an item downloads from (same origin, owner session). */
+export const libraryOriginalUrl = (id: string) => `${API_PREFIX}/library/${encodeURIComponent(id)}/original`;
 export const renameLibraryItem = (id: string, title: string) => libraryItem(`/library/${encodeURIComponent(id)}/title`, 'PUT', { title });
 export const correctLibraryItem = (id: string, content: string, expectedVersion: number) => libraryItem(`/library/${encodeURIComponent(id)}/corrections`, 'POST', { content, expectedVersion });
 export const setLibraryExcluded = (id: string, excluded: boolean) => libraryItem(`/library/${encodeURIComponent(id)}/retrieval`, 'PUT', { excluded });
