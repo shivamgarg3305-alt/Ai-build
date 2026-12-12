@@ -25,7 +25,7 @@ Evidence names the document and its tests.
 | 6 | Personal knowledge | F6 | PARTIAL | LIBRARY.md, LIFE.md; life graph, library with text, Markdown, PDF and Word, **PNG and JPEG images and scanned PDF pages by local OCR** (`f6-ocr.test.ts`; originals kept encrypted, images not displayed: no approved display treatment). Files over 768 KB: need object storage (not designed). Semantic search: **BLOCKED** (D7 deferred; needs an approved local model); search is keyword and says so. |
 | 7 | Reasoning | F3, R5 | PARTIAL; **BLOCKED** (G-AI) | EVIDENCE.md, REASONING.md; labelling, contradictions, sources per reply, retrieval at least 0.8 on every recall path. Real-model behaviour: G-AI. |
 | 8 | Digital operations | F9 | PARTIAL | OPERATOR.md; proposal, approval and execution with local synthetic executors. Real-world execution: BLOCKED (not authorised). |
-| 9 | Proactive systems | F8 (R6) | PARTIAL | NOTIFICATIONS.md, BRIEFING.md; in-app notifications and the Today briefing (built when opened). Scheduling, reminders and push: BLOCKED (background jobs not enabled; push needs an external service). |
+| 9 | Proactive systems | F8 (R6) | PARTIAL | NOTIFICATIONS.md ("Proactive"), BRIEFING.md: in-app notifications, the Today briefing, and **R6 proactive rules** (goal dates, overdue goals, dated tasks and events, review reminders, approvals, source availability) from recorded data, exactly once, on request and on an in-process timer (`r6-proactive.test.ts`). Browser notifications not built; push and Android BLOCKED (push service, native app). |
 | 10 | Personal data integrations | F8 (R7) | PARTIAL; **BLOCKED** | INTEGRATIONS.md, GMAIL.md; connector framework, health, revocation, access history, Gmail adapter prepared. No real account connected (owner decisions in GMAIL.md section 5). |
 | 11 | Cross-platform access | F7 (R8) | PARTIAL; **UNVERIFIED** | ANDROID.md; installable PWA (Chromium-tested only); Android shell source never compiled (SDK licence); native app BLOCKED (native authentication design). |
 | 12 | Security | F2, encryption ("F10") | COMPLETE locally; production key storage **BLOCKED** (decision 2) | SECURITY.md, ENCRYPTION.md, PERMISSIONS.md. An independent security review is part of R12. |
@@ -38,9 +38,9 @@ Evidence names the document and its tests.
 |---|---|---|---|
 | 1 | Real and digital life understanding | PARTIAL | Life graph, memory and library (COMPLETE); real digital sources BLOCKED (R7). |
 | 2 | Chronological timeline with provenance and corrections | COMPLETE | LIFE.md timeline: versions, sources, corrections, outdated and disputed states. |
-| 3 | Intelligent notification management | PARTIAL | In-app notifications with preferences and quiet hours (NOTIFICATIONS.md); no push or scheduling (BLOCKED). |
+| 3 | Intelligent notification management | PARTIAL | In-app notifications with priorities, reasons, quiet hours, per-category and per-rule preferences, duplicate suppression and exactly-once proactive rules (NOTIFICATIONS.md). Delivery outside the app: browser not built, push and Android BLOCKED. |
 | 4 | Granular permissions per connected service | COMPLETE (framework) | One grant per capability per scope (`integration.<provider>.<scope>`); tested with local adapters. Real services: R7. |
-| 5 | Time and routine intelligence | PARTIAL | Routines as memories, time zones, the Today briefing; no reminders or scheduled checks (background jobs BLOCKED). |
+| 5 | Time and routine intelligence | PARTIAL | Routines as memories, time zones, the Today briefing, opt-in reminders for dated tasks, goal dates and reviews checked on an in-process timer (R6). No reminders outside the app; checks only while the server runs. |
 | 6 | Offline resilience | PARTIAL | PWA offline page; archive export readable without EVIE. Offline reading of private data BLOCKED (would reverse the no-device-cache decision). |
 | 7 | Archive independence from app and hosting | COMPLETE | ARCHIVE.md, `scripts/read-evie-archive.mjs`, restore onto a new host (R4 drills). |
 | 8 | Owner-controlled family legacy access | PARTIAL | R1 and R2 COMPLETE; R3 posthumous release deferred (D-F3). |
@@ -53,7 +53,7 @@ Evidence names the document and its tests.
 | 15 | Decision history and outcome learning | COMPLETE (provider-independent) | Decisions with outcomes and lessons (LIFE.md); related decisions in reasoning context (R5). |
 | 16 | Daily, monthly and lifelong goal tracking | COMPLETE (local) | GOALS.md (`p16-goals.test.ts`): daily, monthly and lifelong horizons with enforced periods; daily, monthly and lifelong reviews built from recorded states and progress, time-zone aware; recorded reviews append-only, encrypted, journaled on erasure, archived. Reviews are opened by the owner: no reminders (background jobs not enabled). |
 | 17 | Secure identity, authentication and account recovery | COMPLETE | F2: sessions, trusted devices, recovery codes, re-authentication. Passkeys deferred by decision. |
-| 18 | Integration health monitoring | PARTIAL | Health separate from credentials, outages recorded and shown (R7). Checks run on request; no scheduled monitor (background jobs BLOCKED). |
+| 18 | Integration health monitoring | PARTIAL | Health separate from credentials, outages recorded and shown (R7), with notifications when a source becomes unreachable and when it is back (R6). Health checks still run on request or import; no scheduled health probe of providers. |
 | 19 | Transparent activity history | COMPLETE | Hash-chained audit, per-provider access history, sources per reply. |
 | 20 | Emergency recovery, migration and continuity | COMPLETE locally | CONTINUITY.md, runbooks and drills; a drill on a different hosting provider needs gate H. |
 | 21 | Personal research assistant | BLOCKED (G-AI) | Library and conversation search exist; research needs a model. |
@@ -71,7 +71,7 @@ Evidence names the document and its tests.
 | R3 | Posthumous Family Legacy | F10 | BLOCKED (deferred, D-F3) | Nothing built by design. |
 | R4 | Reliability & Continuity | F11 | PARTIAL | CONTINUITY.md complete locally; a different-host drill (gate H) and a real AI swap (G-AI) remain. |
 | R5 | AI Intelligence & Reasoning | F3, F4, F6 | PARTIAL | REASONING.md; real-model behaviour, streaming and personal data to a provider: G-AI. |
-| R6 | Proactive Intelligence & Notifications | F8 | PARTIAL | In-app notifications and the briefing; scheduling, reminders and push BLOCKED. |
+| R6 | Proactive Intelligence & Notifications | F8 | PARTIAL | Built and tested locally: proactive rules from recorded data, exactly-once ledger, catch-up and in-process timer, explanations, per-rule preferences, history (NOTIFICATIONS.md). Not built: browser notifications. BLOCKED: Web Push and Android (push service, native app). Unverified: the timer on a long-running deployment. |
 | R7 | Real Integrations | F8 | PARTIAL; **BLOCKED** | Foundation and Gmail preparation; no real connection (GMAIL.md section 5). |
 | R8 | Android App | F7 | PARTIAL; **UNVERIFIED** | Shell source only (SDK licence); native app BLOCKED; real devices BLOCKED. |
 | R9 | 3D Avatar & Expressions | F7 | BLOCKED | The approved avatar asset has not been supplied (D9); it must be preserved exactly (DESIGN.md). |

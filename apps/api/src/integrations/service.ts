@@ -49,7 +49,8 @@ import type { Database, SqlStatement, SqlValue } from '../db/types';
 import type { EmergencySwitchName, SessionKey } from '../env';
 import { AppError } from '../errors';
 import { createMemory } from '../memory/vault';
-import { notify } from '../notifications/service';
+import { getPreferences, notify, type Signal } from '../notifications/service';
+import { DEFAULT_PROACTIVE } from '@assistant/shared';
 import { capabilityDisabled, isActive, requireActive, sqlActive } from '../security/switches';
 import { ProviderCredentialError, ProviderUnavailableError, providerOf, simulateOutage, simulateStatement, type IntegrationProvider } from './providers';
 import { BODY_MAX, TITLE_MAX, cleanText, screenImported } from './screen';
@@ -335,13 +336,21 @@ async function markProblem(ctx: IntegrationContext, provider: IntegrationProvide
 async function markUnavailable(ctx: IntegrationContext, provider: IntegrationProvider, row: ConnectionRow, error: unknown): Promise<IntegrationFailureCode> {
   const code: IntegrationFailureCode = error instanceof ProviderUnavailableError ? error.code : 'unexpected';
   const ts = ctx.now.toISOString();
-  await auditedConnection(ctx, row.id, 'integration.unavailable', { provider: provider.definition.id, failureCode: code, consecutiveFailures: row.consecutive_failures + 1 }, (claim) => [
+  const ok = await auditedConnection(ctx, row.id, 'integration.unavailable', { provider: provider.definition.id, failureCode: code, consecutiveFailures: row.consecutive_failures + 1 }, (claim) => [
     {
       sql: 'UPDATE integration_connections SET failure_code = ?, last_failure_at = ?, consecutive_failures = consecutive_failures + 1, version = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = ?',
       params: [code, ts, row.version + 1, claim, ts, row.id, ctx.userId, row.version, 'connected'],
     },
   ]);
+  // R6: only the change from reachable to unreachable is worth telling (repeats are not).
+  if (ok && row.consecutive_failures === 0) await notifyAvailability(ctx, { signal: 'connection.unavailable', ref: row.id, providerLabel: provider.definition.label, at: ts });
   return code;
+}
+
+/** R6: availability changes of a LIVE connection, when the owner wants them (preferences.proactive.sourceAvailability). */
+async function notifyAvailability(ctx: IntegrationContext, signal: Extract<Signal, { signal: 'connection.unavailable' | 'connection.recovered' }>): Promise<void> {
+  const { preferences } = await getPreferences(ctx.db, ctx.userId);
+  if ((preferences.proactive ?? DEFAULT_PROACTIVE).sourceAvailability) await notify(ctx, signal);
 }
 
 const unavailable = (provider: IntegrationProvider) =>
@@ -362,10 +371,11 @@ export async function checkHealth(ctx: IntegrationContext, providerId: string): 
     return infoOf(ctx, provider);
   }
   if (state === 'ok') {
-    await ctx.db.run(
+    const cleared = await ctx.db.run(
       'UPDATE integration_connections SET last_checked_at = ?, failure_code = NULL, consecutive_failures = 0, version = version + 1, updated_at = ? WHERE id = ? AND user_id = ? AND version = ?',
       [ctx.now.toISOString(), ctx.now.toISOString(), row.id, ctx.userId, row.version],
     );
+    if (cleared.changes === 1 && row.failure_code) await notifyAvailability(ctx, { signal: 'connection.recovered', ref: row.id, providerLabel: provider.definition.label });
   } else {
     await markProblem(ctx, provider, row, state);
   }
@@ -571,6 +581,7 @@ export async function importScope(ctx: IntegrationContext, providerId: string, s
     throw conflict();
   }
   if (newlyQuarantined > 0) await notify(ctx, { signal: 'content.quarantined', ref: row.id, providerLabel: provider.definition.label, count: newlyQuarantined });
+  if (row.failure_code) await notifyAvailability(ctx, { signal: 'connection.recovered', ref: row.id, providerLabel: provider.definition.label });
   return result;
 }
 

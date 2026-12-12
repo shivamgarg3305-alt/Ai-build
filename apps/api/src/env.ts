@@ -24,6 +24,8 @@ const envSchema = z.object({
   APP_ORIGIN: z.string().min(1).optional(),
   // Node only, optional: serve the built PWA (apps/web/dist) from the same origin as the API. Relative to apps/api.
   WEB_DIST_DIR: z.string().min(1).optional(),
+  /** R6: minutes between in-process proactive checks (Node); 0 turns the timer off (checks then run on request only). */
+  PROACTIVE_INTERVAL_MINUTES: z.coerce.number().int().min(0).max(1440).default(5),
   // Session-token HMAC keys. SESSION_KEYS="id:secret,id:secret" (the FIRST is current; the others only verify
   // existing sessions until removed). SESSION_SECRET alone is the legacy single key, exposed as key id "v1".
   SESSION_SECRET: z.string().min(32, 'must be at least 32 characters').optional(),
@@ -294,6 +296,8 @@ export interface AppConfig {
   appOrigin: string;
   /** Node only: directory of the built PWA to serve from the same origin, if configured. */
   webDistDir: string | undefined;
+  /** R6: minutes between in-process proactive checks; 0: off. */
+  proactiveIntervalMinutes: number;
   /** Session-token HMAC keys; index 0 is the current key. Never logged or returned. */
   sessionKeys: SessionKey[];
   session: SessionPolicy;
@@ -422,6 +426,7 @@ export function loadConfig(raw: Record<string, unknown>): AppConfig {
     storageDir: e.STORAGE_DIR,
     appOrigin,
     webDistDir: e.WEB_DIST_DIR,
+    proactiveIntervalMinutes: e.PROACTIVE_INTERVAL_MINUTES,
     sessionKeys,
     throttleKeys: throttle.keys,
     throttleKeysEphemeral: throttle.ephemeral,

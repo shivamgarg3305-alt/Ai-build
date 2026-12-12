@@ -16,6 +16,8 @@ import { gateCheck } from './journal/rebuild-blocks';
 import { createLogger } from './logger';
 import type { Services } from './services';
 import { nodeStaticAssets } from './static/node-assets';
+import { runProactive } from './notifications/proactive';
+import { startProactiveScheduler } from './notifications/scheduler';
 import { nodeDocumentExtractor } from './library/node-extractor';
 import { LocalFsStorage } from './storage/local';
 import { hostUsageProbe } from './continuity/host-usage';
@@ -116,6 +118,8 @@ const services: Services = {
   clientIp: (c) => (c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined)?.incoming?.socket?.remoteAddress ?? null,
   // One origin: serve the built PWA too when WEB_DIST_DIR is set (otherwise Vite serves it and proxies /api).
   ...(config.webDistDir ? { staticAssets: nodeStaticAssets(config.webDistDir) } : {}),
+  // R6: proactive checks on a timer inside this process (0 minutes: on request only).
+  ...(config.proactiveIntervalMinutes > 0 ? { proactiveScheduler: { intervalMinutes: config.proactiveIntervalMinutes } } : {}),
 };
 
 const server = serve({ fetch: createApp(services).fetch, port: config.port, hostname: config.host }, (info) => {
@@ -131,9 +135,24 @@ const cleanup = setInterval(() => {
 }, SESSION_CLEANUP_MS);
 cleanup.unref();
 
+// R6: proactive notifications for the bound owner, in-app only. Once shortly after start (catching up what was missed
+// while the server was down), then every interval. Never overlaps; a failure is logged and the next tick runs.
+const proactive =
+  config.proactiveIntervalMinutes > 0
+    ? startProactiveScheduler({
+        intervalMs: config.proactiveIntervalMinutes * 60_000,
+        logger,
+        run: async () => {
+          const owner = await db.first<{ user_id: string }>('SELECT user_id FROM owner_binding WHERE id = 1');
+          if (owner) await runProactive({ db, userId: owner.user_id, now: new Date() }, 'scheduler');
+        },
+      })
+    : null;
+
 async function shutdown(signal: string) {
   logger.info('shutting down', { signal });
   clearInterval(cleanup);
+  proactive?.stop();
   server.close();
   await jobs.idle();
   await db.close();

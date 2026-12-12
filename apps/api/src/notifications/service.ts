@@ -5,8 +5,11 @@
 //                 why it matters. Clients cannot create notifications (there is no route for it), and imported or other
 //                 untrusted text never appears in one: bodies carry counts and provider labels only.
 //   restraint     signals exist only for things the owner did not just do and would want to know: a connection that
-//                 stopped working, or content that was quarantined. There are no reminders, streaks, nudges or
-//                 engagement prompts, and nothing about the owner's productivity.
+//                 stopped working or could not be reached, content that was quarantined, an action waiting for approval.
+//                 Reminders (R6: goal dates, tasks, reviews) exist only when the owner turns them on, and are built from
+//                 recorded dates and states only (proactive.ts). No streaks, scores, nudges or engagement prompts.
+//   no content    goal and task notifications carry a reference and dates, never the record's text: their names are
+//                 read live from the encrypted record when the owner opens notifications.
 //   duplicates    the same dedupe key within 24 hours increases the count on the existing notification instead of
 //                 adding another; its read, snoozed or dismissed state is kept, so a repeat never re-surfaces it.
 //   preferences   per category: on or off, and the lowest priority shown. Security notifications of high or urgent
@@ -17,6 +20,7 @@
 import {
   NOTIFICATION_CATEGORIES,
   NOTIFICATION_PRIORITIES,
+  DEFAULT_PROACTIVE,
   notificationPreferencesSchema,
   type NotificationCategory,
   type NotificationInfo,
@@ -43,6 +47,14 @@ export type Signal =
   | { signal: 'connection.expired'; ref: string; providerLabel: string }
   | { signal: 'connection.invalid'; ref: string; providerLabel: string }
   | { signal: 'content.quarantined'; ref: string; providerLabel: string; count: number }
+  | { signal: 'connection.unavailable'; ref: string; providerLabel: string; at: string }
+  | { signal: 'connection.recovered'; ref: string; providerLabel: string }
+  | { signal: 'goal.due_soon'; ref: string; targetDate: string; daysLeft: number; timeZone: string }
+  | { signal: 'goal.overdue'; ref: string; targetDate: string; timeZone: string }
+  | { signal: 'task.due'; ref: string; kind: 'event' | 'task'; date: string; time: string | null; timeZone: string; late: string | null }
+  | { signal: 'review.daily'; ref: string; date: string; at: string; timeZone: string; late: string | null }
+  | { signal: 'review.monthly'; ref: string; month: string; at: string; timeZone: string; late: string | null }
+  | { signal: 'approval.pending'; ref: string }
   | { signal: 'audit.integrity_failed'; ref: null }
   | { signal: 'system.notice'; ref: string | null; title: string; body: string };
 
@@ -87,6 +99,94 @@ const RULES: Record<Signal['signal'], Rule> = {
     },
     dedupe: (s) => `content.quarantined:${s.ref}`,
   },
+  'connection.unavailable': {
+    category: 'integration',
+    priority: 'normal',
+    source: 'integration',
+    reason: 'A connected source could not be reached. Nothing was changed: the connection and its permissions stay as they are, and what was imported earlier may be out of date.',
+    title: (s) => `${(s as { providerLabel: string }).providerLabel}: could not be reached`,
+    body: (s) => `The last check or import failed at ${(s as { at: string }).at.slice(0, 16).replace('T', ' ')} UTC. EVIE will tell you when it is reachable again.`,
+    dedupe: (s) => `connection.unavailable:${s.ref}`,
+  },
+  'connection.recovered': {
+    category: 'integration',
+    priority: 'low',
+    source: 'integration',
+    reason: 'A source that could not be reached answered again. Informational: nothing needs doing.',
+    title: (s) => `${(s as { providerLabel: string }).providerLabel}: reachable again`,
+    body: () => 'Checks and imports work again.',
+    dedupe: (s) => `connection.recovered:${s.ref}`,
+  },
+  'goal.due_soon': {
+    category: 'life',
+    priority: 'normal',
+    source: 'life',
+    reason: 'You asked to be told before a goal\'s target date. This is based only on the date you recorded; EVIE does not judge progress.',
+    title: (s) => {
+      const d = (s as { daysLeft: number }).daysLeft;
+      return d === 0 ? 'A goal is due today' : `A goal is due in ${d} day${d === 1 ? '' : 's'}`;
+    },
+    body: (s) => `Recorded target: ${(s as { targetDate: string }).targetDate} (${(s as { timeZone: string }).timeZone}). See it in Life, Goals.`,
+    dedupe: (s) => `goal.due_soon:${s.ref}:${(s as { targetDate: string }).targetDate}`,
+  },
+  'goal.overdue': {
+    category: 'life',
+    priority: 'normal',
+    source: 'life',
+    reason: 'You asked to be told when an active goal\'s recorded target date passes with no completion recorded. It may simply not be recorded yet.',
+    title: () => 'A goal\'s target date has passed',
+    body: (s) => `Recorded target: ${(s as { targetDate: string }).targetDate} (${(s as { timeZone: string }).timeZone}); no completion is recorded. If it changed, record that in Life, Goals (completed, paused or abandoned).`,
+    dedupe: (s) => `goal.overdue:${s.ref}:${(s as { targetDate: string }).targetDate}`,
+  },
+  'task.due': {
+    category: 'life',
+    priority: 'normal',
+    source: 'life',
+    reason: 'You asked to be reminded of dated tasks and events on their day. Based only on the date and time recorded for it.',
+    title: (s) => {
+      const t = s as { kind: 'event' | 'task'; time: string | null };
+      const what = t.kind === 'event' ? 'An event is' : 'A task is due';
+      return t.time ? `${what} today at ${t.time}` : `${what} today`;
+    },
+    body: (s) => {
+      const t = s as { date: string; time: string | null; timeZone: string; late: string | null };
+      return `Recorded for ${t.date}${t.time ? ` ${t.time}` : ''} (${t.timeZone}).${t.late ? ` ${t.late}` : ''} See it in Tasks.`;
+    },
+    dedupe: (s) => `task.due:${s.ref}:${(s as { date: string }).date}`,
+  },
+  'review.daily': {
+    category: 'life',
+    priority: 'low',
+    source: 'life',
+    reason: 'You asked for a daily review reminder at this time. It is sent only when no daily review is recorded for the day.',
+    title: () => 'Daily review',
+    body: (s) => {
+      const r = s as { date: string; at: string; timeZone: string; late: string | null };
+      return `No daily review is recorded for ${r.date} yet (your reminder: ${r.at}, ${r.timeZone}).${r.late ? ` ${r.late}` : ''} Open Life, Goals, Reviews.`;
+    },
+    dedupe: (s) => `review.daily:${(s as { date: string }).date}`,
+  },
+  'review.monthly': {
+    category: 'life',
+    priority: 'low',
+    source: 'life',
+    reason: 'You asked for a monthly review reminder on the first day of each month. It is sent only when no review of the month just ended is recorded.',
+    title: () => 'Monthly review',
+    body: (s) => {
+      const r = s as { month: string; at: string; timeZone: string; late: string | null };
+      return `No monthly review is recorded for ${r.month} yet (your reminder: ${r.at}, ${r.timeZone}, on the 1st).${r.late ? ` ${r.late}` : ''} Open Life, Goals, Reviews.`;
+    },
+    dedupe: (s) => `review.monthly:${(s as { month: string }).month}`,
+  },
+  'approval.pending': {
+    category: 'system',
+    priority: 'normal',
+    source: 'system',
+    reason: 'An action EVIE prepared is waiting for your approval. EVIE does nothing until you approve it; it can also expire.',
+    title: () => 'An action is waiting for your approval',
+    body: () => 'Review, approve or reject it in Tasks. Approving needs your password.',
+    dedupe: (s) => `approval.pending:${s.ref}`,
+  },
   'audit.integrity_failed': {
     category: 'security',
     priority: 'urgent',
@@ -112,6 +212,7 @@ export const DEDUPE_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 export const DEFAULT_PREFERENCES: NotificationPreferences = {
   quietHours: null,
+  proactive: DEFAULT_PROACTIVE,
   categories: Object.fromEntries(NOTIFICATION_CATEGORIES.map((c) => [c, { enabled: true, minimumPriority: 'low' as const }])) as NotificationPreferences['categories'],
 };
 
@@ -161,12 +262,17 @@ export async function getPreferences(db: Database, userId: string): Promise<{ pr
   if (!row) return { preferences: DEFAULT_PREFERENCES, version: 0 };
   const parsed = notificationPreferencesSchema.safeParse(JSON.parse(row.preferences));
   // A stored value that no longer validates falls back to the defaults (everything shown) rather than hiding things.
-  return { preferences: parsed.success ? parsed.data : DEFAULT_PREFERENCES, version: row.version };
+  // R6: preferences saved before R6 have no proactive section: the defaults (reminders off) apply.
+  const preferences = parsed.success ? parsed.data : DEFAULT_PREFERENCES;
+  return { preferences: { ...preferences, proactive: preferences.proactive ?? DEFAULT_PROACTIVE }, version: row.version };
 }
 
 export async function setPreferences(db: Database, auditKeys: readonly SessionKey[], userId: string, preferences: NotificationPreferences, now: Date): Promise<{ preferences: NotificationPreferences; version: number }> {
   if (preferences.quietHours && !isValidTimeZone(preferences.quietHours.timeZone)) {
     throw AppError.validation([{ path: 'quietHours.timeZone', message: 'Unknown time zone.' }]);
+  }
+  if (preferences.proactive?.timeZone && !isValidTimeZone(preferences.proactive.timeZone)) {
+    throw AppError.validation([{ path: 'proactive.timeZone', message: 'Unknown time zone.' }]);
   }
   const ts = now.toISOString();
   const json = JSON.stringify(preferences);
@@ -182,7 +288,12 @@ export async function setPreferences(db: Database, auditKeys: readonly SessionKe
         event: 'notification.preferences_changed',
         entityType: 'notification_preferences',
         entityId: userId,
-        metadata: { quietHours: preferences.quietHours !== null, hiddenCategories: NOTIFICATION_CATEGORIES.filter((c) => !preferences.categories[c].enabled) },
+        metadata: {
+          quietHours: preferences.quietHours !== null,
+          hiddenCategories: NOTIFICATION_CATEGORIES.filter((c) => !preferences.categories[c].enabled),
+          // R6: which proactive rules are on (names only).
+          proactive: Object.entries(preferences.proactive ?? DEFAULT_PROACTIVE).filter(([k, v]) => k !== 'timeZone' && (typeof v === 'object' && v !== null ? (v as { enabled: boolean }).enabled : Boolean(v))).map(([k]) => k),
+        },
       },
       now,
     );
@@ -308,9 +419,31 @@ function toInfo(r: Row, now: Date): NotificationInfo {
 /** Inbox: what is shown now, highest priority first, newest first. History: everything, newest first. */
 export async function listNotifications(ctx: NotifyContext, view: 'inbox' | 'history'): Promise<{ notifications: NotificationInfo[]; unread: number }> {
   const rows = await ctx.db.all<Row>(`SELECT ${COLUMNS} FROM notifications WHERE user_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 500`, [ctx.userId]);
-  const all = rows.map((r) => toInfo(r, ctx.now));
+  const all = await withAbout(ctx, rows.map((r) => toInfo(r, ctx.now)));
   const inbox = all.filter((n) => n.visible).sort((a, b) => RANK[b.priority] - RANK[a.priority] || b.createdAt.localeCompare(a.createdAt));
   return { notifications: view === 'inbox' ? inbox : all, unread: inbox.filter((n) => !n.read).length };
+}
+
+/**
+ * R6: what a proactive notification is about, read live from the encrypted record (its name is never stored in the
+ * notification). A record deleted since shows a null title.
+ */
+async function withAbout(ctx: NotifyContext, list: NotificationInfo[]): Promise<NotificationInfo[]> {
+  const reader = await readerFor(ctx.db, ctx.userId);
+  const title = async (table: 'life_entities' | 'operator_sandbox_items', id: string) => {
+    const columns = table === 'life_entities' ? 'id, title, title_ct, status' : 'id, title, title_ct, status';
+    const row = await reader.openOne(table, await ctx.db.first<{ id: string; title: string; title_ct: string | null; status: string }>(`SELECT ${columns} FROM ${table} WHERE id = ? AND user_id = ?`, [id, ctx.userId]));
+    return row && row.status !== 'deleted' ? row.title : null;
+  };
+  const out: NotificationInfo[] = [];
+  for (const n of list) {
+    const ref = n.source.ref;
+    if (ref && n.source.signal.startsWith('goal.')) out.push({ ...n, about: { kind: 'goal', id: ref, title: await title('life_entities', ref) } });
+    else if (ref && n.source.signal === 'task.due') out.push({ ...n, about: { kind: 'task', id: ref, title: await title('operator_sandbox_items', ref) } });
+    else if (ref && n.source.signal === 'approval.pending') out.push({ ...n, about: { kind: 'action', id: ref, title: null } });
+    else out.push(n);
+  }
+  return out;
 }
 
 async function change(ctx: NotifyContext, id: string, sql: string, params: (string | null)[]): Promise<NotificationInfo> {

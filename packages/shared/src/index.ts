@@ -1268,6 +1268,8 @@ export const notificationSchema = z.object({
   delivery: z.enum(['immediate', 'quiet_hours', 'preference']),
   deliveryNote: z.string(),
   source: z.object({ type: z.enum(['system', 'security', 'integration', 'memory', 'life']), ref: z.string().nullable(), signal: z.string() }),
+  /** R6: the record a proactive notification is about, read live (its name is never stored in the notification). */
+  about: z.object({ kind: z.enum(['goal', 'task', 'action', 'connection']), id: z.string(), title: z.string().nullable() }).optional(),
   occurrences: z.number().int().positive(),
   visible: z.boolean(),
   read: z.boolean(),
@@ -1281,8 +1283,44 @@ export type NotificationInfo = z.infer<typeof notificationSchema>;
 export const notificationsResponseSchema = z.object({ notifications: z.array(notificationSchema), unread: z.number().int().nonnegative() });
 
 const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/);
+/**
+ * R6: proactive reminders and alerts (docs/NOTIFICATIONS.md, "Proactive"). Built only from recorded dates and states.
+ * Reminders are OFF until the owner turns them on (no productivity pressure); approvals and source availability are on.
+ */
+export const proactivePreferencesSchema = z.strictObject({
+  /** The owner's time zone for dates and reminder times; null: the quiet-hours time zone, else UTC. */
+  timeZone: z.string().min(1).max(64).nullable(),
+  /** Tell me when a goal's recorded target date is this many days away (0: on the day). */
+  goalDeadlines: z.strictObject({ enabled: z.boolean(), leadDays: z.number().int().min(0).max(30) }),
+  /** Tell me when an active goal's recorded target date has passed with no completion recorded. */
+  overdueGoals: z.boolean(),
+  /** Remind me of a dated task or event (EVIE's task sandbox) on its day, at its time when it has one. */
+  taskReminders: z.boolean(),
+  /** Remind me of the daily review at this local time if none is recorded for the day; null: off. */
+  dailyReview: hhmm.nullable(),
+  /** On the 1st of each month, at this local time, remind me of the review of the month just ended; null: off. */
+  monthlyReview: hhmm.nullable(),
+  /** Tell me when an action is waiting for my approval. */
+  approvals: z.boolean(),
+  /** Tell me when a connected source cannot be reached, and when it is reachable again. */
+  sourceAvailability: z.boolean(),
+});
+export type ProactivePreferences = z.infer<typeof proactivePreferencesSchema>;
+export const DEFAULT_PROACTIVE: ProactivePreferences = {
+  timeZone: null,
+  goalDeadlines: { enabled: false, leadDays: 1 },
+  overdueGoals: false,
+  taskReminders: false,
+  dailyReview: null,
+  monthlyReview: null,
+  approvals: true,
+  sourceAvailability: true,
+};
+
 export const notificationPreferencesSchema = z.strictObject({
   quietHours: z.strictObject({ start: hhmm, end: hhmm, timeZone: z.string().min(1).max(64) }).nullable(),
+  /** R6: proactive reminders and alerts (absent in preferences saved before R6: the defaults apply). */
+  proactive: proactivePreferencesSchema.optional(),
   /** Per category: shown at all, and the lowest priority shown. Security is always shown from `high` up. */
   categories: z.strictObject(
     Object.fromEntries(NOTIFICATION_CATEGORIES.map((c) => [c, z.strictObject({ enabled: z.boolean(), minimumPriority: z.enum(NOTIFICATION_PRIORITIES) })])) as Record<
@@ -1752,3 +1790,20 @@ export const archiveGoalReviewSchema = z.object({
   recordedAt: z.string(),
 });
 export type ArchivedGoalReview = z.infer<typeof archiveGoalReviewSchema>;
+
+// ---- R6: proactive status (docs/NOTIFICATIONS.md) ---------------------------------------------------------------------
+
+export const proactiveStatusSchema = z.object({
+  /** How checks run: on a timer inside the server process, or only when the owner opens notifications. */
+  scheduler: z.object({ mode: z.enum(['in_process', 'on_request_only']), intervalMinutes: z.number().int().nonnegative() }),
+  lastRun: z.object({ at: z.string(), trigger: z.enum(['scheduler', 'request']), created: z.number().int().nonnegative(), error: z.string().nullable() }).nullable(),
+  /** What each delivery channel can do here. Only in_app is built and tested. */
+  channels: z.object({
+    inApp: z.literal('working'),
+    browser: z.literal('not_built'),
+    webPush: z.literal('blocked'),
+    android: z.literal('blocked'),
+  }),
+  timeZone: z.string(),
+});
+export type ProactiveStatus = z.infer<typeof proactiveStatusSchema>;

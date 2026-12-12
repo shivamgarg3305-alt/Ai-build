@@ -48,7 +48,7 @@ const ADDED = directive('add');
 // Objects added by later migrations (applied after 0024 in the same run): 0025's insert-time derived-value rules.
 const LATER_ADDED = ['life_entities_commitment_derived_insert', 'memories_commitment_derived_insert', 'memories_sharing_tombstone', 'life_entities_sharing_tombstone', 'memories_sharing_insert', 'life_entities_sharing_insert'];
 /** Migration 0027 (family accounts): new tables and their indexes and triggers, after the rebuild. */
-const LATER_TABLES = ['family_members', 'family_sessions', 'library_items', 'library_versions', 'goal_reviews'];
+const LATER_TABLES = ['family_members', 'family_sessions', 'library_items', 'library_versions', 'goal_reviews', 'proactive_events', 'proactive_runs'];
 const LATER_TABLE_OBJECTS = [
   ...LATER_TABLES, 'sqlite_autoindex_family_members_1', 'sqlite_autoindex_family_members_2', 'sqlite_autoindex_family_members_3', 'idx_family_members_user', 'family_members_owner_only', 'family_members_no_delete',
   'family_members_change', 'family_members_dual_write_insert', 'family_members_dual_write_update', 'family_members_end_sessions', 'sqlite_autoindex_family_sessions_1', 'sqlite_autoindex_family_sessions_2',
@@ -59,6 +59,8 @@ const LATER_TABLE_OBJECTS = [
   // Migration 0030 (library original files).
   'library_versions_original_insert', 'library_versions_original_erased',
   // Migration 0031 (goal reviews).
+  // Migration 0033 (proactive notifications).
+  'sqlite_autoindex_proactive_events_1', 'sqlite_autoindex_proactive_events_2', 'proactive_events_owner_only', 'proactive_events_no_delete', 'proactive_events_final', 'sqlite_autoindex_proactive_runs_1',
   'sqlite_autoindex_goal_reviews_1', 'idx_goal_reviews_user', 'goal_reviews_owner_only', 'goal_reviews_new', 'goal_reviews_no_delete', 'goal_reviews_append_only', 'goal_reviews_dual_write_insert', 'goal_reviews_dual_write_update',
 ];
 /** Rows of a rebuilt table without the columns later migrations add (0026 sharing: always 'private' on existing rows). */
@@ -684,7 +686,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 9 }); // 0024 (guarded), 0025, 0026, 0027, 0028, 0029, 0030, 0031, 0032
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 10 }); // 0024 (guarded), 0025, 0026, 0027, 0028, 0029, 0030, 0031, 0032, 0033
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(withoutLaterColumns('memories', await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid'))).toEqual(memoriesBefore);
@@ -775,7 +777,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql, 0029_integration_health\.sql, 0030_library_original_files\.sql, 0031_goal_reviews\.sql, 0032_library_images\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql, 0029_integration_health\.sql, 0030_library_original_files\.sql, 0031_goal_reviews\.sql, 0032_library_images\.sql, 0033_proactive\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');

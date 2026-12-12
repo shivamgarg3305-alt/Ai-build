@@ -38,7 +38,7 @@ Listing (`GET /goals/reviews`) shows every review, newest first. **Erasing** one
 
 ## Limits
 
-- No reminders or scheduled reviews: the owner opens a review. Background jobs and notifications are not enabled.
+- Reviews are opened by the owner. Optional review reminders and goal-date notifications (off by default) are in-app only (R6, NOTIFICATIONS.md "Proactive").
 - No weekly or yearly horizons: not in the approved scope.
 - A review reads at most 500 goals.
 - Tested with synthetic goals only: `apps/api/test/p16-goals.test.ts`, `apps/web/src/components/p16-goal-review.test.tsx`.

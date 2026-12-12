@@ -37,7 +37,7 @@ The approved consolidated roadmap (F0 to F12) and where each phase stands. "Buil
   - real integrations: OAuth connectors and encrypted credential storage, and a connected real provider (the provider-independent health, revoke and access-history foundation exists but is tested only with local adapters). **Gmail** is the first: a read-only, headers-only adapter is prepared and tested with synthetic responses only; it is not registered or connected. Google's requirements were verified against official documentation (2026-12-11: `gmail.metadata` is restricted, `q` is refused under it, Testing-mode refresh tokens last 7 days). The recommended design (option A, the existing data key, with three required additions) awaits the owner's decisions ([GMAIL.md](GMAIL.md));
   - Android notification and call-log access (native);
   - recording (switch, indicator, consent rules);
-  - push notifications (needs an external push service) and reminders or other background jobs (not enabled by the owner's instructions).
+  - delivery outside the app: browser notifications (not built), Web Push (needs an external push service) and Android notifications (native app). In-app proactive notifications and an in-process scheduler are built (R6, NOTIFICATIONS.md).
 - **F9:** real-world execution (only local synthetic executors exist; not authorised).
 - **Deferred by decision:** passkeys.
 - **F10:** posthumous release (D-F3, deferred).

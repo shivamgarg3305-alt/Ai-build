@@ -1,6 +1,8 @@
 import {
   briefingSchema,
   evolutionSchema,
+  proactiveStatusSchema,
+  type ProactiveStatus,
   specialistsResponseSchema,
   type SpecialistId,
   type SpecialistInfo,
@@ -650,3 +652,6 @@ export const deleteGoalReview = (id: string): Promise<void> => apiRequest<void>(
 /** Principle 25: the specialist roles and whether each can answer on this server. */
 export const fetchSpecialists = async (signal?: AbortSignal): Promise<{ notice: string; specialists: SpecialistInfo[] }> =>
   apiRequest('/assistant/specialists', { schema: specialistsResponseSchema, signal });
+
+/** R6: how proactive checks run here and which delivery channels exist (only in-app is built). */
+export const fetchProactiveStatus = (signal?: AbortSignal): Promise<ProactiveStatus> => apiRequest('/notifications/proactive', { schema: proactiveStatusSchema, signal });

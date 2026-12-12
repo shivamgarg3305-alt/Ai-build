@@ -153,7 +153,7 @@ describe('F8 quiet hours and preferences', () => {
     expect((await s.setPrefs({ ...DEFAULT_PREFERENCES, quietHours: { start: '21:30', end: '06:45', timeZone: 'Asia/Kolkata' } })).status).toBe(200);
     expect(notificationPreferencesResponseSchema.parse(await (await s.api('GET', '/notifications/preferences')).json()).version).toBe(1);
     const audit = await s.db.all<{ metadata: string }>("SELECT metadata FROM audit_logs WHERE event = 'notification.preferences_changed'");
-    expect(audit.map((a) => JSON.parse(a.metadata))).toEqual([{ quietHours: true, hiddenCategories: [] }]);
+    expect(audit.map((a) => JSON.parse(a.metadata))).toEqual([{ quietHours: true, hiddenCategories: [], proactive: ['approvals', 'sourceAvailability'] }]); // R6: the proactive rules on (names only; defaults)
     expect((await verifyAuditChain(s.db, s.services.config.auditKeys)).status).toBe('verified');
   });
 });

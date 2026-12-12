@@ -6,6 +6,7 @@ import { requireOwner } from '../../middleware/require-auth';
 import { parseJson } from '../../middleware/validate';
 import { dismiss, getPreferences, listNotifications, markRead, setPreferences, snooze, type NotifyContext } from '../../notifications/service';
 import { nowOf, type Services } from '../../services';
+import { lastRun, ownerTimeZone, runProactive } from '../../notifications/proactive';
 
 // F8 notifications: in-app only. Owner session (cookie + CSRF). There is no route that creates a notification: only
 // server-side signals do (notifications/service.ts). Changing preferences is audited; read / snooze / dismiss are not
@@ -26,7 +27,20 @@ export function notificationRoutes(services: Services) {
   routes.get('/', requireOwner(services), async (c) => {
     const view = c.req.query('view') ?? 'inbox';
     if (view !== 'inbox' && view !== 'history') throw AppError.validation([{ path: 'view', message: 'inbox or history.' }]);
+    // R6: catch up first (anything due since the last check, exactly once), so opening notifications never misses one.
+    await runProactive(ctx(c), 'request');
     return c.json(await listNotifications(ctx(c), view));
+  });
+  // R6: how proactive checks run and which delivery channels exist here (honest: only in-app works).
+  routes.get('/proactive', requireOwner(services), async (c) => {
+    const n = ctx(c);
+    const minutes = services.proactiveScheduler?.intervalMinutes ?? 0;
+    return c.json({
+      scheduler: { mode: minutes > 0 ? 'in_process' : 'on_request_only', intervalMinutes: minutes },
+      lastRun: await lastRun(db, n.userId),
+      channels: { inApp: 'working', browser: 'not_built', webPush: 'blocked', android: 'blocked' },
+      timeZone: await ownerTimeZone(db, n.userId),
+    });
   });
   routes.get('/preferences', requireOwner(services), async (c) => c.json(await getPreferences(db, ctx(c).userId)));
   routes.put('/preferences', requireOwner(services), async (c) => {
