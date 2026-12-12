@@ -50,7 +50,7 @@ export function libraryRoutes(services: Services) {
     const { hits, limited } = await searchLibrary(ctx(c), tokens(q));
     const kept = kind ? hits.filter((h) => h.kind === kind) : hits;
     const ids = new Set(kept.map((h) => h.itemId));
-    return c.json({ items: items.filter((i) => ids.has(i.id)), hits: kept, limited });
+    return c.json({ items: items.filter((i) => ids.has(i.id)), hits: kept, limited, mode: 'keyword' as const });
   });
   routes.post('/notes', requireOwner(services), async (c) => {
     const input = await parseJson(c, createNoteRequestSchema);

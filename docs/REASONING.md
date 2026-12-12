@@ -94,5 +94,5 @@ Quoted content in the owner's message is data (constitution rule `quoted_content
 
 - **Whether a real model follows these labels.** Every scenario is tested only against scripted stand-ins. `npm run eval` exits 2 with no provider, by design.
 - **Streaming replies.**
-- **Semantic retrieval (embeddings).** Deferred by decision D7. Retrieval is word-based, so a question using different words than the record can miss it; recall is 0.877 on the synthetic set.
+- **Semantic retrieval (embeddings).** Deferred by decision D7 (it would also need an approved local embedding model; no external embedding service may receive personal data). Library search reports `mode: "keyword"`. Retrieval is word-based, so a question using different words than the record can miss it; recall is 0.877 on the synthetic set.
 - **Sending any personal record to an external model.** This is the G-AI privacy decision itself. Until then, nothing in this document reaches any provider.

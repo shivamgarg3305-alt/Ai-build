@@ -28,8 +28,10 @@
   "dependencies": {
     "@assistant/shared": "*",
     "@hono/node-server": "^2.1.8",
+    "@tesseract.js-data/eng": "1.0.0",
     "fflate": "0.7.5",
     "hono": "^4.6.0",
+    "tesseract.js-core": "6.1.2",
     "unpdf": "2.2.3",
     "zod": "^4.6.7"
   },

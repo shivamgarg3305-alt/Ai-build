@@ -19,7 +19,7 @@ Synthetic data only. No AI provider is enabled.
 
 - **Notes:** what the owner writes (Markdown allowed).
 - **Documents:** what the owner imports.
-  - **Formats:** UTF-8 plain text (`.txt`, `.text`) and Markdown (`.md`, `.markdown`), up to 1 MB; and (F6, migration 0030) **PDF (`.pdf`) and Word (`.docx`)**, up to 768 KB.
+  - **Formats:** UTF-8 plain text (`.txt`, `.text`) and Markdown (`.md`, `.markdown`), up to 1 MB; and (F6, migrations 0030 and 0032) **PDF (`.pdf`), Word (`.docx`) and images (`.png`, `.jpg`, `.jpeg`)**, up to 768 KB.
   - **PDF and Word:** the file is sent as it is (`POST /library/documents/file`, raw body, `X-File-Name`).
     - Its extension and its first bytes must agree (`%PDF-`, or a ZIP container for `.docx`).
     - The text is extracted in a **separate worker thread**: 256 MB memory limit, 15-second hard time limit (the thread is terminated), one file at a time, no network, database or file access. A `.docx` whose main document declares more than 8 MB is refused before it is inflated (zip-bomb guard); a PDF is limited to 500 pages.
@@ -28,7 +28,14 @@ Synthetic data only. No AI provider is enabled.
     - **The original file is kept**: encrypted like every personal field, on version 1, with its type, downloadable from `GET /library/:id/original` (always as an attachment, `no-store`, `nosniff`). Corrections add versions; the original stays.
     - Refused: older `.doc`, password-protected files (422 `document_encrypted`), files with no text layer such as scans (422 `no_text_layer`; **there is no OCR**), unreadable files, files too large or complex (413), and every other format. A host without an extractor (the Cloudflare Worker entry) refuses PDF and Word (415).
     - Parsers: `unpdf` 2.2.3 (pdf.js; this build contains no `eval` or `Function` constructor, tested) and `fflate` 0.7.5, pinned exactly.
-  - **Refused (415):** images, any other extension, and text containing NUL or other control characters (a binary file). Too large gets 413.
+  - **Images and scans (OCR):**
+    - PNG and JPEG images, and PDF pages with **no text layer** (scans), are read by **local OCR**: Tesseract compiled to WebAssembly (`tesseract.js-core` 6.1.2) with the English model from `@tesseract.js-data/eng` 1.0.0 (`4.0.0_best_int`), both pinned and installed with the app. It runs inside the same worker thread, with no further threads and nothing downloaded.
+    - **No network:** the worker removes `fetch`, `WebSocket`, `XMLHttpRequest` and `EventSource` before parsing anything (tested). There is no AI provider.
+    - **Limits, checked before decoding:** an image's width and height are read from its header (PNG IHDR, JPEG SOF): at most 10,000 pixels a side and 16 megapixels. WebAssembly memory is not counted by the worker's JS heap limit, so the pixel limit is what bounds it, with the 30-second hard time limit. In PDFs, pdf.js does not decode images above 16 megapixels, at most 4 images per page are read, and at most 20 scanned pages per document (later ones say they were not read).
+    - **Provenance:** OCR text is marked in the text itself, with Tesseract's own mean confidence: `[image, text read by OCR, confidence 95%]` or `[page 2, text read by OCR, confidence 91%]`. A page where nothing was recognised says `[page N, no text found by OCR]`. A page with a text layer is never OCR'd. Items show "text read by OCR"; recall adds "Text read by OCR from an image or a scan: it may contain recognition errors."
+    - **Nothing invented:** an image or document where nothing is recognised is refused (422 `no_text_layer`); nothing is imported. A host without OCR refuses images (415 `ocr_unavailable`).
+    - **The original image is kept**, encrypted on version 1 (type in `original_image_type`, migration 0032), downloadable as an attachment. **Images are never shown** in the app: no display treatment is approved (DESIGN.md).
+  - **Refused (415):** GIF, WebP, TIFF and any other extension, and text containing NUL or other control characters (a binary file). Too large gets 413.
 - **Versions (append-only):**
   - Version 1 is the **original, byte for byte**, as written or imported (line endings included).
   - A correction adds a version; no version is ever changed.
@@ -107,11 +114,12 @@ The **Library page:**
 
 ## Limits
 
-- **Formats:** plain text, Markdown, PDF with a text layer and Word `.docx`. Images, scanned documents (no OCR), older `.doc` and password-protected files are refused. Markdown is stored and shown as text, not rendered.
+- **Formats:** plain text, Markdown, PDF (text layer, or scanned pages by OCR), Word `.docx`, PNG and JPEG (by OCR). Older `.doc`, other image formats and password-protected files are refused. Markdown is stored and shown as text, not rendered.
+- **OCR is English only** (the one language model installed) and reads printed text; handwriting, rotated or low-quality scans may give poor or no text. Images are stored but not shown (no approved display treatment).
 - **PDF and Word text is extracted, not laid out:** tables, columns, headers, footnotes, comments and tracked changes are not reproduced faithfully (Word: only the main document's paragraphs and tabs; PDF: text in reading order as pdf.js reports it). The original file is kept for exactly this reason.
-- **768 KB per PDF or Word file**, because an encrypted value is at most 1 MiB (ENCRYPTION.md section 4). Larger files need object storage with its own design (not approved).
-- **Extraction only on the Node host**; tested with synthetic files built in the tests (`apps/api/test/f6-pdf-word.test.ts`), not with a corpus of real-world PDFs or Word files.
-- **Search is word-based.** Embeddings were deferred (D7), so a question worded differently from the text can miss it.
+- **768 KB per PDF, Word or image file**, because an encrypted value is at most 1 MiB (ENCRYPTION.md section 4). Larger files need object storage with its own design (not approved).
+- **Extraction only on the Node host**; tested with synthetic files only (`apps/api/test/f6-pdf-word.test.ts`, `f6-ocr.test.ts`; image fixtures rendered from made-up text by `test/fixtures/make-ocr-fixtures.mjs`), not with real-world documents or photographs.
+- **Search is word-based, not semantic.** Library search reports `mode: "keyword"` and the page says so. Genuine semantic search needs an embedding model; embeddings were deferred by the owner (D7), and a local model would also need approving (model files, licence, size and the encryption of stored vectors, which are derived personal data). Nothing about meaning is claimed.
 - **Partial F6:**
   - Documents from **real integrations** (email attachments, Drive) need F8's real connectors. Imports are the owner's own files only.
   - There are no folders, tags or collections. The approved plan names a knowledge library without specifying them, so organisation is by kind, recency and search.

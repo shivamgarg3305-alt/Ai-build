@@ -1423,6 +1423,11 @@ export const archiveConversationSchema = z.object({
   messages: z.array(archiveMessageSchema),
 });
 export const archivePreferenceSchema = z.object({ id: z.string(), text: z.string(), createdAt: z.string() });
+/** F6: the original files the library keeps (encrypted): PDF, Word (.docx), PNG and JPEG images. */
+export const LIBRARY_ORIGINAL_TYPES = ['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'image/png', 'image/jpeg'] as const;
+/** F6: how library search matches. Always 'keyword' today: semantic search needs an approved local model (D7). */
+export const LIBRARY_SEARCH_MODE = 'keyword' as const;
+
 export const evieArchiveSchema = z.object({
   format: z.literal('evie-archive'),
   formatVersion: z.literal(1),
@@ -1502,7 +1507,9 @@ export const libraryItemSchema = z.object({
   /** For an imported document: the original file name. */
   sourceName: z.string().nullable(),
   /** F6: for an imported PDF or Word document, the original file's type (the file is kept and can be downloaded). */
-  originalType: z.enum(['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']).nullable().optional(),
+  originalType: z.enum(LIBRARY_ORIGINAL_TYPES).nullable().optional(),
+  /** F6: 'ocr' when (some of) the text was read by OCR from an image or a scanned page; otherwise 'text'. */
+  extraction: z.enum(['text', 'ocr']).optional(),
   excludedFromRetrieval: z.boolean(),
   createdAt: z.string(),
   updatedAt: z.string(),
@@ -1525,7 +1532,13 @@ export const librarySearchHitSchema = z.object({
   snippet: z.string(),
 });
 export type LibrarySearchHit = z.infer<typeof librarySearchHitSchema>;
-export const libraryListResponseSchema = z.object({ items: z.array(libraryItemSchema), hits: z.array(librarySearchHitSchema).optional(), limited: z.boolean().optional() });
+export const libraryListResponseSchema = z.object({
+  items: z.array(libraryItemSchema),
+  hits: z.array(librarySearchHitSchema).optional(),
+  limited: z.boolean().optional(),
+  /** F6: with a search, how it matched: whole words ('keyword'). Not semantic: that needs D7. */
+  mode: z.literal('keyword').optional(),
+});
 export const libraryItemResponseSchema = z.object({ item: libraryItemDetailSchema });
 export const createNoteRequestSchema = z.strictObject({ title: z.string().trim().min(1).max(200), content: z.string().min(1).max(1_100_000) });
 export const importDocumentRequestSchema = z.strictObject({ fileName: z.string().trim().min(1).max(200), content: z.string().min(1).max(1_100_000), title: z.string().trim().min(1).max(200).optional() });
@@ -1550,7 +1563,7 @@ export const archiveLibraryItemSchema = z.object({
       recordedAt: z.string(),
       /** F6 (additive): the original PDF or Word file of an imported document, base64, on version 1 only. */
       original: z
-        .object({ type: z.enum(['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document']), base64: z.string().max(1_048_576).regex(/^[A-Za-z0-9+/]*={0,2}$/) })
+        .object({ type: z.enum(LIBRARY_ORIGINAL_TYPES), base64: z.string().max(1_048_576).regex(/^[A-Za-z0-9+/]*={0,2}$/) })
         .optional(),
     }),
   ),

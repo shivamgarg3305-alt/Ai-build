@@ -119,7 +119,7 @@ async function preWorld(options: { encrypt?: boolean } = {}) {
   await pre.run('CREATE TABLE family_members (id TEXT PRIMARY KEY, user_id TEXT, label TEXT, label_ct TEXT)');
   // (And the knowledge library of migration 0028, read by the same code: empty stand-ins, dropped below.)
   await pre.run("CREATE TABLE library_items (id TEXT PRIMARY KEY, user_id TEXT, title TEXT, title_ct TEXT, status TEXT, erased_at TEXT)");
-  await pre.run('CREATE TABLE library_versions (id TEXT PRIMARY KEY, user_id TEXT, version INTEGER, content TEXT, content_ct TEXT, source_name TEXT, source_name_ct TEXT, original TEXT, original_ct TEXT, original_type TEXT)');
+  await pre.run('CREATE TABLE library_versions (id TEXT PRIMARY KEY, user_id TEXT, version INTEGER, content TEXT, content_ct TEXT, source_name TEXT, source_name_ct TEXT, original TEXT, original_ct TEXT, original_type TEXT, original_image_type TEXT)');
   // (And the goal reviews of migration 0031: an empty stand-in, dropped below.)
   await pre.run('CREATE TABLE goal_reviews (id TEXT PRIMARY KEY, user_id TEXT, observations TEXT, observations_ct TEXT, status TEXT, erased_at TEXT)');
   // (And the integration health columns of migration 0029, read by the same code; dropped below.)
@@ -684,7 +684,7 @@ describe('F10.12 Stage B backup and restore', () => {
     const b = await createBackup(w.env());
     await w.stop();
     const r = await restoreBackup(w.env(), { backupId: b.primary.id });
-    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 8 }); // 0024 (guarded), 0025, 0026, 0027, 0028, 0029, 0030, 0031
+    expect(r).toMatchObject({ mode: 'normal', encryption: 'verified', gate: null, migrationsApplied: 9 }); // 0024 (guarded), 0025, 0026, 0027, 0028, 0029, 0030, 0031, 0032
     const app = await w.start();
     expect(await app.db.all('SELECT name FROM _migrations WHERE name = ?', [M24])).toHaveLength(1);
     expect(withoutLaterColumns('memories', await app.db.all('SELECT rowid, * FROM memories ORDER BY rowid'))).toEqual(memoriesBefore);
@@ -775,7 +775,7 @@ describe('F10.12 Stage B maintenance command (security:schema-migrate)', () => {
     await db.close();
     const ok = deps(w, ['pw', SCHEMA_CONFIRM]);
     expect(await runSchemaMigrate(ok.deps)).toBe('completed');
-    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql, 0029_integration_health\.sql, 0030_library_original_files\.sql, 0031_goal_reviews\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
+    expect(ok.out.join('')).toMatch(/Backup [\w-]+: verified .*Applied: 0024_purge_ready_rebuild\.sql, 0025_committed_keyed_request_hash\.sql, 0026_family_sharing\.sql, 0027_family_accounts\.sql, 0028_knowledge_library\.sql, 0029_integration_health\.sql, 0030_library_original_files\.sql, 0031_goal_reviews\.sql, 0032_library_images\.sql\. Verified before and after commit\. Rollback backup: [\w-]+\./s);
     const again = deps(w, ['pw']);
     expect(await runSchemaMigrate(again.deps)).toBe('completed');
     expect(again.out.join('')).toContain('No pending migrations.');
