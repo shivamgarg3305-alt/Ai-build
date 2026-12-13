@@ -19,6 +19,7 @@ import { deleteProviderRecords, deleteRecord } from '../integrations/service';
 import { deleteEntity, deleteLink } from '../life/graph';
 import { deleteItem } from '../library/library';
 import { deleteGoalReview } from '../life/goals';
+import { deleteReminder } from '../notifications/reminders';
 import { deleteMemory, rejectCandidate } from '../memory/vault';
 import { verifyAuditChain } from '../auth/audit';
 import { isCommitmentMarker, journalIntegrityFailed, replayHandle, type DeletionJournal, type JournalEntry, type JournalFailureCode } from './deletion-journal';
@@ -144,6 +145,13 @@ async function applyOne(target: ReplayTarget, db: Database, e: JournalEntry): Pr
       if (status === undefined) return 'not_present';
       if (status === 'deleted') return 'already_applied';
       await deleteGoalReview(ctx, e.record_id);
+      return 'applied';
+    }
+    case 'reminder': {
+      const status = await statusOf(db, 'owner_reminders', e.record_id, e.owner_id);
+      if (status === undefined) return 'not_present';
+      if (status === 'deleted') return 'already_applied';
+      await deleteReminder(ctx, e.record_id);
       return 'applied';
     }
     default:

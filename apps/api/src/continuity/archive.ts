@@ -14,6 +14,9 @@
 //                 provenance, sharing and history are kept. Everything is ONE atomic batch with its audit entry: an
 //                 interrupted or refused import leaves the database exactly as it was.
 //
+// R6: the owner's reminders (every version, with the current delivery) are exported and imported too; an import never
+// restores a reminder this host's deletion journal records as erased, and never sends one already sent on the old host.
+//
 // Not imported, by design: deleted or rejected records (their content was erased; tombstones carry nothing to restore),
 // and everything that belongs to a host rather than to the archive: the owner account and password, sessions, devices,
 // recovery codes, keys, audit history, family accounts, integrations, actions and settings.
@@ -30,7 +33,9 @@ import { exportLife } from '../life/graph';
 import { exportMemories } from '../memory/vault';
 import { exportLibrary, importLibraryStatements, type ArchivedLibraryItem } from '../library/library';
 import { exportGoalReviews, importGoalReviewStatements } from '../life/goals';
-import type { ArchivedGoalReview } from '@assistant/shared';
+import type { ArchivedGoalReview, ArchivedReminder } from '@assistant/shared';
+import { journalOf } from '../journal/deletion-journal';
+import { exportReminders, importReminderStatements, ReminderArchiveError } from '../notifications/reminders';
 
 export interface ArchiveContext {
   db: Database;
@@ -90,7 +95,13 @@ export async function exportArchive(ctx: ArchiveContext): Promise<EvieArchive> {
   const library = await exportLibrary(ctx);
   // Principle 16: recorded goal reviews (present only when there are some, so earlier archives stay byte-identical).
   const goalReviews = await exportGoalReviews(ctx);
-  const body = { format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences, library, ...(goalReviews.length > 0 ? { goalReviews } : {}) };
+  // R6: the owner's reminders with every version (present only when there are some; erased ones never).
+  const reminders = await exportReminders(ctx);
+  const body = {
+    format: 'evie-archive' as const, formatVersion: 1 as const, exportedAt: ctx.now.toISOString(), ownerId: ctx.userId, memory, life, conversations, preferences, library,
+    ...(goalReviews.length > 0 ? { goalReviews } : {}),
+    ...(reminders.length > 0 ? { reminders } : {}),
+  };
   return { ...body, sha256: await sha256Hex(checksummed('evie-archive', body)) };
 }
 
@@ -104,8 +115,12 @@ export interface ImportReport {
   messages: number;
   preferences: number;
   libraryItems: number;
-  /** Not imported (tombstones carry no content), and supersession links to a record that was not imported. */
-  skipped: { deletedMemories: number; deletedLifeRecords: number; deletedLinks: number; linksWithoutEnds: number; supersedesTrimmed: number };
+  reminders: number;
+  /**
+   * Not imported (tombstones carry no content), supersession links to a record that was not imported, and (R6)
+   * reminders that THIS host's deletion journal records as erased (an archive made before the erasure still holds them).
+   */
+  skipped: { deletedMemories: number; deletedLifeRecords: number; deletedLinks: number; linksWithoutEnds: number; supersedesTrimmed: number; erasedReminders: number };
 }
 
 const MEMORY_LIVE = new Set(['candidate', 'active', 'outdated', 'disputed']);
@@ -136,7 +151,8 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
   if (!bound || bound.user_id !== ctx.userId) throw new ArchiveImportError('no_owner');
   const existing = await ctx.db.first<{ n: number }>(
     `SELECT (SELECT COUNT(*) FROM memories WHERE user_id = ?1) + (SELECT COUNT(*) FROM life_entities WHERE user_id = ?1) + (SELECT COUNT(*) FROM life_links WHERE user_id = ?1)
-          + (SELECT COUNT(*) FROM conversations WHERE user_id = ?1) + (SELECT COUNT(*) FROM user_preferences WHERE user_id = ?1) + (SELECT COUNT(*) FROM library_items WHERE user_id = ?1) AS n`,
+          + (SELECT COUNT(*) FROM conversations WHERE user_id = ?1) + (SELECT COUNT(*) FROM user_preferences WHERE user_id = ?1) + (SELECT COUNT(*) FROM library_items WHERE user_id = ?1)
+          + (SELECT COUNT(*) FROM owner_reminders WHERE user_id = ?1) AS n`,
     [ctx.userId],
   );
   if ((existing?.n ?? 0) > 0) throw new ArchiveImportError('target_not_empty');
@@ -145,8 +161,8 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
   const uid = ctx.userId;
   const s: SqlStatement[] = [];
   const report: ImportReport = {
-    memories: 0, memoryVersions: 0, lifeRecords: 0, lifeVersions: 0, links: 0, conversations: 0, messages: 0, preferences: 0, libraryItems: 0,
-    skipped: { deletedMemories: 0, deletedLifeRecords: 0, deletedLinks: 0, linksWithoutEnds: 0, supersedesTrimmed: 0 },
+    memories: 0, memoryVersions: 0, lifeRecords: 0, lifeVersions: 0, links: 0, conversations: 0, messages: 0, preferences: 0, libraryItems: 0, reminders: 0,
+    skipped: { deletedMemories: 0, deletedLifeRecords: 0, deletedLinks: 0, linksWithoutEnds: 0, supersedesTrimmed: 0, erasedReminders: 0 },
   };
 
   // 1. Conversations and their messages, in sequence order (the database requires exactly the next number).
@@ -235,6 +251,17 @@ export async function importArchive(ctx: ArchiveContext, input: unknown): Promis
   report.libraryItems = (a.library ?? []).length;
   // 5c. Principle 16: recorded goal reviews.
   s.push(...(await importGoalReviewStatements(ctx.db, uid, (a.goalReviews ?? []) as ArchivedGoalReview[])));
+  // 5d. R6: owner reminders. One erased on this host (its deletion journal says so) is never brought back.
+  const erased = new Set(((await journalOf(ctx.db)?.verifiedPrefix())?.entries ?? []).filter((e) => e.kind === 'reminder').map((e) => e.record_id));
+  const reminders = ((a.reminders ?? []) as ArchivedReminder[]).filter((r) => !erased.has(r.id));
+  report.skipped.erasedReminders = (a.reminders ?? []).length - reminders.length;
+  try {
+    s.push(...(await importReminderStatements(ctx.db, uid, reminders, ctx.now)));
+  } catch (error) {
+    if (error instanceof ReminderArchiveError) throw new ArchiveImportError('unsupported_record', error.message);
+    throw error;
+  }
+  report.reminders = reminders.length;
 
   // 6. One atomic batch with its audit entry (counts only: no content, no content hash).
   await withAuditChain(ctx.db, ctx.auditKeys, async (link) => {

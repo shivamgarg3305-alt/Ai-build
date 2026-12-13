@@ -60,6 +60,8 @@ const EVENTS = [
   'assistant.preference_added',
   'action.execution_succeeded',
   'action.reconciled',
+  // R6: owner reminders (audited with the reminder's id as the entity id).
+  'reminder.deleted',
 ];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CODES = 20;
@@ -144,6 +146,14 @@ export async function collectEvidence(input: CollectInput): Promise<Collected> {
   for (const a of audits.filter((x) => x.event === 'goal.review_deleted')) {
     if (reviewTomb.has(a.entity_id ?? '')) continue;
     out.conflicts.push({ kind: 'goal_review', code: (await db.first('SELECT id FROM goal_reviews WHERE id = ?', [a.entity_id]).catch(() => null)) ? 'audit_names_live_record' : 'tombstone_missing' });
+  }
+  // ---- R6 owner reminders (tombstones) ----
+  const reminders = await db.all<{ id: string; erased_at: string }>("SELECT id, erased_at FROM owner_reminders WHERE user_id = ? AND status = 'deleted'", [ownerId]).catch(() => []);
+  const reminderTomb = new Set(reminders.map((r) => r.id));
+  for (const r of reminders) classifyTombstone('reminder', r.id, r.erased_at, 'reminder.deleted', 'reminder');
+  for (const a of audits.filter((x) => x.event === 'reminder.deleted')) {
+    if (reminderTomb.has(a.entity_id ?? '')) continue;
+    out.conflicts.push({ kind: 'reminder', code: (await db.first('SELECT id FROM owner_reminders WHERE id = ?', [a.entity_id]).catch(() => null)) ? 'audit_names_live_record' : 'tombstone_missing' });
   }
   // ---- F6 knowledge-library items (tombstones) ----
   const libraryItems = await db.all<{ id: string; erased_at: string }>("SELECT id, erased_at FROM library_items WHERE user_id = ? AND status = 'deleted'", [ownerId]).catch(() => []);
@@ -381,5 +391,7 @@ async function priorAgrees(db: Database, kind: JournalKind, e: JournalEntry): Pr
       return (await status('library_items')) === 'deleted' ? 'ok' : 'conflict';
     case 'goal_review':
       return (await status('goal_reviews')) === 'deleted' ? 'ok' : 'conflict';
+    case 'reminder':
+      return (await status('owner_reminders')) === 'deleted' ? 'ok' : 'conflict';
   }
 }

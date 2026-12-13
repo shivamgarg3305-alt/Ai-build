@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { Reminder } from '@assistant/shared';
-import { ApiError, createReminder, editReminder, fetchReminders, setReminderState } from '../lib/api';
+import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
+import { ApiError, createReminder, editReminder, eraseReminder, fetchReminders, setReminderState } from '../lib/api';
 import { LoadingPanel, StatePanel } from './StatePanel';
 
 const browserTimeZone = () => {
@@ -23,7 +24,8 @@ const CHANGE: Record<Reminder['history'][number]['change'], string> = { created:
 
 /**
  * R6 owner reminders: your own words at a date and time you choose. Every change is kept as a version; completed and
- * cancelled reminders stay in the history. EVIE never writes or moves a reminder.
+ * cancelled reminders stay in the history. EVIE never writes or moves a reminder. "Erase for good" removes the text of
+ * every version (password needed; recorded in the deletion journal), leaving no history to view.
  */
 export function RemindersPanel() {
   const [reminders, setReminders] = useState<Reminder[] | null>(null);
@@ -32,6 +34,13 @@ export function RemindersPanel() {
   const [busy, setBusy] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [editing, setEditing] = useState<string | null>(null);
+  const flow = useSensitiveAction();
+  const erase = (r: Reminder) =>
+    void flow.start('erase this reminder and its history for good', async () => {
+      await eraseReminder(r.id);
+      flow.setMessage('Erased for good: its text and history are gone.');
+      setAttempt((n) => n + 1);
+    });
 
   useEffect(() => {
     const controller = new AbortController();
@@ -107,6 +116,7 @@ export function RemindersPanel() {
                   <button type="button" className="btn" disabled={busy} onClick={() => setEditing(r.id)}>Edit</button>
                   <button type="button" className="btn" disabled={busy} onClick={() => void act(() => setReminderState(r.id, 'complete', r.version), 'Marked done.')}>Done</button>
                   <button type="button" className="btn" disabled={busy} onClick={() => void act(() => setReminderState(r.id, 'cancel', r.version), 'Cancelled. It stays in the history.')}>Cancel reminder</button>
+                  <button type="button" className="btn" disabled={busy || flow.busy} onClick={() => erase(r)}>Erase for good</button>
                 </div>
               )}
               <History reminder={r} />
@@ -126,13 +136,18 @@ export function RemindersPanel() {
                     {r.status === 'completed' ? 'Done' : 'Cancelled'} {when(r.updatedAt)}. Was set for {r.date} {r.time} ({r.timeZone}). {DELIVERY[r.delivery.state](r)}
                   </p>
                   <History reminder={r} />
+                  <div className="msg-actions">
+                    <button type="button" className="btn" disabled={busy || flow.busy} onClick={() => erase(r)}>Erase for good</button>
+                  </div>
                 </div>
               </li>
             ))}
           </ul>
         </details>
       ) : null}
+      <ReauthForm flow={flow} id="reminder-reauth-password" />
       {message ? <p className="notice" role="status">{message}</p> : null}
+      {flow.message ? <p className="notice" role="status">{flow.message}</p> : null}
     </div>
   );
 }

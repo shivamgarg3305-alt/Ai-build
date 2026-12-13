@@ -16,6 +16,13 @@ export const SESSION_COOKIE = '__Host-pappu_session' as const;
 /** Required on every state-changing API request, together with an Origin equal to the app origin. */
 export const CSRF_HEADER = 'X-PAPPU-Request' as const;
 export const CSRF_HEADER_VALUE = '1' as const;
+/**
+ * R6: marks a request the app makes in the background (the browser-notification check), not because the owner did
+ * something. It is authenticated as usual but does NOT count as activity: the session's idle clock is not moved, so
+ * leaving EVIE open never keeps a session alive by itself. Absolute expiry and every other check are unchanged.
+ */
+export const BACKGROUND_HEADER = 'X-EVIE-Background' as const;
+export const BACKGROUND_HEADER_VALUE = '1' as const;
 /** The HttpOnly trusted-device cookie (F2.3). Not a session: it only selects the device's own throttle bucket. */
 export const DEVICE_COOKIE = '__Host-pappu_device' as const;
 
@@ -1490,6 +1497,8 @@ export const evieArchiveSchema = z.object({
   library: z.array(z.lazy(() => archiveLibraryItemSchema)).optional(),
   /** Principle 16 (additive): recorded goal reviews. */
   goalReviews: z.array(z.lazy(() => archiveGoalReviewSchema)).optional(),
+  /** R6 (additive): the owner's reminders with every version. Absent in archives made before them. */
+  reminders: z.array(z.lazy(() => archiveReminderSchema)).optional(),
   sha256: z.string(),
 });
 export type EvieArchive = z.infer<typeof evieArchiveSchema>;
@@ -1888,4 +1897,36 @@ export const reminderSchema = z.object({
 });
 export type Reminder = z.infer<typeof reminderSchema>;
 export const remindersResponseSchema = z.object({ reminders: z.array(reminderSchema) });
+
+/**
+ * Archive (R4 format, additive; docs/ARCHIVE.md): one owner reminder with every recorded version, oldest first. Erased
+ * reminders are never exported. `delivery` says whether the CURRENT date and time was already sent (or missed) on the
+ * host that made the export, so a restored reminder is not sent a second time.
+ */
+export const archiveReminderSchema = z.object({
+  id: z.string().min(1).max(64),
+  source: z.literal('owner'),
+  status: z.enum(REMINDER_STATUSES),
+  date: reminderDate,
+  time: hhmm,
+  timeZone: z.string().min(1).max(64),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  versions: z
+    .array(
+      z.object({
+        version: z.number().int().min(1),
+        change: z.enum(['created', 'edited', 'completed', 'cancelled']),
+        status: z.enum(REMINDER_STATUSES),
+        text: z.string().min(1).max(REMINDER_TEXT_MAX),
+        date: reminderDate,
+        time: hhmm,
+        timeZone: z.string().min(1).max(64),
+        recordedAt: z.string(),
+      }),
+    )
+    .min(1),
+  delivery: z.object({ outcome: z.enum(['sent', 'missed']), at: z.string(), late: z.boolean() }).nullable(),
+});
+export type ArchivedReminder = z.infer<typeof archiveReminderSchema>;
 export const reminderResponseSchema = z.object({ reminder: reminderSchema });

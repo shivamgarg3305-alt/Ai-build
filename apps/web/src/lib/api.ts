@@ -37,6 +37,8 @@ import {
   API_PREFIX,
   CSRF_HEADER,
   CSRF_HEADER_VALUE,
+  BACKGROUND_HEADER,
+  BACKGROUND_HEADER_VALUE,
   aiStatusSchema,
   authSessionResponseSchema,
   errorResponseSchema,
@@ -166,6 +168,8 @@ interface RequestOptions<T> {
   timeoutMs?: number;
   /** This request itself rotates the session cookie (re-authentication): a 401 from it is final. */
   rotation?: boolean;
+  /** R6: made in the background (not the owner's activity): sent with BACKGROUND_HEADER, never extends the session. */
+  background?: boolean;
   /** Internal: this is the single retry after a 401 that turned out to be stale. */
   retried?: boolean;
 }
@@ -198,9 +202,11 @@ async function sessionConfirmedEnded(): Promise<boolean> {
 }
 
 async function apiRequest<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
-  const { method = 'GET', body, file, signal, schema, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS } = options;
+  const { method = 'GET', body, file, signal, schema, auth = true, timeoutMs = DEFAULT_TIMEOUT_MS, background = false } = options;
   // The CSRF marker goes on every request; the server requires it (with a matching Origin) on state changes.
   const headers: Record<string, string> = { accept: 'application/json', [CSRF_HEADER]: CSRF_HEADER_VALUE };
+  // R6: a background check (browser notifications) is not the owner's activity: it never extends the idle timeout.
+  if (background) headers[BACKGROUND_HEADER] = BACKGROUND_HEADER_VALUE;
   if (body !== undefined) headers['content-type'] = 'application/json';
   if (file) Object.assign(headers, { 'content-type': 'application/octet-stream' }, file.headers);
 
@@ -548,8 +554,8 @@ export const proposeImportedRecord = (id: string, category: MemoryCategory): Pro
   apiRequest<void>(`/integrations/records/${encodeURIComponent(id)}/propose-memory`, { method: 'POST', body: { category } });
 
 // ---- notifications (F8: in-app only) -----------------------------------------------------------------------------
-export const fetchNotifications = (view: 'inbox' | 'history', signal?: AbortSignal): Promise<{ notifications: NotificationInfo[]; unread: number }> =>
-  apiRequest(`/notifications?view=${view}`, { schema: notificationsResponseSchema, signal });
+export const fetchNotifications = (view: 'inbox' | 'history', signal?: AbortSignal, options: { background?: boolean } = {}): Promise<{ notifications: NotificationInfo[]; unread: number }> =>
+  apiRequest(`/notifications?view=${view}`, { schema: notificationsResponseSchema, signal, background: options.background === true });
 export const markNotification = (id: string, read: boolean): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/${read ? 'read' : 'unread'}`, { method: 'POST' });
 export const snoozeNotification = (id: string, minutes: number): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/snooze`, { method: 'POST', body: { minutes } });
 export const dismissNotification = (id: string): Promise<void> => apiRequest<void>(`/notifications/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
@@ -665,5 +671,7 @@ export const createReminder = (input: { text: string; date: string; time: string
   apiRequest('/reminders', { method: 'POST', body: input, schema: reminderResponseSchema }).then((r) => r.reminder);
 export const editReminder = (id: string, input: { expectedVersion: number; text?: string; date?: string; time?: string; timeZone?: string }): Promise<Reminder> =>
   apiRequest(`/reminders/${encodeURIComponent(id)}`, { method: 'PATCH', body: input, schema: reminderResponseSchema }).then((r) => r.reminder);
+/** Erases a reminder for good (every version's text; journaled). Needs the password within 10 minutes. */
+export const eraseReminder = (id: string): Promise<void> => apiRequest<void>(`/reminders/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const setReminderState = (id: string, action: 'complete' | 'cancel', expectedVersion: number): Promise<Reminder> =>
   apiRequest(`/reminders/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: { expectedVersion }, schema: reminderResponseSchema }).then((r) => r.reminder);

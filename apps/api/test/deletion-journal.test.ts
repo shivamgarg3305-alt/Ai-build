@@ -143,6 +143,9 @@ describe('deletion journal: creation and verification', () => {
     // Principle 16: a recorded goal review.
     const review = ((await s.json('POST', '/goals/reviews', { kind: 'lifelong', period: 'lifelong', observations: 'Synthetic review' })).body as { review: { id: string } }).review;
     expect((await s.json('DELETE', `/goals/reviews/${review.id}`)).status).toBe(204);
+    // R6: an owner reminder (erased for good).
+    const reminder = ((await s.json('POST', '/reminders', { text: 'Synthetic reminder', date: '2030-01-01', time: '09:00', timeZone: 'UTC' })).body as { reminder: { id: string } }).reminder;
+    expect((await s.json('DELETE', `/reminders/${reminder.id}`)).status).toBe(204);
     const committed = (await s.journal!.entries()).filter((e) => e.phase === 'committed');
     expect(new Set(committed.map((e) => e.kind))).toEqual(new Set(JOURNAL_KINDS));
     expect(committed.find((e) => e.kind === 'integration_records_provider')!.record_id).toBe('mock_calendar');

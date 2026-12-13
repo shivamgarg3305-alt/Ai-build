@@ -71,6 +71,8 @@ export const checksummed = (content: ExportContent, archive: Record<string, unkn
           ...(archive['library'] !== undefined ? { library: archive['library'] } : {}),
           // Principle 16: recorded goal reviews, when present.
           ...(archive['goalReviews'] !== undefined ? { goalReviews: archive['goalReviews'] } : {}),
+          // R6: owner reminders, when present.
+          ...(archive['reminders'] !== undefined ? { reminders: archive['reminders'] } : {}),
         });
 
 /** Verifies an inner archive: its type, its required parts and its SHA-256 over them. */
@@ -157,6 +159,7 @@ export function summarizeArchive(content: ExportContent, archive: Record<string,
               messages: list('conversations').reduce((n, c) => n + (Array.isArray((c as { messages?: unknown[] }).messages) ? (c as { messages: unknown[] }).messages.length : 0), 0),
               preferences: list('preferences').length,
               libraryItems: list('library').length,
+              reminders: list('reminders').length,
             },
   };
 }

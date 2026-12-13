@@ -8,14 +8,14 @@ Code:
 - `apps/api/src/routes/v1/notifications.ts`: the API
 - `apps/web/src/components/NotificationsCard.tsx`: Settings → Notifications
 - Migration `0016_integrations_notifications.sql`
-- R6: `proactive.ts`, `reminders.ts`, `scheduler.ts`, `background.ts`, `time.ts` (same folder), `apps/api/src/integrations/scheduled-health.ts`, `apps/api/src/routes/v1/reminders.ts`, `apps/web/src/lib/browser-notifications.ts`, `apps/web/src/components/BrowserNotifier.tsx` and `RemindersPanel.tsx`, migrations `0033_proactive.sql` and `0034_owner_reminders.sql`
+- R6: `proactive.ts`, `reminders.ts`, `scheduler.ts`, `background.ts`, `time.ts` (same folder), `apps/api/src/integrations/scheduled-health.ts`, `apps/api/src/routes/v1/reminders.ts`, `apps/web/src/lib/browser-notifications.ts`, `apps/web/src/components/BrowserNotifier.tsx` and `RemindersPanel.tsx`, migrations `0033_proactive.sql`, `0034_owner_reminders.sql` and `0035_owner_reminder_erasure.sql` (a guarded table rebuild: on an existing database, `npm run security:schema-migrate`), journal migration `0006_reminder.sql`
 
 Tests:
 
 - `apps/api/test/f8-notifications.test.ts`
 - `apps/web/src/components/f8-ui.test.tsx`
 - the F8 browser test
-- R6: `apps/api/test/r6-proactive.test.ts`, `apps/api/test/r6-reminders.test.ts`, `apps/web/src/components/r6-proactive.test.tsx`, `apps/web/src/components/r6-browser-reminders.test.tsx`, `apps/web/src/r6-sw-notifications.test.ts`, and the browser test `apps/web/e2e/workflow-reminders.spec.ts`
+- R6: `apps/api/test/r6-proactive.test.ts`, `apps/api/test/r6-reminders.test.ts`, `apps/api/test/r6-reminder-erasure.test.ts`, `apps/api/test/r6-session-background.test.ts`, `apps/api/test/r4-archive.test.ts` (reminders in the round trip), `apps/web/src/components/r6-proactive.test.tsx`, `apps/web/src/components/r6-browser-reminders.test.tsx`, `apps/web/src/r6-sw-notifications.test.ts`, and the browser test `apps/web/e2e/workflow-reminders.spec.ts`
 
 ## Restraint first
 
@@ -94,6 +94,7 @@ A repeat of the same signal for the same source (its **dedupe key**) within **24
 | `GET` / `PUT /notifications/preferences` | preferences (R6: `proactive`, and `browser` for browser notifications) |
 | `GET /notifications/proactive` | R6: how checks run, the last run, the channels, scheduled source checks |
 | `GET /reminders?status=`, `POST /reminders`, `GET` / `PATCH /reminders/:id`, `POST /reminders/:id/complete`, `/cancel` | R6: owner reminders |
+| `DELETE /reminders/:id` | R6: erase a reminder for good (password within 10 minutes; journaled) |
 
 ## Proactive (R6)
 
@@ -135,7 +136,8 @@ Code: `apps/api/src/notifications/reminders.ts`, `apps/api/src/routes/v1/reminde
 - **Delivery:** once per date, time and time zone (a ledger, `reminder_deliveries`, like `proactive_events`): rescheduling makes a new occurrence; completing or cancelling before the time means it is never sent. Through `notify()`: quiet hours hold it, the life category's preference applies, history is kept. The notification says "Reminder for 10:00" and when it was set for; **its text is not stored in the notification**: it is read live from the encrypted history when notifications are listed (tested: the text is in no notification, ledger key or audit entry).
 - **Time zones and daylight saving:** a reminder is due when the local clock in its own zone reaches its date and time. A time skipped when the clocks go forward is sent at the moment of the skip; a time that happens twice when they go back is sent the first time only (tested for London and New York).
 - **Late and missed:** lateness is measured in real minutes from the reminder's moment. More than 15 minutes late, the notification says so ("Sent at …, 3 hours after its time: EVIE did not check then (its server was not running, or a check failed)"). More than **7 days** late when EVIE next checks, it is recorded as **missed** and not sent; Tasks → Reminders shows "Missed".
-- **Not included:** reminders are not part of the R4 archive export and cannot be erased (cancel keeps the text in the history). Both are listed under Limitations.
+- **Erase for good** (`DELETE /reminders/:id`, Tasks → Reminders → "Erase for good"; migration 0035, journal migration 0006): needs the password within the last 10 minutes and is journaled like every other deletion (kind `reminder`: intent, the erasure, committed; refused while the journal is unavailable). One audited batch: the reminder becomes a **tombstone** (id, version, date, time, zone, erasure time; status `deleted`) and **every version's text and encrypted copy are cleared**. Kept, as for every other erasure, only the non-content structure: ids, version numbers, change kinds and times, the schedule fields, the delivery ledger rows (ids and dates) and notifications already sent (which never held the text; their "about" line now shows nothing). The database refuses to put text back, to revive a deleted reminder, or to clear a live reminder's history. A deleted reminder is never listed, changed, sent, or exported (tested: its text is then in no table and not in the journal). Interrupted after the intent: the reminder is untouched and the retry completes it; a restore from an older backup re-applies the erasure from the journal (tested); a second erasure finds nothing.
+- **Archive:** every live reminder, with every version, state, zone, time and its current delivery, is in the whole-archive export (`reminders`, ARCHIVE.md); erased ones never are. An import validates each one (contiguous versions, the right change kinds, nothing after completion or cancellation, current state equal to the last version, real dates and zones, no duplicated id), replays it through the same database rules with the text sealed under the new host's keys, records a reminder already sent on the old host as such (`previous_host`) so it is not sent twice, refuses a host that already has reminders, and skips any reminder the new host's own deletion journal records as erased. An archive file exported **before** an erasure still holds the text: EVIE cannot change a file it has already handed out.
 
 ### Browser notifications
 
@@ -145,7 +147,7 @@ Code: `apps/web/src/lib/browser-notifications.ts`, `BrowserNotifier.tsx` (mounte
 - **Explained states:** not supported by this browser; needs a secure (https) address; not allowed yet; allowed; **blocked** ("EVIE cannot ask again: allow notifications for this site in the browser's settings"); and a question closed without an answer ("Nothing changed"). In every state the in-app inbox remains the record.
 - **What is shown:** while EVIE is **open** in the browser (a tab or the installed app), it looks for new notifications once a minute (`GET /notifications?view=inbox`, which also runs the catch-up check) and shows each **new**, unread notification visible in the inbox, once. The first check after opening only remembers what is already there. Quiet hours, preferences, snooze and dismiss apply exactly as in the app. The browser gets the **title and short line only**: dates and kinds, never a reminder's text, a goal's or a task's name, so a locked screen shows nothing personal. A tap focuses EVIE (or opens Settings). Shown through the service worker when one is registered (the only way on Android Chrome), otherwise directly; a tag per notification merges duplicates from two open tabs.
 - **Not push.** When EVIE is closed, nothing reaches the device: the service worker has **no push listener** (tested). Browsers may check less often while EVIE's tab is in the background (not measured).
-- **Session:** the once-a-minute check is a signed-in request, so while EVIE stays open with browser notifications on, the session's idle timeout does not end it; the absolute session limit still applies.
+- **Session:** each check is marked as a **background** request (`X-EVIE-Background: 1`): it is authenticated exactly like any other request but does not count as activity, so it never moves the session's idle clock. An open tab alone therefore never keeps a session alive: after 7 days without the owner doing anything the session ends as usual, the next check gets a 401, the checks stop, and EVIE asks for a normal sign-in. The absolute limit (30 days) and re-authentication are unchanged (tested in the API, the web unit tests and the real browser).
 - **Verified:** in Chromium (full build, headless, Playwright): with the permission granted, a reminder falling due while EVIE is open is handed to the browser through the service worker and read back with `getNotifications()`, exactly once, with no personal text; without permission nothing is asked on load and a refused request is explained. **Not verified:** that an operating system displays it (headless), other browsers (Firefox, Safari), real phones, background-tab timing. Playwright's default headless shell reports the permission as `denied` even when granted, so that test runs in full Chromium.
 
 ### Scheduled source checks
@@ -181,7 +183,8 @@ Tested with controlled clocks and synthetic data (`r6-reminders.test.ts`):
 
 - **Nothing arrives while EVIE is closed.** Browser notifications need EVIE open in the browser; Web Push and Android notifications are blocked.
 - **Proactive rules are opt-in** and come only from recorded dates: the owner's own sandbox tasks and events, goals and reviews. Owner reminders carry the owner's own text and dates.
-- **Owner reminders are not in the archive export (R4) and cannot be erased:** cancelling keeps the text in the encrypted history. Adding them to the archive format and the deletion journal is future work.
+- **An archive exported before a reminder was erased still contains its text.** Importing it onto a host whose deletion journal records the erasure skips it; onto a fresh host with no such record, it would come back. Delete old archive files you no longer need.
+- **Erasure keeps the non-content structure** (ids, versions, change times, the schedule fields, ledger rows and notifications already sent), as every other erasure in EVIE does.
 - **Checks run only while the server runs.** Nothing is checked while it is stopped; missed reminders follow the rules above. Scheduled source checks need the in-process scheduler.
 - **Browser delivery is verified in headless Chromium only.**
 - **No retention limit.** History is kept indefinitely; the inbox reads at most the 500 newest.

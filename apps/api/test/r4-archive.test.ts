@@ -86,6 +86,15 @@ async function fill(a: Awaited<ReturnType<typeof host>>) {
   ok(await a.json('POST', `/life/links/${l2.id}/status`, { status: 'outdated' }), 'link status');
   ok(await a.json('POST', '/life/links', { from: { kind: 'entity', id: gone.id }, to: { kind: 'entity', id: place.id }, relation: 'relates_to' }), 'link to delete');
   ok(await a.json('DELETE', `/life/entities/${gone.id}`), 'delete entity');
+  // R6: owner reminders: edited, completed, cancelled, and one erased for good (never exported).
+  const r1 = (await a.json('POST', '/reminders', { text: 'Synthetic reminder: water the garden', date: '2026-12-20', time: '09:00', timeZone: 'Europe/London' })).body!['reminder'];
+  ok(await a.json('PATCH', `/reminders/${r1.id}`, { expectedVersion: 1, text: 'Synthetic reminder: water the garden and the pots', time: '09:30' }), 'edit reminder');
+  const r2 = (await a.json('POST', '/reminders', { text: 'Synthetic reminder: renew the card', date: '2026-12-11', time: '10:00', timeZone: 'Asia/Kolkata' })).body!['reminder'];
+  ok(await a.json('POST', `/reminders/${r2.id}/complete`, { expectedVersion: 1 }), 'complete reminder');
+  const r3 = (await a.json('POST', '/reminders', { text: 'Synthetic reminder: cancelled call', date: '2026-12-12', time: '18:00', timeZone: 'UTC' })).body!['reminder'];
+  ok(await a.json('POST', `/reminders/${r3.id}/cancel`, { expectedVersion: 1 }), 'cancel reminder');
+  const r4 = (await a.json('POST', '/reminders', { text: 'Synthetic reminder: erased words', date: '2026-12-13', time: '08:00', timeZone: 'UTC' })).body!['reminder'];
+  ok(await a.json('DELETE', `/reminders/${r4.id}`), 'erase reminder');
 }
 
 const live = (x: EvieArchive) => ({
@@ -94,6 +103,7 @@ const live = (x: EvieArchive) => ({
   links: x.life.links.filter((l) => l.status !== 'deleted'),
   conversations: x.conversations,
   preferences: x.preferences,
+  reminders: x.reminders ?? [],
 });
 
 describe('R4: the whole-archive export', () => {
@@ -144,7 +154,10 @@ describe('R4: a full restore onto a new host from the export alone', () => {
       expect(b.userId).not.toBe(a.userId);
       const { archive } = await openExport(sealed, PASSPHRASE);
       const report = await importArchive(b.ctx(), archive);
-      expect(report).toMatchObject({ memories: 4, lifeRecords: 3, conversations: 2, messages: 6, preferences: 1, skipped: { deletedMemories: 1, deletedLifeRecords: 1, deletedLinks: 1, linksWithoutEnds: 0, supersedesTrimmed: 0 } });
+      expect(report).toMatchObject({ memories: 4, lifeRecords: 3, conversations: 2, messages: 6, preferences: 1, reminders: 3, skipped: { deletedMemories: 1, deletedLifeRecords: 1, deletedLinks: 1, linksWithoutEnds: 0, supersedesTrimmed: 0, erasedReminders: 0 } });
+      // R6: every live reminder, with every version, state, zone and time; the erased one is in no archive.
+      expect(exported.reminders!.map((r) => [r.status, r.versions.map((v) => v.change)])).toEqual([['scheduled', ['created', 'edited']], ['completed', ['created', 'completed']], ['cancelled', ['created', 'cancelled']]]);
+      expect(JSON.stringify(exported)).not.toContain('erased words');
       const again = await exportArchive(b.ctx());
       expect(live(again)).toEqual(live(exported));
       // The new host's copy is checksummed afresh, and is its own owner's.
@@ -156,7 +169,7 @@ describe('R4: a full restore onto a new host from the export alone', () => {
       expect((await b.json('GET', '/life/timeline')).status).toBe(200);
       if (target.encrypt) {
         // Under the new host's keys: the import wrote no plaintext into any encrypted field of the archive tables.
-        const ARCHIVE_TABLES = ['memories', 'memory_versions', 'life_entities', 'life_entity_versions', 'life_links', 'conversations', 'messages', 'user_preferences'];
+        const ARCHIVE_TABLES = ['memories', 'memory_versions', 'life_entities', 'life_entity_versions', 'life_links', 'conversations', 'messages', 'user_preferences', 'owner_reminder_versions'];
         for (const f of FIELD_REGISTRY.filter((x) => ARCHIVE_TABLES.includes(x.table))) {
           expect((await b.db.first<{ n: number }>(`SELECT COUNT(*) AS n FROM ${f.table} WHERE ${f.column} IS NOT NULL AND ${f.column} NOT IN ('', '{}')`))!.n, `${f.table}.${f.column}`).toBe(0);
         }
@@ -270,7 +283,7 @@ describe('R4: the archive is independent of EVIE (docs/ARCHIVE.md)', () => {
         }
       };
       const ok = run(PASSPHRASE);
-      expect(ok.text).toMatch(/Read: evie-archive exported .*: 5 memories, 4 life records, 4 links, 2 conversations, 6 messages, 1 preferences, 0 library items\. Checksums verified/);
+      expect(ok.text).toMatch(/Read: evie-archive exported .*: 5 memories, 4 life records, 4 links, 2 conversations, 6 messages, 1 preferences, 0 library items, 3 reminders\. Checksums verified/);
       expect(JSON.parse(readFileSync(join(dir, 'out.json'), 'utf8'))).toEqual(await (async () => (await openExport(sealed, PASSPHRASE)).archive)());
       expect(run(PASSPHRASE).text).toMatch(/already exists/); // never overwrites
       expect(run('wrong passphrase', 'in.json', 'out2.json')).toMatchObject({ code: 1 });

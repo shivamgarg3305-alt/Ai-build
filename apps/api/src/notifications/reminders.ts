@@ -15,7 +15,14 @@
 //                notify() (quiet hours, the life category's preference, history). The notification holds the reminder's
 //                id, date and time only; its text is read live from the encrypted history when notifications are listed.
 //   audit        ids, versions and which fields changed; never the text.
-import type { Reminder, ReminderStatus } from '@assistant/shared';
+//   erasure      (migration 0035) the owner can erase a reminder for good: password within 10 minutes, journaled like
+//                every other deletion (kind 'reminder'), one batch: the reminder becomes a tombstone (id, version,
+//                schedule, erased_at) and EVERY version's text and encrypted copy are cleared. A deleted reminder is
+//                never listed, sent, exported or changed again; a restore re-applies the erasure from the journal.
+//   archive      every live reminder with all its versions is in the whole-archive export (ARCHIVE.md); an import
+//                replays it through the same database rules, sealing the text under the new host's keys.
+import type { ArchivedReminder, Reminder, ReminderStatus } from '@assistant/shared';
+import { journaledDeletion } from '../journal/deletion-journal';
 import { withAuditChain } from '../auth/audit';
 import { readerFor } from '../crypto/encrypted-read';
 import { sealerFor } from '../crypto/dual-write';
@@ -35,7 +42,7 @@ export interface ReminderContext {
 interface MainRow {
   id: string;
   version: number;
-  status: ReminderStatus;
+  status: ReminderStatus | 'deleted';
   due_date: string;
   due_time: string;
   time_zone: string;
@@ -168,7 +175,7 @@ export async function changeReminder(ctx: ReminderContext, id: string, expectedV
 interface DeliveryRow {
   reminder_id: string;
   occurrence_key: string;
-  outcome: 'claimed' | 'notified' | 'failed' | 'stale';
+  outcome: 'claimed' | 'notified' | 'failed' | 'stale' | 'previous_host';
   notification_id: string | null;
   late: number;
   updated_at: string;
@@ -196,14 +203,14 @@ async function build(ctx: Pick<ReminderContext, 'db' | 'userId' | 'now'>, mains:
     }
     const reached = local !== null && `${local.date} ${local.time}` >= `${m.due_date} ${m.due_time}`;
     const delivery: Reminder['delivery'] =
-      d?.outcome === 'notified' ? { state: 'sent', at: d.updated_at, late: d.late === 1, notificationId: d.notification_id }
+      d?.outcome === 'notified' || d?.outcome === 'previous_host' ? { state: 'sent', at: d.updated_at, late: d.late === 1, notificationId: d.notification_id }
       : d?.outcome === 'stale' ? { state: 'missed', at: d.updated_at, late: true, notificationId: null }
       : m.status !== 'scheduled' ? { state: 'not_sent', at: null, late: false, notificationId: null }
       : { state: reached ? 'due' : 'waiting', at: null, late: false, notificationId: null };
     return {
       id: m.id,
       version: m.version,
-      status: m.status,
+      status: m.status as ReminderStatus, // deleted reminders are never built (see the queries below)
       text: latest?.text ?? '',
       date: m.due_date,
       time: m.due_time,
@@ -217,16 +224,147 @@ async function build(ctx: Pick<ReminderContext, 'db' | 'userId' | 'now'>, mains:
 }
 
 export async function getReminder(ctx: Pick<ReminderContext, 'db' | 'userId' | 'now'>, id: string): Promise<Reminder | null> {
-  const row = await ctx.db.first<MainRow>(`SELECT ${MAIN_COLUMNS} FROM owner_reminders WHERE id = ? AND user_id = ?`, [id, ctx.userId]);
+  const row = await ctx.db.first<MainRow>(`SELECT ${MAIN_COLUMNS} FROM owner_reminders WHERE id = ? AND user_id = ? AND status <> 'deleted'`, [id, ctx.userId]);
   return row ? ((await build(ctx, [row]))[0] ?? null) : null;
 }
 
 /** Scheduled first (soonest first), then completed and cancelled (most recently changed first). */
 export async function listReminders(ctx: Pick<ReminderContext, 'db' | 'userId' | 'now'>, filter: { status?: ReminderStatus | undefined } = {}): Promise<Reminder[]> {
   const rows = await ctx.db.all<MainRow>(
-    `SELECT ${MAIN_COLUMNS} FROM owner_reminders WHERE user_id = ?${filter.status ? ' AND status = ?' : ''}
+    `SELECT ${MAIN_COLUMNS} FROM owner_reminders WHERE user_id = ? AND status <> 'deleted'${filter.status ? ' AND status = ?' : ''}
      ORDER BY status = 'scheduled' DESC, CASE WHEN status = 'scheduled' THEN due_date || ' ' || due_time END ASC, updated_at DESC, rowid DESC LIMIT 500`,
     filter.status ? [ctx.userId, filter.status] : [ctx.userId],
   );
   return build(ctx, rows);
 }
+
+// ---- erasure (journaled) -----------------------------------------------------------------------------------------------
+
+/**
+ * Erases a reminder for good: the reminder becomes a tombstone and every recorded version loses its text and encrypted
+ * copy, in one audited batch under the deletion journal's write-ahead order (refused while the journal is unavailable).
+ * false when there is nothing to erase (unknown, another owner's, or already erased).
+ */
+export async function deleteReminder(ctx: ReminderContext, id: string): Promise<boolean> {
+  const row = await ctx.db.first<{ status: string; version: number }>('SELECT status, version FROM owner_reminders WHERE id = ? AND user_id = ?', [id, ctx.userId]);
+  if (!row || row.status === 'deleted') return false;
+  await journaledDeletion(ctx.db, { kind: 'reminder', recordId: id, ownerId: ctx.userId }, ctx.now, async () => {
+    const ts = ctx.now.toISOString();
+    const ok = await audited(ctx, id, 'reminder.deleted', { from: row.status, versionsErased: row.version }, (claim) => [
+      {
+        sql: "UPDATE owner_reminders SET status = 'deleted', erased_at = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND status = ? AND version = ?",
+        params: [ts, claim, ts, id, ctx.userId, row.status, row.version],
+      },
+      // Only when the reminder above was erased by THIS batch (otherwise nothing changes and the change is refused).
+      {
+        sql: "UPDATE owner_reminder_versions SET text = NULL, text_ct = NULL, erased_at = ? WHERE reminder_id = ? AND user_id = ? AND erased_at IS NULL AND EXISTS (SELECT 1 FROM owner_reminders WHERE id = ? AND last_claim = ? AND status = 'deleted')",
+        params: [ts, id, ctx.userId, id, claim],
+      },
+    ]);
+    if (!ok) throw new AppError(409, 'reminder_changed', 'This reminder was changed elsewhere. Reload it and try again.');
+    return true;
+  });
+  return true;
+}
+
+// ---- archive (R4 format, additive) ---------------------------------------------------------------------------------------
+
+/** Every live reminder with all its versions (decrypted, as every owner view), oldest first. Erased ones never. */
+export async function exportReminders(ctx: Pick<ReminderContext, 'db' | 'userId'>): Promise<ArchivedReminder[]> {
+  const mains = await ctx.db.all<MainRow>(`SELECT ${MAIN_COLUMNS} FROM owner_reminders WHERE user_id = ? AND status <> 'deleted' ORDER BY created_at, rowid`, [ctx.userId]);
+  if (mains.length === 0) return [];
+  const versions = await (await readerFor(ctx.db, ctx.userId)).open(
+    'owner_reminder_versions',
+    await ctx.db.all<VersionRow>(`SELECT ${VERSION_COLUMNS} FROM owner_reminder_versions WHERE user_id = ? AND erased_at IS NULL ORDER BY reminder_id, version`, [ctx.userId]),
+  );
+  const deliveries = await ctx.db.all<DeliveryRow>("SELECT reminder_id, occurrence_key, outcome, notification_id, late, updated_at FROM reminder_deliveries WHERE user_id = ? AND outcome IN ('notified', 'stale', 'previous_host')", [ctx.userId]);
+  const byKey = new Map(deliveries.map((d) => [d.occurrence_key, d]));
+  return mains.map((m) => {
+    const d = byKey.get(reminderOccurrenceKey(m));
+    return {
+      id: m.id,
+      source: 'owner' as const,
+      status: m.status as ReminderStatus,
+      date: m.due_date,
+      time: m.due_time,
+      timeZone: m.time_zone,
+      createdAt: m.created_at,
+      updatedAt: m.updated_at,
+      versions: versions
+        .filter((v) => v.reminder_id === m.id)
+        .map((v) => ({ version: v.version, change: v.change, status: v.status, text: v.text ?? '', date: v.due_date, time: v.due_time, timeZone: v.time_zone, recordedAt: v.created_at })),
+      delivery: d ? { outcome: d.outcome === 'stale' ? ('missed' as const) : ('sent' as const), at: d.updated_at, late: d.late === 1 } : null,
+    };
+  });
+}
+
+export class ReminderArchiveError extends Error {}
+
+/** Checks an archived reminder against the rules the database itself enforces; throws ReminderArchiveError. */
+export function checkArchivedReminder(r: ArchivedReminder): void {
+  const bad = (why: string) => {
+    throw new ReminderArchiveError(`reminder ${r.id}: ${why}`);
+  };
+  const versions = [...r.versions].sort((a, b) => a.version - b.version);
+  if (!versions.every((v, i) => v.version === i + 1)) bad('versions');
+  versions.forEach((v, i) => {
+    if ((v.change === 'created') !== (i === 0)) bad('version kinds');
+    if (v.change === 'created' || v.change === 'edited' ? v.status !== 'scheduled' : v.status !== v.change) bad('version states');
+    if (v.status !== 'scheduled' && i !== versions.length - 1) bad('a change after completion or cancellation');
+    if (!realDate(v.date) || !isValidTimeZone(v.timeZone) || v.text.trim().length === 0) bad('schedule or text');
+    if (!Number.isFinite(Date.parse(v.recordedAt))) bad('time');
+  });
+  const last = versions[versions.length - 1]!;
+  if (last.status !== r.status || last.date !== r.date || last.time !== r.time || last.timeZone !== r.timeZone) bad('current state');
+  if (!Number.isFinite(Date.parse(r.createdAt)) || !Number.isFinite(Date.parse(r.updatedAt))) bad('times');
+  if (r.delivery && !Number.isFinite(Date.parse(r.delivery.at))) bad('delivery');
+}
+
+/**
+ * The statements that recreate archived reminders on a new host, through the same rules as the application: version 1
+ * inserted, every later version recorded and then applied, the text sealed under THIS host's keys (plaintext-free once
+ * encryption is committed). A current date and time already sent or missed on the old host is recorded as such
+ * (previous_host / stale) so it is not sent again. Ids, versions, times and states are kept.
+ */
+export async function importReminderStatements(db: Database, userId: string, reminders: readonly ArchivedReminder[], now: Date): Promise<SqlStatement[]> {
+  const ids = new Set<string>();
+  for (const r of reminders) {
+    if (ids.has(r.id)) throw new ReminderArchiveError(`reminder ${r.id}: duplicated`);
+    ids.add(r.id);
+    checkArchivedReminder(r);
+  }
+  const sealer = await sealerFor(db, userId);
+  const out: SqlStatement[] = [];
+  for (const r of reminders) {
+    const versions = [...r.versions].sort((a, b) => a.version - b.version);
+    for (const v of versions) {
+      const versionId = crypto.randomUUID();
+      const text = v.text.trim();
+      const ct = await sealer.seal('owner_reminder_versions', 'text', { rowId: versionId }, text);
+      const updatedAt = v.version === versions.length ? r.updatedAt : v.recordedAt;
+      if (v.version === 1) {
+        out.push({
+          sql: "INSERT INTO owner_reminders (id, user_id, version, status, due_date, due_time, time_zone, last_claim, created_at, updated_at) VALUES (?, ?, 1, 'scheduled', ?, ?, ?, ?, ?, ?)",
+          params: [r.id, userId, v.date, v.time, v.timeZone, crypto.randomUUID(), r.createdAt, versions.length === 1 ? r.updatedAt : v.recordedAt],
+        });
+        out.push(versionInsert({ id: versionId, reminderId: r.id, userId, version: 1, change: 'created', status: 'scheduled', stored: sealer.stored(text), ct, date: v.date, time: v.time, timeZone: v.timeZone, at: v.recordedAt }, null));
+        continue;
+      }
+      out.push(versionInsert({ id: versionId, reminderId: r.id, userId, version: v.version, change: v.change, status: v.status, stored: sealer.stored(text), ct, date: v.date, time: v.time, timeZone: v.timeZone, at: v.recordedAt }, null));
+      out.push({
+        sql: "UPDATE owner_reminders SET version = ?, status = ?, due_date = ?, due_time = ?, time_zone = ?, last_claim = ?, updated_at = ? WHERE id = ? AND user_id = ? AND version = ? AND status = 'scheduled'",
+        params: [v.version, v.status, v.date, v.time, v.timeZone, crypto.randomUUID(), updatedAt, r.id, userId, v.version - 1],
+      });
+    }
+    if (r.delivery) {
+      const ts = now.toISOString();
+      out.push({
+        sql: 'INSERT INTO reminder_deliveries (id, user_id, reminder_id, occurrence_key, scheduled_for, outcome, late, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)',
+        params: [crypto.randomUUID(), userId, r.id, reminderOccurrenceKey({ id: r.id, due_date: r.date, due_time: r.time, time_zone: r.timeZone }), `${r.date} ${r.time} ${r.timeZone}`,
+          r.delivery.outcome === 'sent' ? 'previous_host' : 'stale', r.delivery.late ? 1 : 0, ts, r.delivery.at],
+      });
+    }
+  }
+  return out;
+}
+

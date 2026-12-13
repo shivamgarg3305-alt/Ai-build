@@ -31,7 +31,7 @@ const shownByBrowser = (page: Page) =>
     return registration ? (await registration.getNotifications()).map((n) => ({ title: n.title, body: n.body, tag: n.tag })) : null;
   });
 
-test('R6: a reminder falling due while EVIE is open is shown by the browser (title and short line only); every version is kept', async ({ browser }) => {
+test('R6: a reminder falling due while EVIE is open is shown by the browser (title and short line only); every version is kept; erasure removes it', async ({ browser }) => {
   const context = await browser.newContext({ baseURL: APP_ORIGIN });
   await context.grantPermissions(['notifications'], { origin: APP_ORIGIN });
   const page = await context.newPage();
@@ -73,7 +73,8 @@ test('R6: a reminder falling due while EVIE is open is shown by the browser (tit
   // The next check (a minute later on the page's clock) finds it due and hands it to the browser.
   const next = inboxCheck(page);
   await page.clock.fastForward(61_000);
-  await next;
+  // The check is marked as background, so it never extends the session's idle timeout.
+  expect((await next).request().headers()['x-evie-background']).toBe('1');
   await expect.poll(() => shownByBrowser(page), { timeout: 15_000 }).toEqual([
     { title: `Reminder for ${time}`, body: `You set it for ${date} ${time} (UTC). Its text is shown in EVIE. Complete, edit or cancel it in Tasks, Reminders.`, tag: expect.stringMatching(/^evie-/) },
   ]);
@@ -101,6 +102,17 @@ test('R6: a reminder falling due while EVIE is open is shown by the browser (tit
   const inbox = page.getByRole('list', { name: 'Notifications' });
   await expect(inbox.getByText(`Reminder for ${time}`)).toBeVisible();
   await expect(inbox.getByText('About the reminder "Synthetic: e2e reminder, edited"')).toBeVisible();
+
+  // Erased for good: gone from Tasks, and the notification in history has nothing left to show about it.
+  await page.goto('/tasks');
+  await page.getByText('Done and cancelled (1)').click();
+  await page.getByRole('list', { name: 'Done and cancelled reminders' }).getByRole('button', { name: 'Erase for good' }).click();
+  await expect(page.getByText('Erased for good: its text and history are gone.')).toBeVisible();
+  await expect(page.getByText(/Synthetic: e2e (private reminder words|reminder, edited)/)).toHaveCount(0);
+  await page.goto('/settings');
+  await expect(inbox.getByText(`Reminder for ${time}`)).toBeVisible();
+  await expect(inbox.getByText('About the reminder (deleted since)')).toBeVisible();
+  await expect(page.getByText(/Synthetic: e2e (private reminder words|reminder, edited)/)).toHaveCount(0);
   expect(problems).toEqual([]);
   await context.close();
 });

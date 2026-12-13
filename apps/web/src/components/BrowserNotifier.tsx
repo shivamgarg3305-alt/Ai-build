@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { fetchNotificationPreferences, fetchNotifications } from '../lib/api';
+import { ApiError, fetchNotificationPreferences, fetchNotifications } from '../lib/api';
 import { PREFERENCES_CHANGED_EVENT, browserNotificationState, createBrowserNotifier, showInBrowser } from '../lib/browser-notifications';
 
 /**
  * R6: shows new notifications through the browser while EVIE is open, when the owner turned it on and this browser
- * allowed it (lib/browser-notifications.ts). Renders nothing. Without permission it makes no request at all.
+ * allowed it (lib/browser-notifications.ts). Renders nothing. Without permission it makes no request at all. Its checks
+ * are background requests (they never extend the session), and they stop when the session has ended.
  */
 export function BrowserNotifier() {
   const navigate = useNavigate();
@@ -31,7 +32,8 @@ export function BrowserNotifier() {
   useEffect(() => {
     if (!enabled) return;
     const notifier = createBrowserNotifier({
-      fetchInbox: async () => (await fetchNotifications('inbox')).notifications,
+      fetchInbox: async () => (await fetchNotifications('inbox', undefined, { background: true })).notifications,
+      stopOn: (error) => error instanceof ApiError && error.status === 401,
       show: (n) =>
         showInBrowser(n, () => {
           window.focus();

@@ -129,7 +129,9 @@ export function effectiveExpiryMs(row: { expires_at: string; created_at: string 
  * configuration (or whose key_version names a key that is not configured) therefore never resolves: fail closed.
  *
  * Lifecycle: a session past its absolute expiry, or idle for longer than the idle timeout, is deleted and refused.
- * Otherwise last_seen_at is advanced (at most once per touch interval, so ordinary use does not write on every request).
+ * Otherwise last_seen_at is advanced (at most once per touch interval, so ordinary use does not write on every request),
+ * except for a background request (`touch: false`, R6): it is checked exactly the same way but is not activity, so it
+ * never extends the idle timeout.
  */
 export async function resolveSession(
   db: Database,
@@ -137,6 +139,7 @@ export async function resolveSession(
   token: string,
   now: Date,
   policy: SessionPolicy,
+  options: { touch?: boolean } = {},
 ): Promise<AuthContext | null> {
   if (keys.length === 0 || !TOKEN_PATTERN.test(token)) return null;
   const hashes = await Promise.all(keys.map(async (key) => ({ id: key.id, hash: await hashToken(key.secret, token) })));
@@ -152,7 +155,7 @@ export async function resolveSession(
     await db.run('DELETE FROM sessions WHERE id = ?', [row.id]);
     return null;
   }
-  if (t - lastSeenMs(row) >= policy.touchIntervalMs) {
+  if (options.touch !== false && t - lastSeenMs(row) >= policy.touchIntervalMs) {
     // Never moves the idle clock backwards (concurrent requests may carry different clocks in tests).
     await db.run('UPDATE sessions SET last_seen_at = ? WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at < ?)', [now.toISOString(), row.id, now.toISOString()]);
   }

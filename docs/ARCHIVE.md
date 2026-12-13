@@ -49,6 +49,11 @@ The passphrase is chosen by the owner at export time. It is not the account pass
                      base64: the original file, standard base64 }
   goalReviews:   [ { id, kind, period, timeZone, observations (or null), snapshot: { completed, ongoing,
                      notCompletedInPeriod, paused, cancelled: [goal ids] }, recordedAt } ]   (Principle 16; optional)
+  reminders:     [ { id, source: "owner", status: "scheduled" | "completed" | "cancelled", date, time, timeZone,
+                     createdAt, updatedAt,
+                     versions: [ { version, change: "created" | "edited" | "completed" | "cancelled", status, text,
+                                   date, time, timeZone, recordedAt } ],
+                     delivery: { outcome: "sent" | "missed", at, late } or null } ]   (R6; optional)
   sha256 }
 ```
 
@@ -109,7 +114,7 @@ Each checksum is a lowercase hex SHA-256 over the UTF-8 bytes of `JSON.stringify
 | --- | --- |
 | memory export | `memories` |
 | life export | `{"entities": entities, "links": links}` |
-| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}`, plus `"library": library` at the end when the archive has one (F6; archives made before F6 have none), then `"goalReviews": goalReviews` when present (Principle 16) |
+| whole archive | `{"memory": memory.sha256, "life": life.sha256, "conversations": conversations, "preferences": preferences}`, plus `"library": library` at the end when the archive has one (F6; archives made before F6 have none), then `"goalReviews": goalReviews` when present (Principle 16), then `"reminders": reminders` when present (R6) |
 
 A reader checks all three. EVIE's import refuses an archive whose checksum does not match.
 
@@ -142,6 +147,7 @@ npm run continuity:archive -w @assistant/api -- import <file>
 - **Not imported:**
   - tombstones (deleted content is gone);
   - everything that belongs to a host rather than to the archive: the account and password, sessions, devices, recovery codes, keys, audit history, family accounts, integrations, actions, notifications and settings. Set these up again on the new host.
-  - owner reminders (R6): not part of format version 1 yet, so they are neither exported nor imported. Recreate them on the new host.
+  - owner reminders (R6) that the new host's own deletion journal records as erased (an archive exported before the erasure still holds them); counted as `skipped.erasedReminders`. Erased reminders are never exported in the first place.
+- **Reminders (R6):** each is validated before anything is written (contiguous versions starting with `created`, `edited` in between, `completed` or `cancelled` only last, the current state equal to the last version, real dates, known time zones, text of 1 to 500 characters, no repeated id) and replayed through the database's own rules with its text sealed under the new host's keys. A reminder whose current date and time was already **sent** on the old host is recorded as sent there (`previous_host`), so it is not sent again; one recorded as **missed** stays missed. A host that already has reminders is not empty, so an archive can never be imported over them.
   - Records marked shareable keep that mark, but no family member has access until the owner creates family accounts on the new host.
 - **Tested:** export, then import on a new host (plaintext, and encrypted and committed), then export again gives every live record identical: `apps/api/test/r4-archive.test.ts`.

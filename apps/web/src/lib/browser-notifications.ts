@@ -14,6 +14,8 @@
 //                what is already there), unread and shown in the inbox (quiet hours, preferences, snooze and dismiss
 //                apply as in the app). Each once per page; the browser tag merges the same one from two open tabs.
 //   storage      none: what was shown is remembered in memory for the life of the page only.
+//   session      each check is marked as background (BACKGROUND_HEADER): it never extends the session's idle timeout.
+//                When the session has ended (401) the checks stop, and the app asks for a normal sign-in.
 //   timing       a check every minute while the page is open. Browsers may slow timers in a background tab (not
 //                measured here); verified: Chromium (headless) creates the notification through the service worker.
 import type { NotificationInfo } from '@assistant/shared';
@@ -83,17 +85,29 @@ const REMEMBERED = 1000;
  * Checks the inbox on an interval and shows what arrived since the page opened. The first check only remembers what
  * is already there. Checks never overlap; a failed check is simply tried again at the next interval.
  */
-export function createBrowserNotifier(options: { fetchInbox: () => Promise<NotificationInfo[]>; show: (n: NotificationInfo) => Promise<boolean>; intervalMs?: number }) {
+export function createBrowserNotifier(options: {
+  fetchInbox: () => Promise<NotificationInfo[]>;
+  show: (n: NotificationInfo) => Promise<boolean>;
+  intervalMs?: number;
+  /** A failure after which checking stops for good (the session has ended). */
+  stopOn?: (error: unknown) => boolean;
+}) {
   const seen = new Set<string>();
   let seeded = false;
   let busy = false;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
+  const stop = () => {
+    stopped = true;
+    if (timer) clearInterval(timer);
+    timer = null;
+  };
   const remember = (id: string) => {
     seen.add(id);
     if (seen.size > REMEMBERED) seen.delete(seen.values().next().value as string);
   };
   const check = async (): Promise<number> => {
-    if (busy) return 0;
+    if (busy || stopped) return 0;
     busy = true;
     let shown = 0;
     try {
@@ -105,8 +119,9 @@ export function createBrowserNotifier(options: { fetchInbox: () => Promise<Notif
         if (await options.show(n)) shown++;
       }
       seeded = true;
-    } catch {
-      // Offline or signed out: nothing is shown; the next check tries again.
+    } catch (error) {
+      // Offline: nothing is shown; the next check tries again. Signed out: no more checks.
+      if (options.stopOn?.(error)) stop();
     } finally {
       busy = false;
     }
@@ -114,15 +129,15 @@ export function createBrowserNotifier(options: { fetchInbox: () => Promise<Notif
   };
   return {
     start() {
-      if (timer) return;
+      if (timer || stopped) return;
       void check();
       timer = setInterval(() => void check(), options.intervalMs ?? BROWSER_CHECK_INTERVAL_MS);
     },
-    stop() {
-      if (timer) clearInterval(timer);
-      timer = null;
-    },
+    stop,
     check,
+    get stopped() {
+      return stopped;
+    },
   };
 }
 

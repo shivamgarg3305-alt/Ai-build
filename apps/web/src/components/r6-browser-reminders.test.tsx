@@ -3,7 +3,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_PROACTIVE, NOTIFICATION_CATEGORIES, type NotificationInfo, type Reminder } from '@assistant/shared';
+import { BACKGROUND_HEADER, DEFAULT_PROACTIVE, NOTIFICATION_CATEGORIES, type NotificationInfo, type Reminder } from '@assistant/shared';
 import { browserNotificationState, createBrowserNotifier, requestBrowserPermission, showInBrowser } from '../lib/browser-notifications';
 import { BrowserNotifier } from './BrowserNotifier';
 import { NotificationPreferencesForm } from './NotificationsCard';
@@ -250,5 +250,84 @@ describe('R6 owner reminders: the Tasks panel', () => {
     render(<RemindersPanel />);
     fireEvent.click(await screen.findByRole('button', { name: 'Done' }));
     await screen.findByText('This reminder was changed elsewhere. Reload it and try again.');
+  });
+
+  it('"Erase for good" asks for the password when the server wants a recent one, then erases', async () => {
+    const calls: { url: string; init?: RequestInit }[] = [];
+    let erased = false;
+    let fresh = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, ...(init ? { init } : {}) });
+      if (url.endsWith('/auth/reauth')) {
+        fresh = true;
+        return new Response(null, { status: 204 });
+      }
+      if (init?.method === 'DELETE') {
+        if (!fresh) return json({ error: { code: 'reauth_required', message: 'Enter your password again.' } }, 403);
+        erased = true;
+        return new Response(null, { status: 204 });
+      }
+      return json({ reminders: erased ? [] : [reminder()] });
+    }));
+    render(<RemindersPanel />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Erase for good' }));
+    const form = await screen.findByRole('form', { name: 'Confirm with your password' });
+    expect(within(form).getByText(/To erase this reminder and its history for good, enter your password again\./)).toBeTruthy();
+    fireEvent.change(within(form).getByLabelText('Password'), { target: { value: 'synthetic password' } });
+    fireEvent.click(within(form).getByRole('button', { name: 'Confirm' }));
+    await screen.findByText('Erased for good: its text and history are gone.');
+    expect(calls.filter((c) => c.init?.method === 'DELETE').map((c) => c.url.replace(/^.*\/reminders/, ''))).toEqual(['/r1', '/r1']);
+    await screen.findByText('No scheduled reminders.');
+  });
+});
+
+describe('R6 browser notifications and the session', () => {
+  it('the notifier stops for good after a failure it is told to stop on (the session ended)', async () => {
+    const fetchInbox = vi.fn(async () => {
+      throw Object.assign(new Error('session ended'), { status: 401 });
+    });
+    const notifier = createBrowserNotifier({ fetchInbox, show: async () => true, stopOn: (e) => (e as { status?: number }).status === 401 });
+    expect(await notifier.check()).toBe(0);
+    expect(notifier.stopped).toBe(true);
+    expect(await notifier.check()).toBe(0);
+    notifier.start();
+    expect(fetchInbox).toHaveBeenCalledTimes(1);
+  });
+
+  it('its checks are marked as background (they never extend the session); after a 401 they stop and sign-in is asked for', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    vi.stubGlobal('Notification', fakeNotification('granted').N);
+    const inbox: RequestInit[] = [];
+    let ended = false;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes('/notifications/preferences')) return json({ preferences: { quietHours: null, browser: true, categories: Object.fromEntries(NOTIFICATION_CATEGORIES.map((c) => [c, { enabled: true, minimumPriority: 'low' }])) }, version: 1 });
+      if (url.includes('/notifications?view=inbox')) {
+        inbox.push(init ?? {});
+        return ended ? json({ error: { code: 'invalid_session', message: 'Your session is invalid or has expired.' } }, 401) : json({ notifications: [], unread: 0 });
+      }
+      if (url.endsWith('/auth/me')) return json({ error: { code: 'invalid_session', message: 'Your session is invalid or has expired.' } }, 401);
+      return json({});
+    }));
+    // (waitFor polls with setInterval, which is faked here: wait on real timeouts instead.)
+    const until = async (cond: () => boolean) => {
+      for (let i = 0; i < 200 && !cond(); i++) await new Promise((r) => setTimeout(r, 5));
+      expect(cond()).toBe(true);
+    };
+    const { unmount } = render(
+      <MemoryRouter>
+        <BrowserNotifier />
+      </MemoryRouter>,
+    );
+    await until(() => inbox.length === 1);
+    expect((inbox[0]!.headers as Record<string, string>)[BACKGROUND_HEADER]).toBe('1');
+    await vi.advanceTimersByTimeAsync(60_000);
+    await until(() => inbox.length === 2);
+    ended = true; // the session's idle limit passed (background checks never extended it)
+    await vi.advanceTimersByTimeAsync(60_000);
+    await until(() => inbox.length === 3);
+    await new Promise((r) => setTimeout(r, 50)); // the 401 is handled (the session re-check, then the stop)
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    expect(inbox.length).toBe(3); // stopped: no more authenticated checks
+    unmount();
   });
 });

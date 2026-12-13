@@ -1,4 +1,5 @@
 import type { MiddlewareHandler } from 'hono';
+import { BACKGROUND_HEADER, BACKGROUND_HEADER_VALUE } from '@assistant/shared';
 import type { AppEnv } from '../app-env';
 import { clearedSessionCookie, readSessionToken } from '../auth/cookie';
 import { mayClearRefusedSessionCookie } from '../auth/devices';
@@ -19,12 +20,16 @@ import { nowOf, type Services } from '../services';
  * removal (sign-out, revoking this device, signing out everywhere), and (F7 follow-up) a refused cookie is deleted
  * only when mayClearRefusedSessionCookie proves this browser holds no newer session (see devices.ts). The 401 body is
  * the same either way.
+ *
+ * R6: a request marked as background (BACKGROUND_HEADER, sent by the browser-notification check) is authenticated the
+ * same way but does not move the idle clock: an open tab alone never keeps a session alive.
  */
 export function requireAuth(services: Services): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const token = readSessionToken(c.req.header('cookie'));
     if (!token) throw AppError.unauthorized();
-    const auth = await resolveSession(services.db, services.config.sessionKeys, token, nowOf(services), services.config.session);
+    const background = c.req.header(BACKGROUND_HEADER) === BACKGROUND_HEADER_VALUE;
+    const auth = await resolveSession(services.db, services.config.sessionKeys, token, nowOf(services), services.config.session, { touch: !background });
     if (!auth) {
       const header = c.req.header('cookie');
       if (await mayClearRefusedSessionCookie(services.db, services.config.deviceKeys, header, nowOf(services))) {

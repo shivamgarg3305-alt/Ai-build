@@ -6,13 +6,15 @@
 //   PATCH  /reminders/:id                                    edit { expectedVersion, text?, date?, time?, timeZone? }
 //   POST   /reminders/:id/complete                           { expectedVersion }
 //   POST   /reminders/:id/cancel                             { expectedVersion }
+//   DELETE /reminders/:id                                    erase for good (password within 10 minutes; journaled)
 import { Hono, type Context } from 'hono';
 import { REMINDER_STATUSES, createReminderRequestSchema, editReminderRequestSchema, reminderStateRequestSchema, type ReminderStatus } from '@assistant/shared';
 import type { AppEnv } from '../../app-env';
 import { AppError } from '../../errors';
+import { requireRecentAuth } from '../../middleware/reauth';
 import { requireOwner } from '../../middleware/require-auth';
 import { parseJson } from '../../middleware/validate';
-import { changeReminder, createReminder, getReminder, listReminders, type ReminderContext } from '../../notifications/reminders';
+import { changeReminder, createReminder, deleteReminder, getReminder, listReminders, type ReminderContext } from '../../notifications/reminders';
 import { nowOf, type Services } from '../../services';
 
 export function reminderRoutes(services: Services) {
@@ -52,6 +54,11 @@ export function reminderRoutes(services: Services) {
   routes.post('/:id/cancel', requireOwner(services), async (c) => {
     const { expectedVersion } = await parseJson(c, reminderStateRequestSchema);
     return c.json({ reminder: await changeReminder(ctx(c), c.req.param('id'), expectedVersion, { kind: 'cancel' }) });
+  });
+  // Permanent erasure: the text of every version is cleared; only a tombstone remains (docs/NOTIFICATIONS.md).
+  routes.delete('/:id', requireRecentAuth(services), async (c) => {
+    if (!(await deleteReminder(ctx(c), c.req.param('id')))) throw AppError.notFound('Reminder not found.');
+    return c.body(null, 204);
   });
   return routes;
 }
