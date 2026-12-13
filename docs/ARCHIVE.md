@@ -142,5 +142,6 @@ npm run continuity:archive -w @assistant/api -- import <file>
 - **Not imported:**
   - tombstones (deleted content is gone);
   - everything that belongs to a host rather than to the archive: the account and password, sessions, devices, recovery codes, keys, audit history, family accounts, integrations, actions, notifications and settings. Set these up again on the new host.
+  - owner reminders (R6): not part of format version 1 yet, so they are neither exported nor imported. Recreate them on the new host.
   - Records marked shareable keep that mark, but no family member has access until the owner creates family accounts on the new host.
 - **Tested:** export, then import on a new host (plaintext, and encrypted and committed), then export again gives every live record identical: `apps/api/test/r4-archive.test.ts`.

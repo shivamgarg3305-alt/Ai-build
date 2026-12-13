@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import type { ActionInfo, OperatorPlan, SandboxItem } from '@assistant/shared';
 import { ApprovalView, ExplanationView, STATUS_LABEL } from '../components/ActionExplanation';
+import { RemindersPanel } from '../components/RemindersPanel';
 import { LoadingPanel, StatePanel } from '../components/StatePanel';
 import { ReauthForm, useSensitiveAction } from '../hooks/useSensitiveAction';
 import { ApiError, approveAction, cancelAction, executeAction, fetchActionHistory, fetchSandbox, planTask, prepareTask, reconcileAction, rejectAction } from '../lib/api';
@@ -78,6 +79,9 @@ export function TasksPage() {
         </form>
         {plan ? <PlanView plan={plan} busy={flow.busy} onPrepare={prepare} /> : null}
       </div>
+
+      <h2 className="section-title section-gap">Reminders</h2>
+      <RemindersPanel />
 
       {loadError ? (
         <div className="panel section-gap">

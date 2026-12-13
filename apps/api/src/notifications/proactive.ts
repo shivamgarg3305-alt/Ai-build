@@ -10,39 +10,46 @@
 //   missed       a task whose day has passed without a reminder is recorded as stale, not notified late. A reminder that
 //                is late within its own day says so ("sent later than its time"). A monthly review reminder is only for
 //                the 1st of the month.
-//   delivery     through notify(): quiet hours, category preferences and history apply unchanged. In-app only.
+//   reminders    the owner's own reminders (reminders.ts) at their date and local time, in their own time zone. Always on
+//                (the owner wrote them); the life category's preference and quiet hours still apply. Up to 7 days late
+//                they are sent with a note saying so; later than that they are recorded as missed, never sent.
+//   delivery     through notify(): quiet hours, category preferences and history apply unchanged. In the app, and in
+//                the browser while EVIE is open there and the owner allowed it (apps/web, browser-notifications.ts).
 //   when         on a timer inside the server process (scheduler.ts, Node only) and whenever the owner opens
 //                notifications (catch-up). Nothing runs elsewhere and nothing leaves the server.
 import { DEFAULT_PROACTIVE } from '@assistant/shared';
 import type { Database } from '../db/types';
 import { searchEntities } from '../life/graph';
 import { getPreferences, isValidTimeZone, notify, type Signal } from './service';
+import { localParts, zonedInstant } from './time';
+
+export { localParts, zonedInstant };
 
 export interface ProactiveContext {
   db: Database;
   userId: string;
   now: Date;
 }
-type Rule = 'goal.due_soon' | 'goal.overdue' | 'task.due' | 'review.daily' | 'review.monthly' | 'approval.pending';
+type Rule = 'goal.due_soon' | 'goal.overdue' | 'task.due' | 'review.daily' | 'review.monthly' | 'approval.pending' | 'reminder.due';
 interface Occurrence {
   key: string;
   rule: Rule;
   scheduledFor: string;
   /** null: record as stale (its moment has passed); never notified late. */
   signal: Signal | null;
+  /** Owner reminders have their own ledger (reminder_deliveries, migration 0034); everything else uses proactive_events. */
+  reminder?: { id: string; late: boolean };
 }
 
 const CLAIM_STALE_MS = 10 * 60_000;
 const LATE_MS = 15 * 60_000;
 const TASK_LOOKBACK_DAYS = 7;
+/** An owner reminder later than this when EVIE next checks is recorded as missed, not sent. */
+export const REMINDER_MISSED_AFTER_MINUTES = 7 * 24 * 60;
 
-/** Local date and HH:MM of an instant in a time zone. */
-export function localParts(instant: Date, timeZone: string): { date: string; time: string } {
-  const p = Object.fromEntries(
-    new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(instant).map((x) => [x.type, x.value]),
-  );
-  return { date: `${p['year']}-${p['month']}-${p['day']}`, time: `${p['hour']}:${p['minute']}` };
-}
+/** The ledger key of a reminder's current schedule: a new date, time or zone is a new occurrence. */
+export const reminderOccurrenceKey = (r: { id: string; due_date: string; due_time: string; time_zone: string }) => `reminder.due:${r.id}:${r.due_date}T${r.due_time}@${r.time_zone}`;
+
 const dayNumber = (d: string) => Date.parse(`${d}T00:00:00Z`) / 86_400_000;
 const minutesOf = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
 /** The last day of a recorded target: a day is itself; a month or a year ends on its last day. */
@@ -55,6 +62,11 @@ export function lastDayOf(target: string): string | null {
   if (/^\d{4}$/.test(target)) return `${target}-12-31`;
   return null;
 }
+const span = (minutes: number) => {
+  if (minutes < 120) return `${minutes} minutes`;
+  if (minutes < 48 * 60) return `${Math.floor(minutes / 60)} hours`;
+  return `${Math.floor(minutes / 1440)} days`;
+};
 const lateNote = (scheduledLocal: string, nowLocal: string) =>
   minutesOf(nowLocal) - minutesOf(scheduledLocal) > LATE_MS / 60_000 ? `Sent at ${nowLocal}, later than its time (${scheduledLocal}): EVIE was not running or checking then.` : null;
 
@@ -120,6 +132,28 @@ export async function dueOccurrences(ctx: ProactiveContext): Promise<{ timeZone:
     }
   }
 
+  // The owner's own reminders, each in its own time zone (always on: the owner wrote them).
+  const horizon = new Date(ctx.now.getTime() + 86_400_000).toISOString().slice(0, 10); // no zone is a day ahead of this
+  const reminders = await ctx.db.all<{ id: string; due_date: string; due_time: string; time_zone: string }>(
+    "SELECT id, due_date, due_time, time_zone FROM owner_reminders WHERE user_id = ? AND status = 'scheduled' AND due_date <= ? ORDER BY due_date, due_time, rowid",
+    [ctx.userId, horizon],
+  );
+  for (const r of reminders) {
+    if (!isValidTimeZone(r.time_zone)) continue; // checked when set; never guessed
+    const local = localParts(ctx.now, r.time_zone);
+    if (`${local.date} ${local.time}` < `${r.due_date} ${r.due_time}`) continue;
+    // Lateness in real minutes since the reminder's moment (not wall-clock arithmetic, which daylight saving would skew).
+    const lateBy = Math.max(0, Math.floor((ctx.now.getTime() - zonedInstant(r.due_date, r.due_time, r.time_zone)) / 60_000));
+    const key = reminderOccurrenceKey(r);
+    const scheduledFor = `${r.due_date} ${r.due_time} ${r.time_zone}`;
+    if (lateBy > REMINDER_MISSED_AFTER_MINUTES) {
+      out.push({ key, rule: 'reminder.due', scheduledFor, signal: null, reminder: { id: r.id, late: true } });
+      continue;
+    }
+    const late = lateBy > LATE_MS / 60_000 ? `Sent at ${local.date} ${local.time}, ${span(lateBy)} after its time: EVIE did not check then (its server was not running, or a check failed).` : null;
+    out.push({ key, rule: 'reminder.due', scheduledFor, signal: { signal: 'reminder.due', ref: r.id, date: r.due_date, time: r.due_time, timeZone: r.time_zone, late }, reminder: { id: r.id, late: late !== null } });
+  }
+
   // Actions waiting for the owner's approval (the approval itself still needs the owner's password).
   if (p.approvals) {
     const waiting = await ctx.db.all<{ id: string; created_at: string }>("SELECT id, created_at FROM action_requests WHERE user_id = ? AND status = 'awaiting_approval'", [ctx.userId]);
@@ -132,19 +166,30 @@ export async function dueOccurrences(ctx: ProactiveContext): Promise<{ timeZone:
 async function claim(ctx: ProactiveContext, o: Occurrence): Promise<boolean> {
   const ts = ctx.now.toISOString();
   const outcome = o.signal ? 'claimed' : 'stale';
-  const inserted = await ctx.db.run(
-    'INSERT INTO proactive_events (id, user_id, occurrence_key, rule, scheduled_for, outcome, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (user_id, occurrence_key) DO NOTHING',
-    [crypto.randomUUID(), ctx.userId, o.key, o.rule, o.scheduledFor, outcome, ts, ts],
-  );
+  const inserted = o.reminder
+    ? await ctx.db.run(
+        'INSERT INTO reminder_deliveries (id, user_id, reminder_id, occurrence_key, scheduled_for, outcome, late, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (user_id, occurrence_key) DO NOTHING',
+        [crypto.randomUUID(), ctx.userId, o.reminder.id, o.key, o.scheduledFor, outcome, o.reminder.late ? 1 : 0, ts, ts],
+      )
+    : await ctx.db.run(
+        'INSERT INTO proactive_events (id, user_id, occurrence_key, rule, scheduled_for, outcome, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT (user_id, occurrence_key) DO NOTHING',
+        [crypto.randomUUID(), ctx.userId, o.key, o.rule, o.scheduledFor, outcome, ts, ts],
+      );
   if (inserted.changes === 1) return o.signal !== null;
   if (!o.signal) return false;
   // A failure, or a claim left behind by a crash, is taken over (optimistically: only one run can win it).
   const retry = await ctx.db.run(
-    "UPDATE proactive_events SET outcome = 'claimed', attempts = attempts + 1, updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND (outcome = 'failed' OR (outcome = 'claimed' AND updated_at < ?))",
+    `UPDATE ${ledgerOf(o)} SET outcome = 'claimed', attempts = attempts + 1, updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND (outcome = 'failed' OR (outcome = 'claimed' AND updated_at < ?))`,
     [ts, ctx.userId, o.key, new Date(ctx.now.getTime() - CLAIM_STALE_MS).toISOString()],
   );
+  if (retry.changes === 1 && o.reminder) {
+    // A retried reminder is late by now when the first attempt was not.
+    await ctx.db.run("UPDATE reminder_deliveries SET late = ? WHERE user_id = ? AND occurrence_key = ? AND outcome = 'claimed'", [o.reminder.late ? 1 : 0, ctx.userId, o.key]);
+  }
   return retry.changes === 1;
 }
+
+const ledgerOf = (o: Occurrence) => (o.reminder ? 'reminder_deliveries' : 'proactive_events');
 
 const running = new Map<string, Promise<{ created: number; considered: number }>>();
 
@@ -166,10 +211,10 @@ export function runProactive(ctx: ProactiveContext, trigger: 'scheduler' | 'requ
         if (!(await claim(ctx, o))) continue;
         try {
           const n = await notify(ctx, o.signal!);
-          await ctx.db.run("UPDATE proactive_events SET outcome = 'notified', notification_id = ?, updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND outcome = 'claimed'", [n.id, ctx.now.toISOString(), ctx.userId, o.key]);
+          await ctx.db.run(`UPDATE ${ledgerOf(o)} SET outcome = 'notified', notification_id = ?, updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND outcome = 'claimed'`, [n.id, ctx.now.toISOString(), ctx.userId, o.key]);
           if (n.created) created++;
         } catch {
-          await ctx.db.run("UPDATE proactive_events SET outcome = 'failed', updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND outcome = 'claimed'", [ctx.now.toISOString(), ctx.userId, o.key]).catch(() => undefined);
+          await ctx.db.run(`UPDATE ${ledgerOf(o)} SET outcome = 'failed', updated_at = ? WHERE user_id = ? AND occurrence_key = ? AND outcome = 'claimed'`, [ctx.now.toISOString(), ctx.userId, o.key]).catch(() => undefined);
           error = 'A notification could not be recorded; it will be retried.';
         }
       }

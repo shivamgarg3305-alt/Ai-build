@@ -1,4 +1,7 @@
 import {
+  reminderResponseSchema,
+  remindersResponseSchema,
+  type Reminder,
   briefingSchema,
   evolutionSchema,
   proactiveStatusSchema,
@@ -655,3 +658,12 @@ export const fetchSpecialists = async (signal?: AbortSignal): Promise<{ notice: 
 
 /** R6: how proactive checks run here and which delivery channels exist (only in-app is built). */
 export const fetchProactiveStatus = (signal?: AbortSignal): Promise<ProactiveStatus> => apiRequest('/notifications/proactive', { schema: proactiveStatusSchema, signal });
+
+// ---- R6 owner reminders ---------------------------------------------------------------------------------------------
+export const fetchReminders = (signal?: AbortSignal): Promise<Reminder[]> => apiRequest('/reminders', { schema: remindersResponseSchema, signal }).then((r) => r.reminders);
+export const createReminder = (input: { text: string; date: string; time: string; timeZone?: string }): Promise<Reminder> =>
+  apiRequest('/reminders', { method: 'POST', body: input, schema: reminderResponseSchema }).then((r) => r.reminder);
+export const editReminder = (id: string, input: { expectedVersion: number; text?: string; date?: string; time?: string; timeZone?: string }): Promise<Reminder> =>
+  apiRequest(`/reminders/${encodeURIComponent(id)}`, { method: 'PATCH', body: input, schema: reminderResponseSchema }).then((r) => r.reminder);
+export const setReminderState = (id: string, action: 'complete' | 'cancel', expectedVersion: number): Promise<Reminder> =>
+  apiRequest(`/reminders/${encodeURIComponent(id)}/${action}`, { method: 'POST', body: { expectedVersion }, schema: reminderResponseSchema }).then((r) => r.reminder);

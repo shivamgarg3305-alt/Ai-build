@@ -1269,7 +1269,7 @@ export const notificationSchema = z.object({
   deliveryNote: z.string(),
   source: z.object({ type: z.enum(['system', 'security', 'integration', 'memory', 'life']), ref: z.string().nullable(), signal: z.string() }),
   /** R6: the record a proactive notification is about, read live (its name is never stored in the notification). */
-  about: z.object({ kind: z.enum(['goal', 'task', 'action', 'connection']), id: z.string(), title: z.string().nullable() }).optional(),
+  about: z.object({ kind: z.enum(['goal', 'task', 'action', 'connection', 'reminder']), id: z.string(), title: z.string().nullable() }).optional(),
   occurrences: z.number().int().positive(),
   visible: z.boolean(),
   read: z.boolean(),
@@ -1304,6 +1304,11 @@ export const proactivePreferencesSchema = z.strictObject({
   approvals: z.boolean(),
   /** Tell me when a connected source cannot be reached, and when it is reachable again. */
   sourceAvailability: z.boolean(),
+  /**
+   * R6: check connected sources on a schedule (credential-only checks, at most hourly per source, less often while one
+   * is failing). Absent in preferences saved before this setting existed: off.
+   */
+  healthChecks: z.boolean().optional(),
 });
 export type ProactivePreferences = z.infer<typeof proactivePreferencesSchema>;
 export const DEFAULT_PROACTIVE: ProactivePreferences = {
@@ -1315,12 +1320,18 @@ export const DEFAULT_PROACTIVE: ProactivePreferences = {
   monthlyReview: null,
   approvals: true,
   sourceAvailability: true,
+  healthChecks: false,
 };
 
 export const notificationPreferencesSchema = z.strictObject({
   quietHours: z.strictObject({ start: hhmm, end: hhmm, timeZone: z.string().min(1).max(64) }).nullable(),
   /** R6: proactive reminders and alerts (absent in preferences saved before R6: the defaults apply). */
   proactive: proactivePreferencesSchema.optional(),
+  /**
+   * R6: also show new notifications through the browser, on devices where the owner allowed it, while EVIE is open
+   * there (a tab or the installed app). Absent or false: in the app only. Never a push service.
+   */
+  browser: z.boolean().optional(),
   /** Per category: shown at all, and the lowest priority shown. Security is always shown from `high` up. */
   categories: z.strictObject(
     Object.fromEntries(NOTIFICATION_CATEGORIES.map((c) => [c, z.strictObject({ enabled: z.boolean(), minimumPriority: z.enum(NOTIFICATION_PRIORITIES) })])) as Record<
@@ -1797,13 +1808,84 @@ export const proactiveStatusSchema = z.object({
   /** How checks run: on a timer inside the server process, or only when the owner opens notifications. */
   scheduler: z.object({ mode: z.enum(['in_process', 'on_request_only']), intervalMinutes: z.number().int().nonnegative() }),
   lastRun: z.object({ at: z.string(), trigger: z.enum(['scheduler', 'request']), created: z.number().int().nonnegative(), error: z.string().nullable() }).nullable(),
-  /** What each delivery channel can do here. Only in_app is built and tested. */
+  /**
+   * What each delivery channel can do here. in_app: built and tested. browser: built; shown by the browser only while
+   * EVIE is open in it (a tab or the installed app), after the owner allowed it on that device. web_push and android:
+   * blocked (a push service, or the native app).
+   */
   channels: z.object({
     inApp: z.literal('working'),
-    browser: z.literal('not_built'),
+    browser: z.literal('while_open'),
     webPush: z.literal('blocked'),
     android: z.literal('blocked'),
   }),
+  /** R6: scheduled checks of connected sources (credential-only), when the owner turned them on. */
+  healthChecks: z.object({ enabled: z.boolean(), minIntervalMinutes: z.number().int().positive(), maxIntervalMinutes: z.number().int().positive() }),
   timeZone: z.string(),
 });
 export type ProactiveStatus = z.infer<typeof proactiveStatusSchema>;
+
+// ---- R6: owner reminders (docs/NOTIFICATIONS.md, "Owner reminders") ------------------------------------------------------
+
+const reminderDate = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/);
+export const REMINDER_TEXT_MAX = 500;
+export const REMINDER_STATUSES = ['scheduled', 'completed', 'cancelled'] as const;
+export type ReminderStatus = (typeof REMINDER_STATUSES)[number];
+
+/** A new reminder: the owner's own words, at a date and local time in a time zone (default: the owner's). */
+export const createReminderRequestSchema = z.strictObject({
+  text: z.string().trim().min(1).max(REMINDER_TEXT_MAX),
+  date: reminderDate,
+  time: hhmm,
+  timeZone: z.string().min(1).max(64).optional(),
+});
+/** An edit of a scheduled reminder: any of text, date, time and time zone; the version the owner saw. */
+export const editReminderRequestSchema = z
+  .strictObject({
+    expectedVersion: z.number().int().min(1),
+    text: z.string().trim().min(1).max(REMINDER_TEXT_MAX).optional(),
+    date: reminderDate.optional(),
+    time: hhmm.optional(),
+    timeZone: z.string().min(1).max(64).optional(),
+  })
+  .refine((v) => v.text !== undefined || v.date !== undefined || v.time !== undefined || v.timeZone !== undefined, { message: 'Nothing to change.' });
+export const reminderStateRequestSchema = z.strictObject({ expectedVersion: z.number().int().min(1) });
+
+export const reminderSchema = z.object({
+  id: z.string(),
+  version: z.number().int().min(1),
+  status: z.enum(REMINDER_STATUSES),
+  text: z.string(),
+  date: z.string(),
+  time: z.string(),
+  timeZone: z.string(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  /**
+   * The notification for the CURRENT date and time. waiting: its time has not come. due: its time has come and it is
+   * sent at the next check. sent: notified (late when EVIE did not check at the time). missed: its time passed more than
+   * 7 days before EVIE next checked; never sent late. not_sent: completed or cancelled before it was sent.
+   */
+  delivery: z.object({
+    state: z.enum(['waiting', 'due', 'sent', 'missed', 'not_sent']),
+    at: z.string().nullable(),
+    late: z.boolean(),
+    notificationId: z.string().nullable(),
+  }),
+  /** Every recorded change, oldest first, with the full state at that moment. */
+  history: z.array(
+    z.object({
+      version: z.number().int().min(1),
+      change: z.enum(['created', 'edited', 'completed', 'cancelled']),
+      status: z.enum(REMINDER_STATUSES),
+      text: z.string(),
+      date: z.string(),
+      time: z.string(),
+      timeZone: z.string(),
+      at: z.string(),
+    }),
+  ),
+});
+export type Reminder = z.infer<typeof reminderSchema>;
+export const remindersResponseSchema = z.object({ reminders: z.array(reminderSchema) });
+export const reminderResponseSchema = z.object({ reminder: reminderSchema });

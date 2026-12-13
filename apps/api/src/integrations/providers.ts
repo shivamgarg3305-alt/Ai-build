@@ -25,6 +25,12 @@ export type CredentialState = 'ok' | 'expired' | 'invalid';
 
 export interface IntegrationProvider {
   readonly definition: IntegrationProviderDefinition;
+  /**
+   * R6: whether EVIE may run `check` on a schedule, without the owner asking. Only a check that asks whether the
+   * credential is still honoured, reads no personal content and costs one request may declare it. Absent: checks run
+   * only when the owner asks (or during an import).
+   */
+  readonly scheduledCheck?: 'credential_only';
   /** How long an issued credential is honoured. */
   readonly credentialTtlMs: number;
   /** Statements that issue a new credential reference (run in the same batch as the connection change). */
@@ -87,6 +93,8 @@ function notesRecords(): ProviderRecord[] {
 
 class MockProvider implements IntegrationProvider {
   readonly credentialTtlMs = 30 * DAY;
+  /** The mock check reads the stand-in credential record only (no records, no network). */
+  readonly scheduledCheck = 'credential_only' as const;
   readonly definition: IntegrationProviderDefinition;
   /** Demonstration only: the stand-in service is down (in memory, per process). */
   outage = false;

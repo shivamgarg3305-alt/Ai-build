@@ -17,6 +17,7 @@ import { lifeRoutes } from './life';
 import { memoryRoutes } from './memory';
 import { notificationRoutes } from './notifications';
 import { operatorRoutes } from './operator';
+import { reminderRoutes } from './reminders';
 import { securityRoutes } from './security';
 
 export function v1Routes(services: Services) {
@@ -32,6 +33,7 @@ export function v1Routes(services: Services) {
   routes.route('/library', libraryRoutes(services));
   routes.route('/integrations', integrationRoutes(services));
   routes.route('/notifications', notificationRoutes(services));
+  routes.route('/reminders', reminderRoutes(services));
   routes.route('/operator', operatorRoutes(services));
   routes.route('/archive', archiveRoutes(services));
   routes.route('/briefing', briefingRoutes(services));

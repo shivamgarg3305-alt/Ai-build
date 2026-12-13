@@ -265,7 +265,7 @@ describe('R6: history, status and access', () => {
     expect(await s.list()).toEqual([]);
     expect((await s.list('history')).map((x) => [x.id, x.dismissed])).toEqual([[n!.id, true]]);
     const status = proactiveStatusSchema.parse((await s.json('GET', '/notifications/proactive')).body);
-    expect(status).toMatchObject({ scheduler: { mode: 'on_request_only', intervalMinutes: 0 }, channels: { inApp: 'working', browser: 'not_built', webPush: 'blocked', android: 'blocked' }, lastRun: { trigger: 'request', error: null } });
+    expect(status).toMatchObject({ scheduler: { mode: 'on_request_only', intervalMinutes: 0 }, channels: { inApp: 'working', browser: 'while_open', webPush: 'blocked', android: 'blocked' }, healthChecks: { enabled: false, minIntervalMinutes: 60, maxIntervalMinutes: 360 }, lastRun: { trigger: 'request', error: null } });
     for (const path of ['/notifications/proactive', '/notifications']) {
       expect((await s.app.request(`/api/v1${path}`)).status).toBe(401);
       expect((await s.app.request(`/api/v1${path}`, { headers: { cookie: `${FAMILY_COOKIE}=x` } })).status).toBe(401);

@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
 import { ChatIcon, LibraryIcon, TodayIcon, LifeIcon, MemoryIcon, SettingsIcon, TasksIcon } from './icons';
+import { BrowserNotifier } from './BrowserNotifier';
 import { RecoveryNotice } from './RecoveryNotice';
 import { StatusBanner } from './StatusBanner';
 
@@ -40,6 +41,7 @@ export function AppShell() {
       <main id="main" className="stage" tabIndex={-1}>
         <StatusBanner />
         <RecoveryNotice />
+        <BrowserNotifier />
         <Outlet />
       </main>
     </div>

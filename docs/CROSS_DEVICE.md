@@ -89,7 +89,7 @@ Not provided:
 
 - **no offline reading**, because conversations and memories are not cached on the device by design;
 - **no background sync, and no queued sends.** Background Sync is not available on iOS. A queued send would need private text stored on the device, and replaying it later could act on stale state. A failed message waits for the owner to retry it.
-- **no push notifications.** Web Push needs a push service operated by the browser vendor and server-side keys. That counts as an external integration, which is not authorised.
+- **no push notifications.** Web Push needs a push service operated by the browser vendor and server-side keys. That counts as an external integration, which is not authorised. (R6: while EVIE is open, the page can show browser notifications through the worker, which only handles a tap on one (`notificationclick`); it has no push listener. See NOTIFICATIONS.md, "Browser notifications".)
 
 ## Cross-device synchronisation
 

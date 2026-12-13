@@ -164,5 +164,5 @@ Owner session (cookie + CSRF) on every route; every response is `no-store`.
 - **Mock providers only.** No real service, credential flow (for example OAuth), token refresh, rate limits or pagination has been exercised. Network failure is exercised only through local test adapters (R7), not a real network. Real credentials need encryption at rest, which is not designed (ENCRYPTION.md).
 - **Imports run when the owner asks.** There is no background sync or schedule.
 - **Proposing a memory is two steps.** The candidate is created first, then linked to the record. If the second step fails, an unlinked candidate remains; the owner can still reject it.
-- **Health checks run on request.** Nothing checks connections periodically.
+- **Health checks run on request, and on a schedule only when the owner turns it on (R6).** Scheduled checks reach connected connections of providers that declare a credential-only check (the local mocks; not the Gmail adapter), at most hourly with back-off while failing, only while the integrations switch is on; they read no records ([NOTIFICATIONS.md](NOTIFICATIONS.md), "Scheduled source checks").
 - Verified on local SQLite and Chromium only. Cloudflare D1 behaviour is **unverified**.

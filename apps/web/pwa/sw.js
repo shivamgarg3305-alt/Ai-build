@@ -10,6 +10,9 @@
 //   precache      the offline page, its stylesheet and the icons only.
 //   updates       a new worker WAITS. The page offers "Reload to update"; only then does it post SKIP_WAITING.
 //                 Old evie-* caches are deleted when the new worker activates.
+//   notifications (R6) the PAGE shows browser notifications through this worker while EVIE is open; tapping one focuses
+//                 EVIE (or opens its notification settings). There is NO push listener: nothing arrives when EVIE is
+//                 closed (that needs a push service, which is not set up).
 const BUILD = '__EVIE_BUILD__';
 const CACHE = `evie-${BUILD}`;
 const OFFLINE = '/offline.html';
@@ -66,4 +69,15 @@ self.addEventListener('fetch', (event) => {
   if (PRECACHE.includes(url.pathname)) {
     event.respondWith(fetch(request).catch(() => caches.open(CACHE).then((cache) => cache.match(url.pathname)).then((hit) => hit || Response.error())));
   }
+});
+
+// R6: a notification the page showed (only while EVIE is open). Tapping it brings EVIE forward; nothing else.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+      const open = windows.find((w) => new URL(w.url).origin === self.location.origin);
+      return open ? open.focus() : self.clients.openWindow('/settings');
+    }),
+  );
 });

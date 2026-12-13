@@ -8,8 +8,8 @@
 //                 stopped working or could not be reached, content that was quarantined, an action waiting for approval.
 //                 Reminders (R6: goal dates, tasks, reviews) exist only when the owner turns them on, and are built from
 //                 recorded dates and states only (proactive.ts). No streaks, scores, nudges or engagement prompts.
-//   no content    goal and task notifications carry a reference and dates, never the record's text: their names are
-//                 read live from the encrypted record when the owner opens notifications.
+//   no content    goal, task and reminder notifications carry a reference and dates, never the record's text: their
+//                 names (a reminder's text) are read live from the encrypted record when the owner opens notifications.
 //   duplicates    the same dedupe key within 24 hours increases the count on the existing notification instead of
 //                 adding another; its read, snoozed or dismissed state is kept, so a repeat never re-surfaces it.
 //   preferences   per category: on or off, and the lowest priority shown. Security notifications of high or urgent
@@ -33,6 +33,7 @@ import { sealerFor } from '../crypto/dual-write';
 import type { Database } from '../db/types';
 import type { SessionKey } from '../env';
 import { AppError } from '../errors';
+import { localParts, nextDay, zonedInstant } from './time';
 
 export interface NotifyContext {
   db: Database;
@@ -55,6 +56,7 @@ export type Signal =
   | { signal: 'review.daily'; ref: string; date: string; at: string; timeZone: string; late: string | null }
   | { signal: 'review.monthly'; ref: string; month: string; at: string; timeZone: string; late: string | null }
   | { signal: 'approval.pending'; ref: string }
+  | { signal: 'reminder.due'; ref: string; date: string; time: string; timeZone: string; late: string | null }
   | { signal: 'audit.integrity_failed'; ref: null }
   | { signal: 'system.notice'; ref: string | null; title: string; body: string };
 
@@ -187,6 +189,18 @@ const RULES: Record<Signal['signal'], Rule> = {
     body: () => 'Review, approve or reject it in Tasks. Approving needs your password.',
     dedupe: (s) => `approval.pending:${s.ref}`,
   },
+  'reminder.due': {
+    category: 'life',
+    priority: 'normal',
+    source: 'life',
+    reason: 'You set this reminder yourself, for this date and time. EVIE sends it once and never writes or changes a reminder.',
+    title: (s) => `Reminder for ${(s as { time: string }).time}`,
+    body: (s) => {
+      const r = s as { date: string; time: string; timeZone: string; late: string | null };
+      return `You set it for ${r.date} ${r.time} (${r.timeZone}).${r.late ? ` ${r.late}` : ''} Its text is shown in EVIE. Complete, edit or cancel it in Tasks, Reminders.`;
+    },
+    dedupe: (s) => `reminder.due:${s.ref}:${(s as { date: string }).date}T${(s as { time: string }).time}@${(s as { timeZone: string }).timeZone}`,
+  },
   'audit.integrity_failed': {
     category: 'security',
     priority: 'urgent',
@@ -235,24 +249,22 @@ export function isValidTimeZone(timeZone: string): boolean {
 
 const toMinutes = (hhmm: string) => Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5));
 
-function localMinutes(now: Date, timeZone: string): number {
-  const parts = new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).formatToParts(now);
-  const get = (type: string) => Number(parts.find((p) => p.type === type)?.value ?? '0');
-  return get('hour') * 60 + get('minute');
-}
-
-/** When the quiet window that contains `now` ends, or null when `now` is outside quiet hours (or there are none). */
+/**
+ * When the quiet window that contains `now` ends, or null when `now` is outside quiet hours (or there are none). The end
+ * is the real instant the local clock reaches it (R6: correct on a night the clocks change, which adding local minutes
+ * to `now` was not).
+ */
 export function quietUntil(now: Date, quiet: NotificationPreferences['quietHours']): Date | null {
   if (!quiet) return null;
   const start = toMinutes(quiet.start);
   const end = toMinutes(quiet.end);
   if (start === end) return null;
-  const m = localMinutes(now, quiet.timeZone);
+  const local = localParts(now, quiet.timeZone);
+  const m = toMinutes(local.time);
   const inside = start < end ? m >= start && m < end : m >= start || m < end;
   if (!inside) return null;
-  const minutesLeft = (end - m + 1440) % 1440;
-  const startOfMinute = now.getTime() - (now.getUTCSeconds() * 1000 + now.getUTCMilliseconds());
-  return new Date(startOfMinute + minutesLeft * 60_000);
+  // The end is later today (local) when it is still ahead on the clock, else tomorrow.
+  return new Date(zonedInstant(m < end ? local.date : nextDay(local.date), quiet.end, quiet.timeZone));
 }
 
 // ---- preferences ------------------------------------------------------------------------------------------------
@@ -435,10 +447,18 @@ async function withAbout(ctx: NotifyContext, list: NotificationInfo[]): Promise<
     const row = await reader.openOne(table, await ctx.db.first<{ id: string; title: string; title_ct: string | null; status: string }>(`SELECT ${columns} FROM ${table} WHERE id = ? AND user_id = ?`, [id, ctx.userId]));
     return row && row.status !== 'deleted' ? row.title : null;
   };
+  const reminderText = async (id: string) => {
+    const row = await reader.openOne(
+      'owner_reminder_versions',
+      await ctx.db.first<{ id: string; text: string | null; text_ct: string | null }>('SELECT id, text, text_ct FROM owner_reminder_versions WHERE user_id = ? AND reminder_id = ? ORDER BY version DESC LIMIT 1', [ctx.userId, id]),
+    );
+    return row?.text ?? null;
+  };
   const out: NotificationInfo[] = [];
   for (const n of list) {
     const ref = n.source.ref;
-    if (ref && n.source.signal.startsWith('goal.')) out.push({ ...n, about: { kind: 'goal', id: ref, title: await title('life_entities', ref) } });
+    if (ref && n.source.signal === 'reminder.due') out.push({ ...n, about: { kind: 'reminder', id: ref, title: await reminderText(ref) } });
+    else if (ref && n.source.signal.startsWith('goal.')) out.push({ ...n, about: { kind: 'goal', id: ref, title: await title('life_entities', ref) } });
     else if (ref && n.source.signal === 'task.due') out.push({ ...n, about: { kind: 'task', id: ref, title: await title('operator_sandbox_items', ref) } });
     else if (ref && n.source.signal === 'approval.pending') out.push({ ...n, about: { kind: 'action', id: ref, title: null } });
     else out.push(n);

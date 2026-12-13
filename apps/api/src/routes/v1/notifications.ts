@@ -7,8 +7,10 @@ import { parseJson } from '../../middleware/validate';
 import { dismiss, getPreferences, listNotifications, markRead, setPreferences, snooze, type NotifyContext } from '../../notifications/service';
 import { nowOf, type Services } from '../../services';
 import { lastRun, ownerTimeZone, runProactive } from '../../notifications/proactive';
+import { HEALTH_CHECK_MAX_INTERVAL_MINUTES, HEALTH_CHECK_MIN_INTERVAL_MINUTES } from '../../integrations/scheduled-health';
+import { DEFAULT_PROACTIVE } from '@assistant/shared';
 
-// F8 notifications: in-app only. Owner session (cookie + CSRF). There is no route that creates a notification: only
+// F8 notifications (R6: also shown by the browser while EVIE is open, when the owner allowed it). Owner session (cookie + CSRF). There is no route that creates a notification: only
 // server-side signals do (notifications/service.ts). Changing preferences is audited; read / snooze / dismiss are not
 // security events and are not audited. Every response is no-store.
 export function notificationRoutes(services: Services) {
@@ -31,14 +33,18 @@ export function notificationRoutes(services: Services) {
     await runProactive(ctx(c), 'request');
     return c.json(await listNotifications(ctx(c), view));
   });
-  // R6: how proactive checks run and which delivery channels exist here (honest: only in-app works).
+  // R6: how proactive checks run and which delivery channels exist here. In-app works; the browser shows notifications
+  // only while EVIE is open in it (and the owner allowed it on that device); push and Android are blocked.
   routes.get('/proactive', requireOwner(services), async (c) => {
     const n = ctx(c);
     const minutes = services.proactiveScheduler?.intervalMinutes ?? 0;
+    const { preferences } = await getPreferences(db, n.userId);
     return c.json({
       scheduler: { mode: minutes > 0 ? 'in_process' : 'on_request_only', intervalMinutes: minutes },
       lastRun: await lastRun(db, n.userId),
-      channels: { inApp: 'working', browser: 'not_built', webPush: 'blocked', android: 'blocked' },
+      channels: { inApp: 'working', browser: 'while_open', webPush: 'blocked', android: 'blocked' },
+      // Scheduled source checks need the in-process scheduler: with checks on request only, none run.
+      healthChecks: { enabled: minutes > 0 && Boolean((preferences.proactive ?? DEFAULT_PROACTIVE).healthChecks), minIntervalMinutes: HEALTH_CHECK_MIN_INTERVAL_MINUTES, maxIntervalMinutes: HEALTH_CHECK_MAX_INTERVAL_MINUTES },
       timeZone: await ownerTimeZone(db, n.userId),
     });
   });

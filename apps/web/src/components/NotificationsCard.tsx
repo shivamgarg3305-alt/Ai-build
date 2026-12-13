@@ -10,16 +10,17 @@ import {
   snoozeNotification,
   fetchProactiveStatus,
 } from '../lib/api';
+import { PREFERENCES_CHANGED_EVENT, browserNotificationState, requestBrowserPermission, type BrowserNotificationState } from '../lib/browser-notifications';
 import { LoadingPanel, StatePanel } from './StatePanel';
 
 const PRIORITY_LABEL: Record<NotificationInfo['priority'], string> = { low: 'Low', normal: 'Normal', high: 'High', urgent: 'Urgent' };
 const CATEGORY_LABEL: Record<(typeof NOTIFICATION_CATEGORIES)[number], string> = { security: 'Security', integration: 'Connections', memory: 'Memory', life: 'Life', system: 'System' };
 
 /**
- * F8 notifications, in the app only (nothing is pushed to the device). The inbox shows what needs attention, most
- * important first, each with the reason for its priority. History keeps everything, including notifications held for
- * quiet hours or hidden by a preference. No counters, streaks or reminders: notifications exist only for things worth
- * knowing.
+ * F8 notifications in the app (R6: also shown by the browser while EVIE is open, when allowed; nothing is pushed to a
+ * closed browser or a phone). The inbox shows what needs attention, most important first, each with the reason for its
+ * priority. History keeps everything, including notifications held for quiet hours or hidden by a preference. No
+ * counters or streaks: notifications exist only for things worth knowing, and reminders only when you set them.
  */
 export function NotificationsCard() {
   const [view, setView] = useState<'inbox' | 'history'>('inbox');
@@ -148,6 +149,7 @@ export function NotificationPreferencesForm() {
     try {
       await saveNotificationPreferences(prefs);
       setMessage('Preferences saved.');
+      window.dispatchEvent(new Event(PREFERENCES_CHANGED_EVENT));
     } catch (error) {
       setMessage(error instanceof ApiError ? error.message : 'Something went wrong.');
     } finally {
@@ -203,6 +205,7 @@ export function NotificationPreferencesForm() {
         })}
       </ul>
       <p className="hint">High and urgent security notifications are always shown. Hidden notifications are kept in history.</p>
+      <BrowserFields prefs={prefs} setPrefs={setPrefs} />
       <ProactiveFields prefs={prefs} setPrefs={setPrefs} />
       <button type="submit" className="btn btn-primary" disabled={busy} data-busy={busy ? '' : undefined}>Save preferences</button>
       {message ? <p className="notice" role="status">{message}</p> : null}
@@ -254,6 +257,10 @@ function ProactiveFields({ prefs, setPrefs }: { prefs: NotificationPreferences; 
         <li className="session-item prefs-row">{toggle('Actions waiting for approval', p.approvals, () => set({ approvals: !p.approvals }))}</li>
         <li className="session-item prefs-row">{toggle('Connected source unreachable or back', p.sourceAvailability, () => set({ sourceAvailability: !p.sourceAvailability }))}</li>
         <li className="session-item prefs-row">
+          {toggle('Check connected sources on a schedule', p.healthChecks === true, () => set({ healthChecks: !(p.healthChecks === true) }))}
+          <span className="hint">At most hourly per source, less often while one keeps failing. It only asks whether access still works; it reads nothing.</span>
+        </li>
+        <li className="session-item prefs-row">
           <label>
             Time zone for dates and reminders{' '}
             <input type="text" maxLength={64} placeholder={prefs.quietHours?.timeZone ?? 'UTC'} value={p.timeZone ?? ''} onChange={(e) => set({ timeZone: e.target.value.trim() ? e.target.value : null })} />
@@ -276,9 +283,56 @@ function ProactiveStatusLine() {
   if (!status) return null;
   return (
     <p className="hint" role="status">
-      Delivered in the app only. Browser notifications are not built; push to a closed browser and Android notifications are blocked (they need a push service or the native app).{' '}
-      {status.scheduler.mode === 'in_process' ? `Checked every ${status.scheduler.intervalMinutes} minutes while EVIE's server runs, and whenever you open notifications.` : 'Checked whenever you open notifications.'}{' '}
+      Delivered in the app, and by the browser while EVIE is open there if you allowed it. Push to a closed browser and Android notifications are blocked (they need a push service or the native app).{' '}
+      {status.scheduler.mode === 'in_process' ? `Checked every ${status.scheduler.intervalMinutes} minutes while EVIE's server runs, and whenever you open notifications.` : 'Checked whenever you open notifications; scheduled source checks need EVIE\'s server timer, which is off here.'}{' '}
       Time zone: {status.timeZone}.{status.lastRun ? ` Last check: ${new Date(status.lastRun.at).toLocaleString()}.` : ''}
     </p>
+  );
+}
+
+const BROWSER_STATE: Record<BrowserNotificationState, string> = {
+  unsupported: 'This browser cannot show notifications for EVIE. They stay here in the app.',
+  insecure: 'Browser notifications need a secure (https) address. They stay here in the app.',
+  default: 'Not allowed in this browser yet. Nothing is asked until you press the button.',
+  granted: 'Allowed in this browser.',
+  denied: 'Blocked for EVIE in this browser. EVIE cannot ask again: allow notifications for this site in the browser\'s settings if you want them. They stay here in the app.',
+};
+
+/**
+ * R6: browser notifications. Two separate choices: "Show in the browser" (saved with your preferences, for every
+ * browser you use) and this browser's own permission (asked only when you press the button).
+ */
+function BrowserFields({ prefs, setPrefs }: { prefs: NotificationPreferences; setPrefs: (p: NotificationPreferences) => void }) {
+  const [state, setState] = useState<BrowserNotificationState>(() => browserNotificationState());
+  const [note, setNote] = useState<string | null>(null);
+  const on = prefs.browser === true;
+  const allow = async () => {
+    const next = await requestBrowserPermission();
+    setState(next);
+    setNote(next === 'default' ? 'You closed the browser\'s question without choosing. Nothing changed.' : null);
+    window.dispatchEvent(new Event(PREFERENCES_CHANGED_EVENT));
+  };
+  return (
+    <div className="prefs" role="group" aria-label="Browser notifications">
+      <h3 className="life-subtitle">Browser notifications</h3>
+      <button type="button" className={on ? 'btn btn-primary' : 'btn'} aria-pressed={on} aria-label={`Show in the browser: ${on ? 'on' : 'off'}`} onClick={() => setPrefs({ ...prefs, browser: !on })}>
+        Show in the browser: {on ? 'on' : 'off'}
+      </button>
+      <p className="hint" role="status" aria-label="This browser">
+        {BROWSER_STATE[state]}
+        {state === 'granted' && !on ? ' Turn "Show in the browser" on and save to use it.' : ''}
+        {note ? ` ${note}` : ''}
+      </p>
+      {state === 'default' ? (
+        <button type="button" className="btn" onClick={() => void allow()}>
+          Allow in this browser
+        </button>
+      ) : null}
+      <p className="hint">
+        Only while EVIE is open in the browser (a tab or the installed app); EVIE looks for new notifications once a minute, and a browser may look less often
+        while EVIE&apos;s tab is in the background. When EVIE is closed, nothing reaches this device: that needs a push service, which is not set up. The browser shows the title and a short line only, never a
+        reminder&apos;s text or a record&apos;s name. Everything stays here in the inbox.
+      </p>
+    </div>
   );
 }

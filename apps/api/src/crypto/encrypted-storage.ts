@@ -94,6 +94,8 @@ export const FIELD_REGISTRY: readonly EncryptedFieldSpec[] = [
   spec('goal_reviews', 'observations'),
   // F6 (migration 0030): the original PDF or Word file (base64) of an imported document, on version 1.
   spec('library_versions', 'original', { version: 'version' }),
+  // R6 (migration 0034): the owner's reminder text, in each recorded version (append-only).
+  spec('owner_reminder_versions', 'text'),
 ];
 
 /**

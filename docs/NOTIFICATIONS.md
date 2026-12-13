@@ -1,6 +1,6 @@
 # Notifications (F8, R6)
 
-The foundation for telling the owner what is worth knowing, and nothing more. **In the app only:** no push service, no e-mail, no text messages, nothing leaves the server. Web Push needs a browser vendor's push service and server keys, which would be an external integration; it is not activated.
+The foundation for telling the owner what is worth knowing, and nothing more. **In the app, and (R6) by the browser while EVIE is open in it, when the owner allowed it.** No push service, no e-mail, no text messages, nothing leaves the server. Web Push needs a browser vendor's push service and server keys, which would be an external integration; it is not activated.
 
 Code:
 
@@ -8,12 +8,14 @@ Code:
 - `apps/api/src/routes/v1/notifications.ts`: the API
 - `apps/web/src/components/NotificationsCard.tsx`: Settings → Notifications
 - Migration `0016_integrations_notifications.sql`
+- R6: `proactive.ts`, `reminders.ts`, `scheduler.ts`, `background.ts`, `time.ts` (same folder), `apps/api/src/integrations/scheduled-health.ts`, `apps/api/src/routes/v1/reminders.ts`, `apps/web/src/lib/browser-notifications.ts`, `apps/web/src/components/BrowserNotifier.tsx` and `RemindersPanel.tsx`, migrations `0033_proactive.sql` and `0034_owner_reminders.sql`
 
 Tests:
 
 - `apps/api/test/f8-notifications.test.ts`
 - `apps/web/src/components/f8-ui.test.tsx`
 - the F8 browser test
+- R6: `apps/api/test/r6-proactive.test.ts`, `apps/api/test/r6-reminders.test.ts`, `apps/web/src/components/r6-proactive.test.tsx`, `apps/web/src/components/r6-browser-reminders.test.tsx`, `apps/web/src/r6-sw-notifications.test.ts`, and the browser test `apps/web/e2e/workflow-reminders.spec.ts`
 
 ## Restraint first
 
@@ -89,11 +91,13 @@ A repeat of the same signal for the same source (its **dedupe key**) within **24
 | `GET /notifications?view=history` | everything |
 | `POST /notifications/:id/read`, `/unread`, `/dismiss` | state |
 | `POST /notifications/:id/snooze` `{"minutes": 60}` | snooze (5 to 10,080 minutes) |
-| `GET` / `PUT /notifications/preferences` | preferences |
+| `GET` / `PUT /notifications/preferences` | preferences (R6: `proactive`, and `browser` for browser notifications) |
+| `GET /notifications/proactive` | R6: how checks run, the last run, the channels, scheduled source checks |
+| `GET /reminders?status=`, `POST /reminders`, `GET` / `PATCH /reminders/:id`, `POST /reminders/:id/complete`, `/cancel` | R6: owner reminders |
 
 ## Proactive (R6)
 
-Code: `apps/api/src/notifications/proactive.ts` (rules and the occurrence ledger), `scheduler.ts` (the in-process timer), migration `0033_proactive.sql`. Tests: `apps/api/test/r6-proactive.test.ts`.
+Code: `apps/api/src/notifications/proactive.ts` (rules and the occurrence ledger), `scheduler.ts` (the in-process timer), `background.ts` (one tick: scheduled source checks, then the proactive run), migration `0033_proactive.sql`. Tests: `apps/api/test/r6-proactive.test.ts`, `r6-reminders.test.ts`.
 
 **What is told, from recorded dates and states only.** Nothing is inferred: no progress, no new dates, no new records, no "should".
 
@@ -106,6 +110,8 @@ Code: `apps/api/src/notifications/proactive.ts` (rules and the occurrence ledger
 | Monthly review (`monthlyReview`, a time) | off | On the 1st, only when no review of the month just ended is recorded |
 | Actions waiting for approval (`approvals`) | **on** | Action requests in `awaiting_approval` |
 | Source unreachable or back (`sourceAvailability`) | **on** | Live connections' health changes (R7); a disconnected source is never checked |
+| Scheduled source checks (`healthChecks`) | off | See "Scheduled source checks" below |
+| Owner reminders | always (the owner wrote them) | See "Owner reminders" below |
 
 - **Explanations:** each notification says why it exists (its reason) and what it is based on (the recorded date and time zone). Goal and task notifications carry **only a reference and dates**: the record's name is read live from the encrypted record when the owner opens notifications ("About the goal …"), so no record content is stored in the plaintext notification history (tested).
 - **Time zone:** the reminders' own time zone setting, else the quiet-hours time zone, else UTC. A day ends at local midnight (tested with Pacific/Kiritimati).
@@ -117,23 +123,65 @@ Code: `apps/api/src/notifications/proactive.ts` (rules and the occurrence ledger
 
 - **On request:** whenever the owner opens notifications, a catch-up check runs first.
 - **In the server process (Node):** a timer every `PROACTIVE_INTERVAL_MINUTES` (default 5; 0 turns it off), and once shortly after start. It runs only while EVIE's server runs; it is not a push service and nothing runs anywhere else.
-- **Missed schedules:** a reminder late within its own day is sent with "Sent at …, later than its time (…): EVIE was not running or checking then." A dated task whose day passed without a reminder is recorded as missed (`stale`) and not sent late. A review reminder is only for its day (the monthly one for the 1st).
+- **Missed schedules:** a reminder late within its own day is sent with "Sent at …, later than its time (…): EVIE was not running or checking then." A dated task whose day passed without a reminder is recorded as missed (`stale`) and not sent late. A review reminder is only for its day (the monthly one for the 1st). Owner reminders: see below.
+
+### Owner reminders
+
+Code: `apps/api/src/notifications/reminders.ts`, `apps/api/src/routes/v1/reminders.ts`, migration `0034_owner_reminders.sql`; Tasks → Reminders (`RemindersPanel.tsx`).
+
+- **The owner's words and dates only.** Text (1 to 500 characters), a date, a local time and an IANA time zone (default: the owner's reminder time zone; the form fills in the browser's, visibly). EVIE never writes, suggests or moves a reminder: every one comes from the owner's session through this API.
+- **Refused:** an impossible date (`2027-02-30`), an unknown time zone, empty or over-long text, and a time that has **already passed in that zone** (the current minute is accepted). So a late notification always means EVIE did not check at the time, never a reminder set in the past.
+- **Edit, complete, cancel, with history.** Every change is a new version holding the full state (`owner_reminder_versions`, append-only, text encrypted like every other personal field, registered for the backfill, verification and purge). The current row moves only one version at a time and only with the matching version recorded first (database trigger); completed and cancelled are final; nothing is deleted. Each change names the version the owner saw: a change made meanwhile on another device is refused (409), never overwritten. An edit that changes nothing makes no version. Audited with ids, versions and which fields changed, never the text.
+- **Delivery:** once per date, time and time zone (a ledger, `reminder_deliveries`, like `proactive_events`): rescheduling makes a new occurrence; completing or cancelling before the time means it is never sent. Through `notify()`: quiet hours hold it, the life category's preference applies, history is kept. The notification says "Reminder for 10:00" and when it was set for; **its text is not stored in the notification**: it is read live from the encrypted history when notifications are listed (tested: the text is in no notification, ledger key or audit entry).
+- **Time zones and daylight saving:** a reminder is due when the local clock in its own zone reaches its date and time. A time skipped when the clocks go forward is sent at the moment of the skip; a time that happens twice when they go back is sent the first time only (tested for London and New York).
+- **Late and missed:** lateness is measured in real minutes from the reminder's moment. More than 15 minutes late, the notification says so ("Sent at …, 3 hours after its time: EVIE did not check then (its server was not running, or a check failed)"). More than **7 days** late when EVIE next checks, it is recorded as **missed** and not sent; Tasks → Reminders shows "Missed".
+- **Not included:** reminders are not part of the R4 archive export and cannot be erased (cancel keeps the text in the history). Both are listed under Limitations.
+
+### Browser notifications
+
+Code: `apps/web/src/lib/browser-notifications.ts`, `BrowserNotifier.tsx` (mounted in the app shell, owner only), Settings → Notifications → Browser notifications; the service worker's `notificationclick` handler (`apps/web/pwa/sw.js`).
+
+- **Two separate choices:** "Show in the browser" (saved with the notification preferences, server side, for every browser the owner uses; the web app stores nothing in the browser) and **this browser's permission**, which EVIE asks for **only when the owner presses "Allow in this browser"**: never on load, never on a timer (tested in the unit tests and in the real browser).
+- **Explained states:** not supported by this browser; needs a secure (https) address; not allowed yet; allowed; **blocked** ("EVIE cannot ask again: allow notifications for this site in the browser's settings"); and a question closed without an answer ("Nothing changed"). In every state the in-app inbox remains the record.
+- **What is shown:** while EVIE is **open** in the browser (a tab or the installed app), it looks for new notifications once a minute (`GET /notifications?view=inbox`, which also runs the catch-up check) and shows each **new**, unread notification visible in the inbox, once. The first check after opening only remembers what is already there. Quiet hours, preferences, snooze and dismiss apply exactly as in the app. The browser gets the **title and short line only**: dates and kinds, never a reminder's text, a goal's or a task's name, so a locked screen shows nothing personal. A tap focuses EVIE (or opens Settings). Shown through the service worker when one is registered (the only way on Android Chrome), otherwise directly; a tag per notification merges duplicates from two open tabs.
+- **Not push.** When EVIE is closed, nothing reaches the device: the service worker has **no push listener** (tested). Browsers may check less often while EVIE's tab is in the background (not measured).
+- **Session:** the once-a-minute check is a signed-in request, so while EVIE stays open with browser notifications on, the session's idle timeout does not end it; the absolute session limit still applies.
+- **Verified:** in Chromium (full build, headless, Playwright): with the permission granted, a reminder falling due while EVIE is open is handed to the browser through the service worker and read back with `getNotifications()`, exactly once, with no personal text; without permission nothing is asked on load and a refused request is explained. **Not verified:** that an operating system displays it (headless), other browsers (Firefox, Safari), real phones, background-tab timing. Playwright's default headless shell reports the permission as `denied` even when granted, so that test runs in full Chromium.
+
+### Scheduled source checks
+
+Code: `apps/api/src/integrations/scheduled-health.ts`, run by each background tick.
+
+- **Off until the owner turns it on** (`healthChecks`). Needs the in-process scheduler (`GET /notifications/proactive` says whether it runs).
+- **Which:** only **connected** connections (a disconnected, i.e. revoked, one is never contacted; an expired or rejected one waits for the owner to reconnect it), only while the integrations emergency switch is on, and only providers that declare a **credential-only** check (`scheduledCheck` in `providers.ts`): it asks whether the credential is still honoured, reads no records, messages or account details. The local mock providers declare it; the Gmail adapter (not registered) does not, because its check reads the account profile.
+- **How often:** at most once an hour per connection after its last contact (check, import or failure); while one keeps failing, the gap doubles (2, 4 hours) up to 6; never a second check while the first has not answered.
+- **Recorded exactly as a check the owner asked for:** reachable, unreachable (recorded as a failure with its code and audited, never as healthy), expired or rejected (the connection stops until reconnected). Unreachable and reachable again are told once each (`sourceAvailability`). Tested: no record is read or imported, the provider's fetch is never called.
+
+### Scheduler reliability
+
+Tested with controlled clocks and synthetic data (`r6-reminders.test.ts`):
+
+- **Long-running:** three simulated days of 5-minute ticks through the real scheduler (fake timers), with a stop of 90 minutes and a restart: each reminder and each daily review reminder is sent once, at the first tick at or after its time, a quiet-hours reminder is held until 07:00, the reminder due while the server was stopped is sent by the restart's first tick and says it is late; no tick failed or timed out.
+- **Restart and interruption:** a claim left by a crashed run is left alone for 10 minutes (another run may hold it) and then taken over and sent once, marked late; a failed write is recorded (`proactive_runs.error`) and retried at the next tick; concurrent ticks and the owner opening notifications send once; a tick that hangs is given up on after `maxRunMs` (by default twice the interval) so later ticks run, and a failing tick never stops the scheduler.
+- **Boundaries:** reminders in Kiritimati (UTC+14) and New York reach their time at the right UTC instant; daylight-saving gaps and repeats as above; quiet hours start and end on the minute, across midnight, and (fixed in R6) end at the real instant on nights the clocks change (before, the end was computed by adding local minutes, an hour out on those nights).
 
 **Delivery channels:**
 
 | Channel | Status |
 |---|---|
 | In-app (Settings → Notifications) | **Working, tested** |
-| Browser notifications while the app is open (Notification API) | **Not built** |
+| Browser notifications while EVIE is open (Notification API, through the service worker) | **Working in Chromium (headless, tested)**; OS display, other browsers and real phones **not verified** |
 | Push to a closed browser (Web Push) | **Blocked:** needs a browser vendor's push service and server keys (an external integration, not authorised) |
 | Android notifications | **Blocked:** needs the native Android app (F7/R8) or Web Push |
-| Background scheduling | **In-process timer only** (Node), tested as a unit and through the catch-up path; not verified on a long-running deployment |
+| Background scheduling | **In-process timer** (Node): long runs, restarts, failures and hung ticks tested with controlled clocks; **not verified on a long-running deployment** |
 
-`GET /notifications/proactive` (owner only) reports the scheduler mode, the last run and these channel states.
+`GET /notifications/proactive` (owner only) reports the scheduler mode, the last run, these channel states and whether scheduled source checks run.
 
 ## Limitations
 
-- **In-app only.** The owner sees notifications in Settings. There is no device notification, and nothing arrives while the app is closed.
-- **Reminders are opt-in** and come only from recorded dates: the owner's own sandbox tasks and events, goals and reviews. There are no free-standing reminders with their own text (that would be new personal data, not in scope).
-- **Checks run only while the server runs.** Nothing is checked while it is stopped; missed reminders follow the rules above.
+- **Nothing arrives while EVIE is closed.** Browser notifications need EVIE open in the browser; Web Push and Android notifications are blocked.
+- **Proactive rules are opt-in** and come only from recorded dates: the owner's own sandbox tasks and events, goals and reviews. Owner reminders carry the owner's own text and dates.
+- **Owner reminders are not in the archive export (R4) and cannot be erased:** cancelling keeps the text in the encrypted history. Adding them to the archive format and the deletion journal is future work.
+- **Checks run only while the server runs.** Nothing is checked while it is stopped; missed reminders follow the rules above. Scheduled source checks need the in-process scheduler.
+- **Browser delivery is verified in headless Chromium only.**
 - **No retention limit.** History is kept indefinitely; the inbox reads at most the 500 newest.
